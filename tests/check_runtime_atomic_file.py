@@ -640,17 +640,22 @@ check("atomic_file.sweep_runtime_temps(ws," in src_ld and "atomic_file.sweep_run
 # ── enumeration: every os.replace / os.rename in runtime/ is reviewed ──
 # (file, enclosing function) → why it is not a write-then-replace that needs atomic_file
 REVIEWED = {
-    ("capital_connect.py", "_write_vault"): "already a random temp name (secrets.token_hex), its own ACL steps",
     ("local_daemon.py", "_link_current"): "os.symlink(tmp) never follows an existing name (EEXIST)",
     ("local_daemon.py", "_spawn_locked"): "reconciler.log rotation: renames the log, writes nothing",
     ("president_connect.py", "_spawn"): "president_worker.log rotation (desktop): renames the log, writes nothing",
+    ("capital_local.py", "_spawn"): "capital_worker.log rotation (desktop): renames the log, writes nothing",
+    ("sinopac_local.py", "_spawn"): "sinopac_worker.log rotation (desktop): renames the log, writes nothing",
+    ("touchance_local.py", "_spawn"): "touchance_worker.log rotation (desktop): renames the log, writes nothing",
     ("web_bridge.py", "_load_queue"): "moves a corrupt queue aside, writes nothing",
+    ("command_listener.py", "_drop_ctpro_route"): "moves an unreadable credentials/ctpro_route.json aside to .corrupt in the same folder, writes nothing; a failed rename leaves the route in place (still refusing every TW order) and the caller logs it",
     ("skill_sync.py", "main"): "directory swap of the skill clone",
-    ("telegram_pairing.py", "replace_retry"): "the replace callable atomic_file.replacing is handed",
+    ("command_listener.py", "_transfer_write"): "strategy_import: <f>.handoff created O_EXCL in a folder this call os.mkdir'd, read back and hash-checked, then renamed",
     ("sdk_pin.py", "_mark_bad"): ".ready → .bad inside $BASE/sdk/<pin> (rename of our own marker); $BASE/sdk and $BASE/state: cloud-only job (jobs.json blave-agent-sdk; the desktop has no $BASE/sdk and no sdk_sync), runtime = agent user there; desktop $BASE is outside the Codex sandbox anyway",
     ("sdk_sync.py", "_rename"): "<pin>.tmp → <pin> directory swap; $BASE/sdk and $BASE/state: cloud-only job (jobs.json blave-agent-sdk; the desktop has no $BASE/sdk and no sdk_sync), runtime = agent user there; desktop $BASE is outside the Codex sandbox anyway",
     ("sdk_sync.py", "_save_state"): "$BASE/sdk and $BASE/state: cloud-only job (jobs.json blave-agent-sdk; the desktop has no $BASE/sdk and no sdk_sync), runtime = agent user there; desktop $BASE is outside the Codex sandbox anyway",
     ("sdk_sync.py", "run"): "$BASE/sdk and $BASE/state: cloud-only job (jobs.json blave-agent-sdk; the desktop has no $BASE/sdk and no sdk_sync), runtime = agent user there; desktop $BASE is outside the Codex sandbox anyway",
+    ("ws_update.py", "_write_json"): "the `python -I` update child cannot import atomic_file: tempfile.mkstemp (O_EXCL, random name) in the same folder, then os.replace — the listener side goes through atomic_file.replacing",
+    ("deploy_lock.py", "_write"): "verbatim copy of lib/deploy_lock.py (no atomic_file in lib): tempfile.mkstemp (O_EXCL, random name) in state/, then os.replace",
 }
 found = []
 for name in sorted(os.listdir(RUNTIME)):
@@ -673,7 +678,8 @@ check(len(found) >= 6, f"enumeration found the reviewed sites (found {len(found)
 # appends and in-place creates: open(..., "a…"), os.O_APPEND, os.open(O_CREAT) without O_EXCL / O_NOFOLLOW
 APPEND_REVIEWED = {
     ("events.py", "append"): "inlined O_NOFOLLOW append (strategy processes load events.py by path, no atomic_file)",
-    ("command_listener.py", "_flatten_already_running"): '"a+" lock probe on an existing flatten.lock, writes nothing',
+    ("command_listener.py", "_lock_held"): '"a+" lock probe on an existing flatten lock file, writes nothing',
+    ("ws_update.py", "lock_free"): '"a+b" lock probe on state/workspace_update.lock (shared with manager/update_workspace.py), writes nothing',
 }
 CREATE_REVIEWED = {
     ("telegram_pairing.py", "write_json_600"): "config/ is root:root 755 on Linux (agent can't place a symlink), explicit ACL on Windows, BASE/config is outside the desktop sandbox",
@@ -686,6 +692,10 @@ CREATE_REVIEWED = {
 }
 # plain writes: open / os.fdopen with "w" / "x" / "+" (not "a": the list above), write_text / write_bytes
 WRITE_REVIEWED = {
+    ("capital_local.py", "_ensure_comtypes"): "pip requirements file (pinned name + sha256, no secret) in a mkdtemp dir of its own, deleted right after",
+    ("capital_local.py", "_download"): "setup downloads (vcredist, the 群益 component zip) into a mkdtemp dir of its own, SHA256-checked where pinned, deleted after setup",
+    ("command_listener.py", "_save_amounts_all_or_nothing"): "state/execution/hold: a pid marker the reconciler only checks for existence (same as local_daemon / update_workspace)",
+    ("refresh_capacity.py", "demote_oom"): "/proc/<pid>/oom_score_adj of our own refresh child: a kernel knob, not a file to replace",
     ("local_daemon.py", "_run"): "state/execution/hold: a pid marker the reconciler only checks for existence (same as manager/update_workspace.py)",
     ("local_daemon.py", "respawn_when_idle"): "the same hold marker (the scan attributes the nested _run to both)",
     ("agent_turn.py", "_image_quota_line"): "BASE/state (strategy_reporter.STATE_DIR): outside the desktop Codex sandbox; cloud runtime = agent user",
@@ -694,6 +704,7 @@ WRITE_REVIEWED = {
     ("capital_connect.py", "import_via_vehicle"): "BASE/credentials stage dir (cloud Windows, SYSTEM-only ACL)",
     ("file_watcher.py", "main"): "BASE/state heartbeat; cloud only",
     ("local_daemon.py", "_reject"): "fd from os.open(O_EXCL)",
+    ("command_listener.py", "_transfer_write"): "fd from os.open(O_EXCL) of <f>.handoff in the folder this call os.mkdir'd (strategy_import)",
     ("model_prefs.py", "set"): "BASE/state (BLAVE_AGENT_MODEL_PREFS); cloud only",
     ("report_runner.py", "_agent_turn_cloud"): "stop flag in BASE/state/turn_stop; cloud only",
     ("strategy_reporter.py", "record_image_quota"): "BASE/state: outside the desktop Codex sandbox; cloud runtime = agent user",
@@ -705,6 +716,8 @@ WRITE_REVIEWED = {
     ("web_bridge.py", "_stop_running"): "stop flag in BASE/state/turn_stop; cloud only",
     ("sdk_sync.py", "_save_state"): "$BASE/sdk and $BASE/state: cloud-only job (jobs.json blave-agent-sdk; the desktop has no $BASE/sdk and no sdk_sync), runtime = agent user there; desktop $BASE is outside the Codex sandbox anyway",
     ("sdk_sync.py", "run"): ".ready marker in $BASE/sdk/<pin>; $BASE/sdk and $BASE/state: cloud-only job (jobs.json blave-agent-sdk; the desktop has no $BASE/sdk and no sdk_sync), runtime = agent user there; desktop $BASE is outside the Codex sandbox anyway",
+    ("ws_update.py", "_write_json"): "fd from tempfile.mkstemp (O_EXCL, random name), then os.replace: the `python -I` update child cannot import atomic_file",
+    ("deploy_lock.py", "_write"): "fd from tempfile.mkstemp (O_EXCL, random name), then os.replace: verbatim copy of lib/deploy_lock.py, which has no atomic_file",
 }
 app_found, create_found, write_found = set(), set(), set()
 for name in sorted(os.listdir(RUNTIME)):

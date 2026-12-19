@@ -32,19 +32,21 @@ futures round trip, whole-lot + intraday odd-lot stock fills). Design rules:
    qty is raw shares (1–999). All prices/amounts are TWD.
 3. SENT ≠ FILLED. ncode 0 + a 13-digit sequence number means the broker
    ACCEPTED the order. Fill confirmation arrives async via OnNewData `D` rows
-   matched on our sequence number (idx 45 — idx 0 is empty on futures D
-   rows). Confirmation timeout returns status 'sent', not an error: a resting
-   ROD limit order is normal, and futures IOC may still have filled — query
+   matched on our sequence number by value (its column moved between SKCOM
+   2.13.58 and 2.13.59 — idx 0 is empty on futures D rows). Confirmation
+   timeout returns status 'sent', not an error: a resting ROD limit order is
+   normal, and futures IOC may still have filled — query
    reports before resubmitting.
 4. REPORT REPLAY + DUPLICATES. SKReplyLib_ConnectByID replays every report
    of the session day on each connect, and TS rows arrive duplicated —
-   every OnNewData row is deduped on (KeyNo idx45, type idx2, exchange seq
-   idx30) before use.
+   every OnNewData row is deduped on (its 13-digit seqs, type idx2, exchange
+   seq idx30) before use.
 5. ALIAS vs RESOLVED CODE. Orders are sent with the near-month alias
    (TM0000), but every report/position carries the RESOLVED contract
    (e.g. TM2608) — reconcile on the resolved code, never the alias.
-6. HALTABLE + AUDITED. Entry orders check lib/guard's state/HALT before any
-   COM call (audit 'order_denied_halt'); closes/sells always pass. Every
+6. HALTABLE + AUDITED. Every order checks lib/guard's state/HALT before any
+   COM call (audit 'order_denied_halt'; closes only inside the user's explicit
+   close — lib/guard close pass). Every
    accepted order audits 'order_sent'; rejections 'order_error'; confirmed
    fills 'order_filled'. sNewClose=2 (auto) cannot express intent, so the
    futures function REQUIRES an explicit intent= argument (fail-closed).
@@ -59,13 +61,29 @@ COM runs single-threaded apartment: keep every call on the thread that made
 the first one (the hand-wired TW reconciler is single-threaded — fine).
 """
 
+import json
 import logging
+import math
 import os
 import re
 import threading
 import time
 
 from lib import capital_vault, guard
+try:
+    from lib import ctpro_route
+except ImportError:  # half-updated workspace (lib/ctpro_route.py not landed): no CTPro route can exist yet
+    ctpro_route = None
+try:
+    from lib.winreplace import atomic_replace
+except ImportError:  # half-updated workspace (lib/winreplace.py not landed): plain replace
+    atomic_replace = os.replace
+try:
+    from lib.winreplace import load_json
+except ImportError:  # half-updated workspace (lib/winreplace.py without load_json): no read retry
+    def load_json(path, **open_kw):
+        with open(path, **open_kw) as f:
+            return json.load(f)
 
 guard.mark_money_process()  # Stop in the chat never kills this process (lib/guard)
 
@@ -93,7 +111,6 @@ def _request_snapshot_refresh():
 # TX03 auto-roll surprisingly (see capital-broker.md) and stay unsupported.
 FUTURES_ALIASES = {"TX00", "MTX00", "TM0000"}
 
-SKCOM_DLL = r"C:\skcom\x64\SKCOM.dll"
 
 # COM is Windows-only; deferred so the module still imports for structure
 # checks on non-Windows machines (comtypes fails to import there).
@@ -117,7 +134,7 @@ def _init_com():
     import comtypes.client
     import pythoncom as _pythoncom
 
-    _comtypes.client.GetModule(SKCOM_DLL)
+    _comtypes.client.GetModule(capital_vault.skcom_dll())
     import comtypes.gen.SKCOMLib as _sk
 
     comtypes, pythoncom, sk = _comtypes, _pythoncom, _sk
@@ -127,11 +144,45 @@ class _Events:
     def __init__(self):
         self.futures_accounts = []
         self.stock_accounts = []
-        self.seen = set()   # (KeyNo idx45, type idx2, exchange seq idx30)
+        self.seen = set()   # (13-digit seqs in the row, type idx2, exchange seq idx30)
         self.fills = {}     # seq_no -> [fill dicts]
+        self.reply_code = None       # SKReplyLib OnConnect nErrorCode; None = no callback (yet)
+        self.reply_complete = False  # SKReplyLib OnComplete seen
+        self.login_thread = None
+        # what reached OnNewData, for the 'sent' log: no rows at all and rows that carry no
+        # 13-digit seq are different faults
+        self.rows = self.short_rows = self.d_rows = self.d_no_seq = self.d_unfit = 0
+        self.d_shapes = set()   # (field count, indexes holding a 13-digit seq) per D row
+        self.solace = None      # last OnSolaceReplyConnection / OnSolaceReplyDisconnect
+
+    # SKReplyLib link state (_ISKReplyLibEvents dispid 1/2/3, read from the SKCOM
+    # typelib); _ISKOrderLibEvents has no event of these names, so the shared sink
+    # only ever gets them from the reply lib. Logged only: whether a missing fill
+    # report lines up with a link that was not up yet is what the next live run measures.
+    def OnConnect(self, bstrUserID, nErrorCode):
+        self.reply_code = nErrorCode
+        logging.info(f"capital reply OnConnect code={nErrorCode}")
+
+    def OnDisconnect(self, bstrUserID, nErrorCode):
+        self.reply_code, self.reply_complete = None, False
+        logging.warning(f"capital reply OnDisconnect code={nErrorCode}")
+
+    def OnComplete(self, bstrUserID):
+        self.reply_complete = True
+        logging.info("capital reply OnComplete")
 
     def OnReplyMessage(self, bstrUserID, bstrMessages):
         return -1  # MUST return -1, registered BEFORE login (else code 2017)
+
+    # manual 4-3-a: from v2.13.48 the reply link reports through these, not OnConnect/OnDisconnect
+    def OnSolaceReplyConnection(self, bstrUserID, nErrorCode):
+        self.solace = f"connect:{nErrorCode}"
+        logging.info(f"capital reply OnSolaceReplyConnection code={nErrorCode}")
+
+    def OnSolaceReplyDisconnect(self, bstrUserID, nErrorCode):
+        self.solace = f"disconnect:{nErrorCode}"
+        self.reply_complete = False
+        logging.warning(f"capital reply OnSolaceReplyDisconnect code={nErrorCode}")
 
     def OnAccount(self, bstrLogInID, bstrAccountData):
         f = bstrAccountData.split(",")
@@ -142,21 +193,55 @@ class _Events:
             self.stock_accounts.append(acct)
 
     def OnNewData(self, bstrUserID, bstrData):
+        self.rows += 1
         f = bstrData.split(",")
         if len(f) < 46:
+            self.short_rows += 1
             return
-        key = (f[45], f[2], f[30])
+        # The seq SendFutureOrderCLR/SendStockOrder returned sits at idx45 in the 2.13.58 rows
+        # pinned 8/14, while the manual puts SeqNo at idx47 and 2.13.59 appended Timefff after
+        # it — match it by value so a layout change cannot drop every fill report silently.
+        at = tuple(i for i, x in enumerate(f) if len(x) == 13 and x.isdigit())
+        seqs = tuple(sorted({f[i] for i in at}))
+        key = (seqs, f[2], f[30])
         if key in self.seen:  # session-day replay + duplicated TS rows
             return
         self.seen.add(key)
-        if f[2] == "D" and f[45]:
-            self.fills.setdefault(f[45], []).append({
-                "market": f[1],                                   # TF / TS / TC
-                "symbol": f[8],                                   # RESOLVED contract / ticker
-                "price": float(f[11]) if f[11] else 0.0,
-                "qty": float(f[20]) if f[20] else 0.0,            # lots (TF) / SHARES (TS, TC)
-                "fill_id": f[38],                                 # 成交編號
-            })
+        if f[2] != "D":
+            return
+        self.d_rows += 1
+        self.d_shapes.add((len(f), at))
+        if not seqs:
+            self.d_no_seq += 1
+        # columns 8/11/20 are pinned on 2.13.58 only: a row they do not fit is not booked, the
+        # order stays unconfirmed and the reconciler parks it instead of booking a wrong fill
+        try:
+            price, qty = float(f[11] or 0), float(f[20] or 0)
+        except ValueError:
+            price = qty = 0.0
+        if qty <= 0 or (f[1] == "TF" and not CAPITAL_FUT_RE.match(f[8])):
+            self.d_unfit += 1
+            logging.warning(f"capital fill row not booked: {f[1]} fields={len(f)} seq_at={list(at)} "
+                            "— contract/qty columns do not fit")
+            return
+        logging.info(f"capital fill row: {f[1]} {f[8]} fields={len(f)} seq_at={list(at)}")
+        fill = {
+            "market": f[1],                                   # TF / TS / TC
+            "symbol": f[8],                                   # RESOLVED contract / ticker
+            "price": price,
+            "qty": qty,                                       # lots (TF) / SHARES (TS, TC)
+            "fill_id": f[38],                                 # 成交編號
+        }
+        # seq_idx: which column held this seq — the live check that ours is idx47 on 2.13.59
+        # before idx30 is dropped from the candidates
+        for seq in seqs:
+            self.fills.setdefault(seq, []).append(dict(fill, seq_idx=[i for i in at if f[i] == seq]))
+
+    def diag(self):
+        return (f"rows={self.rows} short={self.short_rows} fill_rows={self.d_rows} "
+                f"fill_rows_without_seq={self.d_no_seq} fill_rows_unfit={self.d_unfit} fill_shapes={sorted(self.d_shapes)} "
+                f"solace={self.solace} reply_code={self.reply_code} complete={self.reply_complete} "
+                f"same_thread={self.login_thread == threading.get_ident()}")
 
 
 class _Session:
@@ -174,69 +259,200 @@ def _pump_until(cond, timeout):
 
 def _get_session(env):
     """Process-wide singleton: one login + report connection, reused. Fails
-    loudly at connect time so the 602 identity trap is hit before any order."""
+    loudly at connect time so the 602 identity trap is hit before any order.
+    After a lost login (SESSION_LOST_CODES) a failed re-login backs off."""
     global _session
     with _lock:
         if _session is not None:
             return _session
-
-        _init_com()
-        login_id, password = capital_vault.resolve(env)
-        if not login_id or not password:
-            raise ValueError("capital_api_key / capital_password missing from .env")
-        if (blocked := capital_vault.login_blocked(login_id, password)):
-            raise CapitalError(f"login not attempted: 群益 answered code={blocked} to these "
-                               "credentials — re-enter the trading password first")
-
-        center = comtypes.client.CreateObject(sk.SKCenterLib, interface=sk.ISKCenterLib)
-        reply = comtypes.client.CreateObject(sk.SKReplyLib, interface=sk.ISKReplyLib)
-        order = comtypes.client.CreateObject(sk.SKOrderLib, interface=sk.ISKOrderLib)
-        events = _Events()
-        conns = [comtypes.client.GetEvents(reply, events),
-                 comtypes.client.GetEvents(order, events)]
-
-        code = center.SKCenterLib_Login(login_id, password)
-        capital_vault.record_login(login_id, password, code)
-        if code not in (0, 2003):
-            msg = center.SKCenterLib_GetReturnCodeMessage(code)
-            raise CapitalError(
-                f"login failed code={code} {msg}"
-                + (" — 602 means this process is NOT under a password-logon Administrator "
-                   "session (NSSM ObjectName / schtasks); see capital-broker.md Step 2"
-                   if code == 602 else ""))
-
-        if (rc := order.SKOrderLib_Initialize()) != 0:
-            raise CapitalError(f"SKOrderLib_Initialize code={rc}")
-        if (rc := order.ReadCertByID(login_id)) != 0:
-            raise CapitalError(f"ReadCertByID code={rc} (cert/identity — see 602 notes)")
-
-        if (rc := order.GetUserAccount()) != 0:
-            raise CapitalError(f"GetUserAccount code={rc}")
-        # One OnAccount per account; pump a grace window after the first so a
-        # late TS/TF row isn't dropped for the process lifetime.
-        _pump_until(lambda: bool(events.futures_accounts or events.stock_accounts), 10)
-        grace = time.time() + 2
-        while time.time() < grace:
-            pythoncom.PumpWaitingMessages()
-            time.sleep(0.05)
-        if not events.futures_accounts and not events.stock_accounts:
-            raise CapitalError("GetUserAccount returned no TF/TS accounts — declaration "
-                               "not signed, or no account of that market exists")
-
-        # Order/fill reports; connect replays the whole session day (deduped
-        # in _Events). 0 = success.
-        if (rc := reply.SKReplyLib_ConnectByID(login_id)) != 0:
-            raise CapitalError(f"SKReplyLib_ConnectByID code={rc}")
-
-        s = _Session()
-        s.center, s.reply, s.order, s.events = center, reply, order, events
-        s.login_id = login_id
-        s.futures_account = events.futures_accounts[0] if events.futures_accounts else None
-        s.stock_account = events.stock_accounts[0] if events.stock_accounts else None
-        s._conns = conns
-        logging.info(f"capital login OK: TF={s.futures_account} TS={s.stock_account}")
+        _load_relogin()
+        wait = _relogin["until"] - time.time()
+        if wait > 0:
+            raise CapitalError(f"群益 login not retried yet: the connection was lost, next try in {int(wait) + 1}s")
+        try:
+            s = _new_session(env)
+        except Exception:
+            if _relogin["n"] or _restart["needed"]:
+                _arm_relogin_backoff()
+            raise
+        _relogin.update(n=0, until=0.0)
+        _save_relogin()
         _session = s
         return _session
+
+
+# Desktop app, after a lost login: while the network is down every round with an order would run a
+# full Login (CreateObject + up to 12 s of OnAccount pumping) — wait 30 s, doubling to 2 min,
+# between attempts; a good login clears it. The cap is short because a stop waits it out once the
+# network is back. Armed only by a lost-login code, so a first login and the wake reset retry at
+# once as before.
+# No shortcut for reduce / close orders: every attempt is a full Login, and the manual's code 9997
+# SK_ERROR_LOGIN_FAIL_LIMIT (登入失敗已達五次，請重啟API) would leave this process unable to send
+# anything, stops included, until it restarts — more attempts during an outage only bring that
+# closer, to save at most 2 min.
+RELOGIN_BACKOFF_S, RELOGIN_BACKOFF_MAX_S = 30, 120
+# login waits this long for the reply link (OnComplete) before sending anyway;
+# flatten logs in too, so the user's close-all pays it once
+REPLY_READY_S = 8
+_relogin = {"n": 0, "until": 0.0, "loaded": False}
+# The backoff outlives the process on the desktop: after 9997 the reconciler exits for a fresh one
+# (restart_needed), and that one must not log in again the moment it starts. Same __file__-derived
+# state dir as _REFRESH_FLAG.
+_RELOGIN_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                             "state", "capital_relogin.json")
+
+
+def _desktop():
+    return os.environ.get("BLAVE_AGENT_LOCAL") == "1"
+
+
+# A close the user pressed (manager/flatten.py, manager/close_symbol.py) sets OWN_BACKOFF_ENV in its
+# own process: 9997 counts per process, so its login must not wait out the reconciler's backoff, and
+# its failures must not stretch it. It keeps an in-memory backoff of its own as before.
+OWN_BACKOFF_ENV = "BLAVE_CAPITAL_OWN_BACKOFF"
+
+
+def _shared_backoff():
+    return _desktop() and os.environ.get(OWN_BACKOFF_ENV) != "1"
+
+
+def _load_relogin():
+    if _relogin["loaded"]:
+        return
+    if not _shared_backoff():
+        _relogin["loaded"] = True
+        return
+    try:
+        d = load_json(_RELOGIN_PATH, encoding="utf-8")
+    except FileNotFoundError:
+        _relogin["loaded"] = True
+        return
+    except OSError:
+        return  # still locked after the retries: read it again next time, not "no backoff" for good
+    except ValueError:
+        _relogin["loaded"] = True
+        return
+    _relogin["loaded"] = True
+    try:
+        n, until = int(d["n"]), float(d["until"])
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return
+    # a broken file (inf / nan) or a clock set back must not hold every order, stops included,
+    # for longer than one ordinary wait
+    if not math.isfinite(until) or n < 0:
+        return
+    _relogin["n"], _relogin["until"] = min(n, 16), min(until, time.time() + RELOGIN_BACKOFF_MAX_S)
+
+
+def _save_relogin():
+    if not _shared_backoff():
+        return
+    try:
+        if not _relogin["n"]:
+            if os.path.exists(_RELOGIN_PATH):
+                os.remove(_RELOGIN_PATH)
+            return
+        tmp = f"{_RELOGIN_PATH}.{os.getpid()}.tmp"  # every order process writes this file
+        os.makedirs(os.path.dirname(_RELOGIN_PATH), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"n": _relogin["n"], "until": _relogin["until"]}, f)
+        atomic_replace(tmp, _RELOGIN_PATH)
+    except OSError:
+        pass  # the in-memory backoff still holds for this process
+
+
+def _arm_relogin_backoff():
+    _relogin["until"] = time.time() + min(RELOGIN_BACKOFF_S * 2 ** _relogin["n"], RELOGIN_BACKOFF_MAX_S)
+    _relogin["n"] += 1
+    _save_relogin()
+
+
+# SKCOM manual V2.13.59: 9997 SK_ERROR_LOGIN_FAIL_LIMIT 登入失敗已達五次，請重啟API — no login in
+# this process can succeed any more. Desktop app: flag it; the reconciler exits between rounds and
+# the daemon starts a fresh one (a new process's login is the path verified on test-4). Cloud
+# boxes keep their old behaviour.
+LOGIN_LIMIT_CODE = 9997
+_restart = {"needed": False}
+
+
+def restart_needed():
+    return _restart["needed"]
+
+
+def _new_session(env):
+    _init_com()
+    login_id, password = capital_vault.resolve(env)
+    if not login_id or not password:
+        raise ValueError("capital_api_key / capital_password missing from .env")
+    if (blocked := capital_vault.login_blocked(login_id, password)):
+        raise CapitalError(f"login not attempted: 群益 answered code={blocked} to these "
+                           "credentials — re-enter the trading password first")
+
+    center = comtypes.client.CreateObject(sk.SKCenterLib, interface=sk.ISKCenterLib)
+    reply = comtypes.client.CreateObject(sk.SKReplyLib, interface=sk.ISKReplyLib)
+    order = comtypes.client.CreateObject(sk.SKOrderLib, interface=sk.ISKOrderLib)
+    events = _Events()
+    events.login_thread = threading.get_ident()  # COM events only reach the thread that pumps
+    conns = [comtypes.client.GetEvents(reply, events),
+             comtypes.client.GetEvents(order, events)]
+
+    capital_vault.set_log_path(center)
+    code = center.SKCenterLib_Login(login_id, password)
+    capital_vault.record_login(login_id, password, code, auto=True)
+    if code == LOGIN_LIMIT_CODE and _desktop():
+        _restart["needed"] = True
+    if code not in (0, 2003):
+        msg = center.SKCenterLib_GetReturnCodeMessage(code)
+        raise CapitalError(
+            f"login failed code={code} {msg}"
+            + (" — 602 means this process is NOT under a password-logon Administrator "
+               "session (NSSM ObjectName / schtasks); see capital-broker.md Step 2"
+               if code == 602 else ""))
+
+    if (rc := order.SKOrderLib_Initialize()) != 0:
+        raise CapitalError(f"SKOrderLib_Initialize code={rc}")
+    if (rc := order.ReadCertByID(login_id)) != 0:
+        raise CapitalError(f"ReadCertByID code={rc} (cert/identity — see 602 notes)")
+
+    if (rc := order.GetUserAccount()) != 0:
+        raise CapitalError(f"GetUserAccount code={rc}")
+    # One OnAccount per account; pump a grace window after the first so a
+    # late TS/TF row isn't dropped for the process lifetime.
+    _pump_until(lambda: bool(events.futures_accounts or events.stock_accounts), 10)
+    grace = time.time() + 2
+    while time.time() < grace:
+        pythoncom.PumpWaitingMessages()
+        time.sleep(0.05)
+    if not events.futures_accounts and not events.stock_accounts:
+        raise CapitalError("GetUserAccount returned no TF/TS accounts — declaration "
+                           "not signed, or no account of that market exists")
+
+    # Order/fill reports; connect replays the whole session day (deduped
+    # in _Events). 0 = success.
+    if (rc := reply.SKReplyLib_ConnectByID(login_id)) != 0:
+        raise CapitalError(f"SKReplyLib_ConnectByID code={rc}")
+    # rc 0 = the request went out, not that the link is up. Wait a little for
+    # OnComplete, then send anyway: nothing has shown yet that it always fires,
+    # and an order whose report never comes is parked by the reconciler.
+    t0 = time.time()
+    if _pump_until(lambda: events.reply_complete, REPLY_READY_S):
+        logging.info(f"capital reply ready in {time.time() - t0:.1f}s (code={events.reply_code})")
+    else:
+        try:
+            linked = reply.SKReplyLib_IsConnectedByID(login_id)
+        except Exception as e:
+            linked = f"{type(e).__name__}"
+        logging.warning(f"capital reply not complete after {REPLY_READY_S}s (code={events.reply_code}, "
+                        f"IsConnectedByID={linked}) — sending anyway")
+
+    s = _Session()
+    s.center, s.reply, s.order, s.events = center, reply, order, events
+    s.login_id = login_id
+    s.futures_account = events.futures_accounts[0] if events.futures_accounts else None
+    s.stock_account = events.stock_accounts[0] if events.stock_accounts else None
+    s._conns = conns
+    logging.info(f"capital login OK: TF={s.futures_account} TS={s.stock_account}")
+    return s
 
 
 def reset_session():
@@ -244,6 +460,32 @@ def reset_session():
     global _session
     with _lock:
         _session = None
+
+
+# sNewClose: 0 新倉, 1 平倉, 2 自動. Under 自動 a close larger than the position closes what is there
+# and opens the rest; a 平倉 order larger than the opposing position is refused whole (TAIFEX rule on
+# open/close codes) — what 統一's opencloseflag "1" gets as 9868. So with CLOSE_CODE_ON a reduce goes
+# as 1 and a second close cannot open the reverse. Off until a live TMF run shows 群益 takes a 平倉
+# market IOC, refuses the over-close (and with which code), and counts a close still queued in the
+# pre-open (capital-local-impl-2026-11-05 D3). Entries stay 2, the live-tested setting.
+CLOSE_CODE_ON = False
+
+
+def _new_close_code(intent):
+    return 1 if CLOSE_CODE_ON and intent == "reduce" else 2
+
+
+# Return codes that mean THIS login is gone and only a new one helps — SKCOM manual V2.13.59
+# (CapitalAPI_2.13.59.zip) return-code table, by its own wording:
+#   1000 SK_ERROR_LOGIN_FIRST          請先由Center 進行登入動作
+#   1041 SK_ERROR_SERVER_NOT_CONNECTED 與主機尚未連線
+#   1108 SK_ERROR_TELNET_SERVER_FAIL   因網路異常，無法連線
+#   1109 SK_ERROR_THERE_IS_NO_TOKEN    因登入未取得時效token，請重新登入
+# Left out on purpose: 1020 SK_ERROR_LOGIN_INVALID (the table gives no meaning), the 3xxx
+# SK_SUBJECT_CONNECTION_* (connection-event subjects, not order return codes), 5xxx (proxy orders,
+# unused here). Desktop app only, same reason as the reconciler's wake reset: the in-process
+# re-login has not been run on a cloud machine, which keeps its old behaviour.
+SESSION_LOST_CODES = frozenset({1000, 1041, 1108, 1109})
 
 
 # ── order send + confirmation ────────────────────────────────────────────────
@@ -255,11 +497,23 @@ def _send(sess, send_fn, fields):
     if ncode != 0:
         err = sess.center.SKCenterLib_GetReturnCodeMessage(ncode)
         guard.audit("order_error", code=ncode, error=err, **fields)
+        # these codes refuse the order on this side (no sequence number), so nothing is in flight:
+        # the next order logs in again instead of sending through the dead login every round
+        if ncode in SESSION_LOST_CODES and _desktop():
+            reset_session()
+            with _lock:
+                _arm_relogin_backoff()
+            logging.info(f"capital session dropped after code={ncode}: logging in again in "
+                         f"{int(_relogin['until'] - time.time()) + 1}s")
         raise CapitalError(f"order rejected code={ncode}: {err} (msg={msg!r})")
     seq_no = str(msg).strip()
     guard.audit("order_sent", seq_no=seq_no, **fields)
     _request_snapshot_refresh()
     return seq_no
+
+
+def _seq_idx(rows):
+    return sorted({i for r in rows for i in r.get("seq_idx") or ()})
 
 
 def _await_fill(sess, seq_no, sent_symbol, timeout):
@@ -289,7 +543,15 @@ def _await_fill(sess, seq_no, sent_symbol, timeout):
             "fill_qty": qty,                   # lots (futures) / SHARES (stocks, both periods)
             "avg_fill_price": avg,
             "fill_ids": [r["fill_id"] for r in rows],
+            "seq_idx": _seq_idx(rows),
             "market": rows[0]["market"]}
+
+
+def _diag(sess):
+    try:  # a log line must never fail an order the broker already accepted
+        return sess.events.diag()
+    except Exception as e:
+        return type(e).__name__
 
 
 def _finish(sess, seq_no, symbol, timeout, fields):
@@ -297,11 +559,12 @@ def _finish(sess, seq_no, symbol, timeout, fields):
     if result["status"] == "filled":
         guard.audit("order_filled", seq_no=seq_no, fill_qty=result["fill_qty"],
                     avg_fill_price=result["avg_fill_price"],
-                    resolved_symbol=result["symbol"], **fields)
+                    resolved_symbol=result["symbol"], seq_idx=result.get("seq_idx"), **fields)
         _request_snapshot_refresh()  # fill may land after the send-time tick
     logging.info(
         f"capital {fields['action']} {symbol} {fields['qty']} {fields['unit']} → "
-        f"{result['status']} filled={result['fill_qty']} avg={result['avg_fill_price']:.2f}")
+        f"{result['status']} filled={result['fill_qty']} avg={result['avg_fill_price']:.2f}"
+        + (f" seq_idx={result.get('seq_idx')}" if result["status"] == "filled" else f" — reports {_diag(sess)}"))
     return result
 
 
@@ -332,10 +595,14 @@ def _late_rows(sess, r, want, fields):
     qty = sum(x["qty"] for x in got)
     if qty > r["fill_qty"]:
         r = dict(r, status="filled", symbol=got[0]["symbol"], fill_qty=qty, market=got[0]["market"],
-                 avg_fill_price=sum(x["price"] * x["qty"] for x in got) / qty, fill_ids=[x["fill_id"] for x in got])
+                 avg_fill_price=sum(x["price"] * x["qty"] for x in got) / qty, fill_ids=[x["fill_id"] for x in got],
+                 seq_idx=_seq_idx(got))
         guard.audit("order_filled", seq_no=r["seq_no"], fill_qty=qty, avg_fill_price=r["avg_fill_price"],
-                    resolved_symbol=r["symbol"], late=True, **fields)
+                    resolved_symbol=r["symbol"], seq_idx=r["seq_idx"], late=True, **fields)
         _request_snapshot_refresh()
+    if qty < want:
+        logging.warning(f"capital {r['seq_no']}: {qty:g}/{want} confirmed after the late wait — "
+                        f"reports {_diag(sess)}")
     return r
 
 
@@ -344,8 +611,10 @@ def _check_halt(fields):
         guard.audit("order_denied_halt", **fields)
         raise guard.Halted(
             f"state/HALT is set ({guard.halt_info()}) — entry order for "
-            f"{fields['symbol']} refused before reaching the broker. Closes/sells "
-            f"still work. Only the user may clear the halt (guard.clear_halt).")
+            f"{fields['symbol']} refused before reaching the broker. Trading is "
+            f"paused. Only the user resumes trading "
+            f"(啟動下單 on the 自動下單 page); never clear the halt for them. "
+            f"The one exception is the user's own program: python3 -m lib.halt_release (AGENTS.md › Kill Switch).")
 
 
 # ── futures ──────────────────────────────────────────────────────────────────
@@ -357,15 +626,18 @@ def place_futures_market_order(env, symbol, action, lots, intent, confirm_timeou
     symbol: near-month alias only ('TX00' 大台 / 'MTX00' 小台 / 'TM0000' 微台).
     action: 'buy'|'sell'. lots: 口數 (int ≥ 1).
     intent: REQUIRED, 'entry'|'reduce' — sNewClose=2 can't tell opening from
-    closing, so the caller must declare it: 'entry' is blocked under HALT,
-    'reduce' (flattening) always passes. Declaring a real entry as 'reduce'
-    defeats the kill switch — don't.
+    closing, so the caller must declare it: under HALT both are refused, but
+    'reduce' passes inside the user's explicit close (lib/guard close pass).
+    Declaring a real entry as 'reduce' defeats that — don't.
 
     Returns _await_fill()'s dict; 'filled' carries the RESOLVED contract
     (e.g. TM2608) in 'symbol' — reconcile against that, not the alias.
     An order that looks short or unconfirmed after confirm_timeout waits up to
     LATE_REPORT_S more for late fill rows (_late_rows); still 'sent' after that
-    means accepted but unconfirmed — the reconciler records it for the user."""
+    means accepted but unconfirmed — the reconciler records it for the user.
+    Raises ctpro_route.RoutedToCTPro first while 群益 sends through CTPro."""
+    if ctpro_route:
+        ctpro_route.refuse("capital", symbol, action=action, qty=lots, intent=intent)
     if action not in ("buy", "sell"):
         raise ValueError(f"action must be 'buy' or 'sell', got {action!r}")
     if intent not in ("entry", "reduce"):
@@ -379,7 +651,8 @@ def place_futures_market_order(env, symbol, action, lots, intent, confirm_timeou
         raise ValueError(f"lots must be >= 1, got {lots}")
 
     fields = {"venue": "capital", "market": "futures", "symbol": symbol,
-              "action": action, "qty": lots, "unit": "lots", "intent": intent}
+              "action": action, "qty": lots, "unit": "lots", "intent": intent,
+              "new_close": _new_close_code(intent)}
     guard.check_restart_stop(fields["intent"], fields)  # before the SKCOM login
     _check_halt(fields)
 
@@ -394,7 +667,7 @@ def place_futures_market_order(env, symbol, action, lots, intent, confirm_timeou
     p.sTradeType = 1        # IOC — 'M' market price is only valid with IOC/FOK
     p.bstrPrice = "M"
     p.nQty = lots
-    p.sNewClose = 2         # auto 新倉/平倉 — the live-tested setting
+    p.sNewClose = _new_close_code(intent)
     p.sDayTrade = 0
     p.sReserved = 0
 
@@ -424,8 +697,8 @@ def place_stock_order(env, symbol, action, lots, price=None, confirm_timeout=15)
     price: numeric limit price (nSpecialTradeType=2) or None for market
     (nSpecialTradeType=1, bstrPrice '0'). ROD in both cases; a limit order
     resting unfilled returns status 'sent' at timeout — that is not a failure.
-    Buys are entries (HALT-blocked); sells reduce a long-only cash account
-    (sFlag=0 現股) and always pass.
+    Buys are entries; sells reduce a long-only cash account (sFlag=0 現股).
+    Both are HALT-blocked outside a close pass.
 
     T+2 settlement is NOT pre-checked by the broker (live-verified): an
     unfunded account's buy still fills — remind the user to fund by T+2."""
@@ -475,7 +748,7 @@ def place_odd_lot_order(env, symbol, action, shares, price, confirm_timeout=15):
     1067 (live-measured); nTradeType=0 ROD + nSpecialTradeType=2 限價.
     Matching runs every 5s from 09:10; unfilled orders do NOT carry over to
     the 盤後零股 window. Reports come back under market type 'TC', not 'TS'.
-    Buys are entries (HALT-blocked); sells always pass."""
+    Buys are entries, sells reduces; both HALT-blocked outside a close pass."""
     if action not in ("buy", "sell"):
         raise ValueError(f"action must be 'buy' or 'sell', got {action!r}")
     shares = int(shares)
@@ -545,7 +818,8 @@ def format_qty(env: dict, symbol: str, qty: float, price: float = None) -> str:
     signal) for anything below 1 lot; never silently floors to 0."""
     lots = float(qty)
     if lots < 1:
-        raise ValueError(f"capital: {qty} lots is below the 1-lot minimum")
+        from lib import reject_token   # the token is what flatten counts as dust
+        raise ValueError(reject_token.tag(reject_token.BELOW_MIN_SIZE, f"capital: {qty} lots is below the 1-lot minimum"))
     return str(int(round(lots)))
 
 
@@ -556,18 +830,31 @@ def close_position_partial(env: dict, symbol: str, direction: str, qty: float,
     not the alias — translate before calling place_futures_market_order,
     which only accepts near-month aliases. `direction` is the position being
     closed ('long'/'short'); the closing order is the opposite action."""
+    if ctpro_route:
+        ctpro_route.refuse("capital", symbol, direction=direction, qty=qty, intent="reduce")
     alias = _alias_for_resolved(symbol)
     action = "sell" if direction == "long" else "buy"
     lots = int(round(float(qty)))
     if lots < 1:
         raise ValueError(f"capital: {qty} lots is below the 1-lot minimum")
     result = place_futures_market_order(env, alias, action, lots, intent="reduce")
+    got = float(result.get("fill_qty") or 0)
+    if got > lots + 1e-9:
+        # a 1-lot close cannot fill 2: the report was misread. Booked as is, the lots past zero
+        # open a reverse position in the book the account never held; 'sent' + 0 sends flatten
+        # down its unconfirmed-close path: parked for the reconciler, whose account read settles it
+        logging.error(f"capital close {alias} {action} {lots} lots: {got:g} reported filled — "
+                      f"more than sent, returned as sent/0 (seq {result.get('seq_no')})")
+        guard.audit("order_overfill_refused", venue="capital", symbol=alias, lots=lots, fill_qty=got,
+                    seq_no=result.get("seq_no"), source="close_position_partial")
+        result = dict(result, status="sent", fill_qty=0.0, avg_fill_price=0.0)
     return {
         "avg_price": result.get("avg_fill_price") or 0.0,
         "executed_qty": result.get("fill_qty") or 0.0,
         "exchange": "capital",
         "resolved_symbol": result.get("symbol"),
         "status": result.get("status"),
+        "seq_no": result.get("seq_no"),  # flatten parks an unconfirmed close under it
     }
 
 

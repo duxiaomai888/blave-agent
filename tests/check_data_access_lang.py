@@ -57,9 +57,11 @@ t("access=0:明講「用戶讀的每一句自己寫、用該輪語言」,而且�
 for need, label in [
     (r"holder concentration", "哪些是 Blave 專屬資料"),
     (r"card trial", "什麼條件才有(試用)"),
-    (r"cloud machine", "什麼條件才有(雲端主機)"),
+    (r"Blave Agent plan or cloud\s+machine", "什麼條件才有(Agent 方案或主機)"),
+    (r"an API plan", "什麼條件才有(API 方案)"),
+    (r"\(plan billing\) not available\s+until a Blave Agent plan or an API plan is started", "方案制:沒有方案就沒有資料(沒有按小時買)"),
     (r"charged per clock hour of use", "沒有主機也拿得到:按有用到的整點小時收(沒有主機也能買資料)"),
-    (r"balance that covers the hourly data fee", "條件裡有「餘額付得起這一小時」,不只試用與主機"),
+    (r"needs a balance that covers that hour", "事實裡有「餘額付得起這一小時」,不只試用與主機"),
     (r"name which data is missing", "要講缺哪一項"),
     (r"no directions, next steps or prices", "不給指路 / 不報價"),
     (r"once per conversation", "一次對話只講一次(marker)"),
@@ -91,12 +93,24 @@ def facts(why):
 for why, need in [("signed_out", "the user is not signed in to Blave in this app"),
                   ("no_card", "no card on file"),
                   ("no_balance", "the balance does not cover this hour's data fee"),
+                  ("no_plan", "the account has no plan that includes Blave data"),
+                  ("plan_failed", "the account's plan payment failed"),
                   ("unknown", "the account status could not be read this turn")]:
     b, f = facts(why)
     t(f"WHY={why}:Facts 那句講的是這個原因,而且有「講真正的原因」那條", need in f and RULE in b)
     if why != "signed_out":
         t(f"WHY={why}:事實句說「登入著」,沒有任何「sign in」條件句", "the user is signed in;" in f
           and not re.search(r"\bsign(ing)? in\b|not signed in", f))
+# 回覆那句只講「要有方案」(Wei 10-30:不列條件清單、不提 API 方案);事實段照舊完整,給模型判斷用
+_reply = lambda b: b[b.index("your reply must:"):b.index("Say it once per conversation")]
+for why in (None, "no_plan", "no_balance", "signed_out"):
+    b, _ = facts(why)
+    r = _reply(b)
+    t(f"WHY={why}:回覆只要一句「要有方案」/「先登入」,不列條件、不提 API 方案／試用／按小時",
+      ("needs signing in to Blave first" in r if why == "signed_out" else "needs a plan" in r)
+      and ("needs a plan" not in r if why == "signed_out" else "signing in" not in r)
+      and "not list conditions" in r and "not mention an API plan, the card trial or hourly billing" in r
+      and "give the conditions" not in b and not re.search(r"a (cloud|Blave Agent) plan or an API plan\)", r))
 for why in (None, "bogus"):
     b, f = facts(why)
     t(f"WHY={'未帶(舊外殼)' if why is None else '認不得'}:Facts 原文不變、沒有那條規則", f == FACTS_PLAIN and RULE not in b)
@@ -111,12 +125,16 @@ t("access=1 照舊有內容、access 未設時整段不出", bool(one)
 # 教模型認一個永遠不會到的 403,等於那條路上沒有規則。
 t("access=1:不再教模型認已經不存在的 DATA_NOT_INCLUDED", "DATA_NOT_INCLUDED" not in one)
 for need, label in [
-    (r"`ERR007`", "扣不到這一小時的資料費"),
+    (r"`ERR007`", "扣不到這一小時的資料費,或方案制下沒有含資料的方案"),
+    (r"no plan that includes data", "ERR007 的方案制那一半"),
+    (r"no data until a Blave Agent plan or\s+an API plan is started", "Billing:方案制沒有方案就沒有資料"),
     (r"`ERR005`", "key 被刪／撤銷"),
     (r"`KEY_SCOPE`", "越權"),
     (r"per clock hour", "按小時、不是按次"),
     (r"can therefore cost the user money", "成功的呼叫也會花到錢"),
-    (r"never state a rate, currency or deadline the body did not", "不准自己編費率／期限"),
+    (r"[Nn]ever state a rate, currency or deadline the body did not", "不准自己編費率／期限"),
+    (r"Convey that the data stopped and that it needs a plan; do not mention an API plan", "ERR007:只講要有方案,不提 API 方案"),
+    (r"own code with a key they created themselves.*references/billing\.md", "例外:自己寫程式用自己的 key,照 billing.md"),
     (r"not wording for the user", "一樣不給可抄的成品句"),
     (r"fetch_kline", "公開 K 線照舊"),
 ]:

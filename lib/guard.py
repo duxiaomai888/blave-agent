@@ -1,28 +1,39 @@
 """
 Trading guard: filesystem kill switch + append-only order audit log.
 
-Why this exists: every safety rule in AGENTS.md (verify-then-report,
-iteration brakes) runs through the model following instructions. This is the
-one brake that does NOT: if the file state/HALT exists, no new-exposure order
-leaves this machine, regardless of what the agent believes it is doing.
+Why this exists: most safety rules in AGENTS.md (verify-then-report) run
+through the model following instructions; the iteration brakes are counted in
+lib/iterate.py, which prevents misuse but is not a sandbox. This is the one
+money brake that does NOT depend on the model: if the file state/HALT exists, no order leaves this
+machine, regardless of what the agent believes it is doing.
 lib/order_*.py enforces it inside the transport layer, so every path that
 uses the lib — strategies, reconciler, TWAP slices, ad-hoc scripts — is
 covered without any caller opting in.
 
-HALT semantics — blocks NEW EXPOSURE only:
-- Blocked while halted: entry orders (anything that opens or adds to a
-  position).
-- Still allowed: reduce-only closes, protective SL/TP orders, cancels.
-  A kill switch that traps a losing position is worse than none — flattening
-  must always work under halt.
+HALT semantics — a full freeze (Wei 2026-10-17, 0.1.27):
+- Blocked while halted: every order — entries, reduces and closes, a flip's
+  close leg, protective SL/TP. The reconciler sends nothing; a strategy's
+  exit waits for 啟動下單 like its entry does. Orders already resting on the
+  exchange are the exchange's and are left alone.
+- Still allowed: cancels and leverage changes (they open and close nothing;
+  an execution being stopped must still pull its own resting order).
+- The one way to close under HALT is an explicit user close: manager/flatten.py
+  (the 暫停並關閉部位 button) and manager/close_symbol.py hold the close pass
+  (grant_halt_closes), and a close-all leg the reconciler finishes for flatten
+  (paper TW stocks after hours) runs inside halt_close_pass. Reduces only — plus
+  the one armed netted restore, which gives the user back what the bot netted.
 - The file's EXISTENCE is authoritative. Its JSON content ({ts, reason,
   source}) is attribution only — a malformed or hand-touched HALT file still
   halts (fail-closed).
 
-Who trips it: the user (e.g. "全部停止" → agent runs trip_halt), a monitor
-like manager/healthcheck.py on anomalies, or anyone creating state/HALT by
-hand. Clearing requires an explicit user instruction — the agent must NEVER
-clear a halt on its own initiative.
+Who trips it: the user (e.g. "全部停止" → agent runs trip_halt), a safety
+check that finds the book or the account in doubt (reconciler, execute,
+portfolio, settings), or anyone creating state/HALT by hand. Every one of
+those wants nothing to move: a close sized off a book in doubt is itself an
+order in doubt. Only the user clears it, by pressing 啟動下單 — the agent never
+clears a halt, not even when the user asks it to.
+The one exception (Wei 2026-12-15): lib/halt_release.py, for the user's own
+order program, which refuses whenever anything of Blave's could trade.
 
 Audit log: state/audit.jsonl — one JSON line per order attempt, outcome,
 halt denial, and halt change, fsynced per line so it survives a crash.
@@ -35,12 +46,35 @@ import atexit
 import json
 import logging
 import os
+import re
+import sys
 import threading
 import time
+try:
+    from lib.winreplace import atomic_replace
+except ImportError:  # half-updated workspace (lib/winreplace.py not landed): plain replace
+    atomic_replace = os.replace
+try:
+    from lib.winreplace import load_json
+except ImportError:  # half-updated workspace (lib/winreplace.py without load_json): no read retry
+    def load_json(path, **open_kw):
+        with open(path, **open_kw) as f:
+            return json.load(f)
 from datetime import datetime, timezone
+
+try:
+    from lib.accounts import p
+except ImportError:  # half-updated workspace (lib/accounts.py not landed): the same path rule
+    def p(path, account=None):
+        account = account if account is not None else os.environ.get("BLAVE_ACCOUNT")
+        if not account or not re.match(r"^[a-z0-9]{2,20}__a[0-9]{1,3}$", str(account)):
+            return path
+        head, _, rest = str(path).partition("/")
+        return f"{head}/accounts/{account}/{rest}"
 
 HALT_PATH = "state/HALT"
 AUDIT_PATH = "state/audit.jsonl"
+ACCOUNTS_LIST_PATH = "manager/accounts.json"
 
 # In-memory halt flag (2026-08-20 audit): trip_halt's own file write can fail
 # under exactly the condition that most needs a halt — a full disk (measured
@@ -54,23 +88,53 @@ _halt_flag = False
 
 
 class Halted(Exception):
-    """Raised instead of sending an entry order while state/HALT exists."""
+    """Raised instead of sending an order while state/HALT exists (or the
+    restart stop / an account hold refuses it)."""
 
 
 def _now():
     return datetime.now(timezone.utc).isoformat()
 
 
+# Two layers on a machine with several exchange accounts (spec multi-account-per-host v3 §5.4):
+# state/HALT stops every account; state/accounts/<id>/HALT (the legacy account's too) stops one. A
+# process started for one account (BLAVE_ACCOUNT) is halted by either, and its own automatic pauses
+# trip its account's file. A machine with one account trips and reads state/HALT only, as before.
+def account_halt_path(account):
+    return f"state/accounts/{account}/HALT"
+
+
+def _process_account():
+    return os.environ.get("BLAVE_ACCOUNT") or None
+
+
+def account_halted(account):
+    return bool(account) and os.path.exists(account_halt_path(account))
+
+
 def halted():
-    return _halt_flag or os.path.exists(HALT_PATH)
+    return _halt_flag or os.path.exists(HALT_PATH) or account_halted(_process_account())
 
 
-# ── netted restore: the one non-reduce order HALT lets through ─────────────
+def halt_file():
+    """The HALT this process trips: its account's on a machine with several accounts, else state/HALT.
+    Without lib/accounts.py (half-updated workspace) an account process still trips its own."""
+    account = _process_account()
+    if not account:
+        return HALT_PATH
+    try:
+        from lib import accounts
+    except ImportError:
+        return account_halt_path(account)
+    return account_halt_path(account) if accounts.multi_account() else HALT_PATH
+
+
+# ── netted restore: the one non-reduce order a close pass lets through ─────
 # On a one-way account the bot's entry may have been netted into the user's
 # opposite position (lib.venue_wiring._netted_exit). Undoing it is a plain,
 # non-reduce order of at most the recorded netted quantity — the only way to
-# give the user their position back. HALT must not freeze the user's position
-# at the bot's size, so the caller opens this pass for THAT order: this thread
+# give the user their position back. A flatten under HALT must not leave the
+# user's position at the bot's size, so the caller opens this pass for THAT order: this thread
 # only, one order only, and only the symbol, direction and at most the quantity
 # it names. Each order lib's place_market_order offers its own order
 # (arm_restore) before sending; entry_blocked() lets through only an armed
@@ -111,7 +175,8 @@ def arm_restore(symbol, direction, qty, reduce_only=False):
 
 
 def entry_blocked():
-    """HALT blocks an entry order — except the one armed netted restore."""
+    """HALT blocks an entry order — except the one armed netted restore (which
+    check_restart_stop lets this far only inside a close pass)."""
     if not halted():
         return False
     p = getattr(_restore, "pass_", None)
@@ -139,10 +204,14 @@ _RESTART_PASS = frozenset({"cancel", "cancel_all", "leverage", "reset"})
 # the machine stays stopped. command_listener._cmd_close_all writes this pass
 # right before launching manager/flatten.py; flatten claims it (claim_close_all_pass),
 # which lets THAT process's reduce orders through — nothing else, no entry, no
-# SL/TP, no other process. Strategies and the reconciler never hold it.
+# SL/TP. The one other process: lib/sinopac_worker.py sends flatten's 永豐 futures
+# closes, and honours the pass for a reduce whose request says flatten held it
+# (close_all_relay). Strategies and the reconciler never hold it.
 CLOSE_ALL_PASS_PATH = "state/close_all_pass.json"
 CLOSE_ALL_PASS_TTL_S = 120
 _close_all_granted = False
+_close_all_pass_ts = None   # the claimed pass's own stamp: the one flatten hands each account (relay)
+_close_all_relay_local = threading.local()
 
 
 def restart_stopped():
@@ -156,11 +225,13 @@ def claim_close_all_pass():
     than CLOSE_ALL_PASS_TTL_S is void. Code running as this user could forge the
     file — but it could equally delete RESTART_STOP_PATH, so the pass adds no
     power it did not already have, and it is reachable through no argument,
-    environment variable or public lib path."""
-    global _close_all_granted
-    claimed = f"{CLOSE_ALL_PASS_PATH}.{os.getpid()}"
+    environment variable or public lib path (the 永豐 worker's request field is
+    a file the same user writes: the same argument)."""
+    global _close_all_granted, _close_all_pass_ts
+    path = _close_all_pass_path()
+    claimed = f"{path}.{os.getpid()}"
     try:
-        os.rename(CLOSE_ALL_PASS_PATH, claimed)
+        os.rename(path, claimed)
     except OSError:
         return False
     try:
@@ -175,26 +246,187 @@ def claim_close_all_pass():
         except OSError:
             pass
     if ok:
-        _close_all_granted = True
-    audit("close_all_pass_claimed" if ok else "close_all_pass_void")
+        _close_all_granted, _close_all_pass_ts = True, ts
+    audit("close_all_pass_claimed" if ok else "close_all_pass_void",
+          **({"account": _process_account()} if path != CLOSE_ALL_PASS_PATH else {}))
     return ok
 
 
+# Several exchange accounts (spec multi-account-per-host v3 §5.6): one flatten for the whole machine
+# claims the pass above, then hands each account's flatten its own one-time copy — same stamp, same
+# TTL, claimed by that process the same way (claim_close_all_pass, its account's file). Only a process
+# that has just claimed the machine's pass can write one; nothing else reaches these files.
+def _close_all_pass_path():
+    account = _process_account()
+    if not account:
+        return CLOSE_ALL_PASS_PATH
+    try:
+        from lib import accounts
+        several = accounts.multi_account()
+    except ImportError:
+        several = True
+    return f"state/accounts/{account}/close_all_pass.json" if several else CLOSE_ALL_PASS_PATH
+
+
+def relay_close_all_pass(account_ids):
+    """manager/flatten.py's machine-wide run, right after its claim_close_all_pass(): one pass per
+    account. Returns the ids written; none without a claimed machine pass in this process."""
+    if not _close_all_granted or _close_all_pass_ts is None or _process_account():
+        return []
+    done = []
+    for account in account_ids:
+        if not re.match(r"^[a-z0-9]{2,20}(__a[0-9]{1,3})?$", str(account)):
+            continue
+        path = f"state/accounts/{account}/close_all_pass.json"
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with open(tmp, "w") as f:
+                json.dump({"ts": _close_all_pass_ts}, f)
+            atomic_replace(tmp, path)
+            done.append(account)
+        except OSError as e:
+            logging.error(f"guard: close-all pass for {account} not written: {e}")
+    audit("close_all_pass_relayed", accounts=done)
+    return done
+
+
+def close_all_granted():
+    """This process claimed the user's close-all pass (manager/flatten.py). lib/order_sinopac puts it
+    in the request, so the futures worker that sends the close honours it (close_all_relay)."""
+    return _close_all_granted
+
+
+class close_all_relay:
+    """lib/sinopac_worker.py only (tests/check_halt_freeze.py pins the call): one reduce whose
+    requester held the close-all pass passes the restart stop on this thread inside the block.
+    Same trust argument as claim_close_all_pass; nothing but a reduce, and only inside the block."""
+
+    def __init__(self, symbol, source):
+        self.symbol, self.source = symbol, source
+
+    def __enter__(self):
+        _close_all_relay_local.on = True
+        return self
+
+    def __exit__(self, *exc):
+        _close_all_relay_local.on = False
+        return False
+
+
+# The id Blave's own orders carry: "rc" + a UTC timestamp to the microsecond (lib.venue_wiring._cid,
+# the order libs' _cid), at the end of the venue's client id — a broker prefix may come before it
+# (Binance x-YyrV4Thn, Gate.io t-). A venue that adds no prefix matches it whole (fullmatch).
+OWN_CID_RE = re.compile(r"rc\d{18}$")
+
+
+def _order_label(fields):
+    return (fields.get('symbol') or fields.get('instId') or fields.get('contract')
+            or fields.get('currency_pair') or '?')
+
+
 def check_restart_stop(intent, fields=None):
-    """Every order-lib gate calls this before its HALT check: raises Halted for
-    any order intent while the restart record exists. `fields` = the audit dict."""
+    """Every order-lib gate calls this before its own HALT check: raises Halted
+    for any order intent while the restart record exists, and — the HALT
+    freeze — while state/HALT exists. `fields` = the audit dict."""
     fields = fields or {}
-    if intent in _RESTART_PASS or not restart_stopped():
+    # every mutating request in an agent turn, cancels / leverage included: a busy answer to a script's first
+    # step (cancel the old stop, then place the new one) must leave nothing changed, so "Nothing was sent" holds
+    _turn_money_lock(0)   # no waiting here (see TURN_MONEY_LOCK)
+    if intent in _RESTART_PASS:
         return
-    if _close_all_granted and intent == "reduce":
+    if restart_stopped():
+        granted = _close_all_granted or getattr(_close_all_relay_local, "on", False)
+        if not (granted and intent == "reduce"):
+            audit("order_denied_restart", **{**fields, "intent": intent})
+            raise Halted(
+                f"the machine restarted and trading is stopped until the user presses "
+                f"啟動下單 — {intent} order for {_order_label(fields)} "
+                f"refused before reaching the venue (closes included). Never remove "
+                f"{RESTART_STOP_PATH} yourself.")
         audit("order_allowed_close_all", **{**fields, "intent": intent})
+    _check_halt_freeze(intent, fields)
+
+
+# ── HALT close pass: the user's explicit close while trading is paused ───────
+# Process-wide for a process that exists only to close (manager/flatten.py,
+# manager/close_symbol.py — tests/check_halt_freeze.py enumerates the callers);
+# thread-local in lib/sinopac_worker.py for one reduce whose requester held it
+# (the request carries it, lib/order_sinopac._submit_futures). Same
+# trust argument as claim_close_all_pass: code running as this user could just
+# as well delete state/HALT, so the pass adds no power — it keeps the freeze
+# from being bypassed by accident, not by intent.
+_halt_closes_granted = False
+_halt_close_local = threading.local()
+
+
+def grant_halt_closes(source):
+    """manager/flatten.py and manager/close_symbol.py only: this process may
+    send reduce orders (and flatten's armed netted restore) under HALT."""
+    global _halt_closes_granted
+    _halt_closes_granted = True
+    audit("halt_close_pass_granted", source=source)
+
+
+class halt_close_pass:
+    """lib/sinopac_worker.py only: one relayed reduce whose requester held the
+    pass — reduces pass HALT on this thread inside the block."""
+
+    def __init__(self, symbol, source):
+        self.symbol, self.source = symbol, source
+
+    def __enter__(self):
+        _halt_close_local.on = True
+        return self
+
+    def __exit__(self, *exc):
+        _halt_close_local.on = False
+        return False
+
+
+def halt_closes_allowed():
+    return _halt_closes_granted or getattr(_halt_close_local, "on", False)
+
+
+_FREEZE_BLOCKS = frozenset(("entry", "reduce", "protective"))
+
+
+def _check_halt_freeze(intent, fields):
+    if intent not in _FREEZE_BLOCKS or not halted():
         return
-    audit("order_denied_restart", **{**fields, "intent": intent})
+    if halt_closes_allowed() and intent in ("reduce", "entry"):
+        # entry goes on to the lib's entry_blocked(): only an armed netted restore passes
+        if intent == "reduce":
+            audit("order_allowed_halt_close", **{**fields, "intent": intent})
+        return
+    audit("order_denied_halt", **{**fields, "intent": intent})
     raise Halted(
-        f"the machine restarted and trading is stopped until the user presses "
-        f"啟動下單 — {intent} order for {fields.get('symbol') or fields.get('instId') or fields.get('contract') or fields.get('currency_pair') or '?'} "
-        f"refused before reaching the venue (closes included). Never remove "
-        f"{RESTART_STOP_PATH} yourself.")
+        f"{halt_on_file()} is set ({halt_info()}) — trading is paused: no order of any kind "
+        f"(entries, closes, SL/TP) is sent until the user presses 啟動下單. "
+        f"{intent} order for {_order_label(fields)} refused before reaching the venue. "
+        f"Closing while paused is the user's explicit close (暫停並關閉部位, or "
+        f"closing that one symbol). Only the user resumes trading "
+        f"(啟動下單 on the 自動下單 page); never clear the halt for them. "
+        f"The one exception is the user's own program: python3 -m lib.halt_release (AGENTS.md › Kill Switch).")
+
+
+def protection_halted_text(symbol, direction, wanted, placed, after_entry):
+    """ProtectionFailed text when HALT refused SL/TP (order libs' place_protective_orders):
+    names only what is actually missing, and the entry only when there was one."""
+    names = {"sl": "stop-loss", "tp": "take-profit"}
+    missing = [names[k] for k in wanted if k not in placed]
+    done = [names[k] for k in wanted if k in placed]
+    what = " and ".join(missing) + (" were" if len(missing) > 1 else " was")
+    if after_entry:
+        head = (f"{symbol} {direction} position is OPEN WITH NO STOP-LOSS"
+                if "sl" in wanted and "sl" not in placed else f"{symbol} {direction} position is open")
+        head += f": the entry filled, then trading was paused (state/HALT) and its {what} not placed"
+    else:
+        head = f"{symbol} {direction}: the {what} not placed — trading is paused (state/HALT)"
+    if done:
+        head += f"; the {' and '.join(done)} went out before the pause"
+    return (f"{head}. A paused machine sends no order and nothing places it later on its own — "
+            f"tell the user now; after they press 啟動下單, place it with place_protective_orders.")
 
 
 # ── account hold: an unconfirmed exchange account gets no order at all ───────
@@ -207,36 +439,39 @@ def check_restart_stop(intent, fields=None):
 # `halt.holds_all` promises, so it is enforced where every order passes: each
 # order lib's gate (check_account_hold), and lib.execute before each child
 # order of a running TWAP / chase. Cancels are not orders and still pass.
-ACCOUNT_GUARD_PATH = "state/venue_account.json"
+ACCOUNT_GUARD_PATH = p("state/venue_account.json")  # this process's account's
 _HOLD_BLOCKS = frozenset(("entry", "reduce", "protective"))
 
 
-def account_held(venue):
+def account_held(venue, account=None):
+    """`account` = the account whose hold counts (the key's owner); None = this process's."""
     if venue == "paper":
         return False  # the simulated account is never someone else's
+    path = ACCOUNT_GUARD_PATH if account in (None, _process_account()) else p("state/venue_account.json", account)
     try:
-        with open(ACCOUNT_GUARD_PATH) as f:
-            state = json.load(f)
+        state = load_json(path)
     except FileNotFoundError:
         return False
     except (OSError, ValueError):
         return True  # unreadable guard state: fail closed, like HALT
     if not isinstance(state, dict) or not venue:
         return False
+    mine = (venue,) if account is None else (venue, account)
     hold = state.get("book_hold")
-    if isinstance(hold, dict) and hold.get("venue") == venue:
+    if isinstance(hold, dict) and hold.get("venue") in mine:
         return True
     # an account-changed trip (or a bind that found one, before the reconciler
     # took it over) holds while its HALT stands
     pending, mark = state.get("pending"), state.get("bind_reset")
-    return ((isinstance(pending, dict) and pending.get("venue") == venue)
-            or (isinstance(mark, dict) and mark.get("venue") == venue
-                and not mark.get("acked"))) and halted()
+    return ((isinstance(pending, dict) and pending.get("venue") in mine)
+            or (isinstance(mark, dict) and mark.get("venue") in mine
+                and not mark.get("acked"))) and (halted() or account_halted(account))
 
 
-def check_account_hold(venue, intent, fields=None):
-    """Every order-lib gate calls this next to check_restart_stop."""
-    if intent not in _HOLD_BLOCKS or not account_held(venue):
+def check_account_hold(venue, intent, fields=None, account=None):
+    """Every order-lib gate calls this next to check_restart_stop (through check_account, which
+    names the key's account)."""
+    if intent not in _HOLD_BLOCKS or not account_held(venue, account):
         return
     fields = fields or {}
     audit("order_denied_account_hold", **{**fields, "intent": intent, "venue": venue})
@@ -247,40 +482,235 @@ def check_account_hold(venue, intent, fields=None):
         f"reaching the venue)")
 
 
+# ── which account a key belongs to (spec multi-account-per-host v3 §4.4) ────
+# A machine can hold several accounts of one venue. The account an order goes to is found from the
+# key it is signed with — its value against every account's key in .env — never from a name or a
+# marker the caller could set. A process started for one account (BLAVE_ACCOUNT) sends only with
+# that account's key, cancels included. On a machine with more than one account, a key that is no
+# account's may still close and cancel (a position it opened must stay closable) but never open,
+# protect or change leverage. A machine with one account is not refused here.
+_UNKNOWN_KEY_BLOCKS = frozenset(("entry", "protective", "leverage"))
+
+
+def check_account(venue, env, intent, fields=None):
+    """Every crypto order-lib gate calls this right after check_restart_stop: the key's account,
+    then that account's HALT and hold."""
+    fields = fields or {}
+    owner = _check_key_account(venue, env, intent, fields) if venue != "paper" else None
+    if owner and owner != _process_account():
+        _check_owner_halt(owner, venue, intent, fields)
+    check_account_hold(venue, intent, fields, account=owner)
+
+
+def _check_owner_halt(owner, venue, intent, fields):
+    """A key of an account this process was not started for (an agent script on a machine with several
+    accounts): that account's own HALT freezes it as state/HALT does — the user's close passes."""
+    if intent not in _FREEZE_BLOCKS or not account_halted(owner):
+        return
+    if intent == "reduce" and halt_closes_allowed():
+        audit("order_allowed_halt_close", **{**fields, "intent": intent, "account": owner})
+        return
+    audit("order_denied_halt", **{**fields, "intent": intent, "account": owner})
+    raise Halted(
+        f"account {owner} is paused ({account_halt_path(owner)}) — no order of any kind is sent with its "
+        f"key until the user starts it again. {intent} order for {_order_label(fields)} refused before "
+        f"reaching the venue. Only the user resumes trading (啟動下單 on the 自動下單 page); "
+        f"never clear the halt for them. "
+        f"This is the account's own pause: lib.halt_release does not lift it — the user starts this account "
+        f"again on the 自動下單 page.")
+
+
+def _check_key_account(venue, env, intent, fields):
+    """The account the order's key belongs to (None on a machine with one account, or for a key
+    that is no account's); raises Halted when this process may not send with it."""
+    try:
+        from lib import accounts
+    except ImportError:
+        # half-updated workspace: lib/accounts.py not landed yet. An account process, or a machine that
+        # has listed accounts, cannot tell whose key this is: refuse rather than guess
+        if _process_account() or os.path.exists(ACCOUNTS_LIST_PATH):
+            audit("order_denied_accounts_lib_missing", **{**fields, "intent": intent, "venue": venue})
+            raise Halted(f"{venue}: lib/accounts.py is missing on a machine with several exchange accounts "
+                         f"— the {intent} order is refused until the workspace update finishes")
+        return None
+    process = accounts.current()
+    multi = accounts.multi_account()
+    if process is None and not multi:
+        return None
+    owners = accounts.key_owners(venue, env or {})
+    if process is not None:
+        if process in owners:
+            return process
+        audit("order_denied_account_mismatch", **{**fields, "intent": intent, "venue": venue,
+                                                  "account": process, "key_account": sorted(owners)})
+        raise Halted(
+            f"{venue}: this process trades account {process}, and the key for this {intent} order "
+            f"is {'account ' + ', '.join(sorted(owners)) if owners else 'no account of this machine'}"
+            f"'s — refused before reaching the venue")
+    if not owners and intent in _UNKNOWN_KEY_BLOCKS:
+        audit("order_denied_unknown_key", **{**fields, "intent": intent, "venue": venue})
+        raise Halted(
+            "這把金鑰不是這台登記的任何帳戶，多帳戶主機上不能用它開倉；請到自動下單頁把它加成帳戶。"
+            f"({venue} {intent} refused before reaching the venue; closes and cancels with it still go)")
+    if len(owners) > 1:
+        # one key under two accounts' names: whose HALT counts cannot be told — the strictest one does
+        halted_owner = next((a for a in sorted(owners) if account_halted(a)), None)
+        return halted_owner or sorted(owners)[0]
+    return next(iter(owners), None)
+
+
+# ── a TW broker's account (coexist spec §2.2, §4.4) ─────────────────────────
+# Its secret is in the vault, not .env, so no key value tells whose an order is: the owner is the one
+# account of that broker on this machine (lib.accounts.owner_of; one per machine). Its order lib checks
+# it in the caller's process, its worker again before the send (the worker runs for no account).
+
+def hand_wired_owner(venue):
+    """The account `venue`'s orders are on a machine with several accounts: the one accounts.json lists,
+    else the bare id. None on a machine with one account (its gate is the one it always was)."""
+    try:
+        from lib import accounts
+        return accounts.owner_of(venue) if accounts.multi_account() else None
+    except (ImportError, AttributeError):   # half-updated workspace: an accounts.py without owner_of
+        return None
+
+
+def hand_wired_halted(venue):
+    """Machine HALT, this process's own, or the broker account's."""
+    return halted() or account_halted(hand_wired_owner(venue))
+
+
+def check_hand_wired_account(venue, intent, fields=None):
+    """A TW broker's order gate, next to check_restart_stop (in the worker inside the user's close
+    passes): a process started for another account is refused, the broker account's HALT freezes the
+    order as state/HALT does (the user's close passes), and its hold holds it."""
+    fields = fields or {}
+    owner = hand_wired_owner(venue)
+    if owner is None:
+        check_account_hold(venue, intent, fields)
+        return
+    process = _process_account()
+    if process is not None and process != owner:
+        audit("order_denied_account_mismatch", **{**fields, "intent": intent, "venue": venue,
+                                                  "account": process, "key_account": [owner]})
+        raise Halted(f"{venue}: this process trades account {process}, and {venue} is account {owner}'s — "
+                     f"the {intent} order is refused before reaching the broker")
+    if owner != process:
+        _check_owner_halt(owner, venue, intent, fields)
+    check_account_hold(venue, intent, fields, account=owner)
+
+
+def halt_on_file():
+    """The HALT file that halts this process: state/HALT first, then its account's."""
+    if os.path.exists(HALT_PATH):
+        return HALT_PATH
+    account = _process_account()
+    return account_halt_path(account) if account_halted(account) else HALT_PATH
+
+
 def halt_info():
     """Attribution dict from the HALT file, or None if not halted.
     Unreadable content still counts as halted — existence is what matters."""
     if not halted():
         return None
     try:
-        with open(HALT_PATH) as f:
-            return json.load(f)
+        return load_json(halt_on_file())
     except Exception:
         return {"reason": "HALT file present but unreadable"}
 
 
-def trip_halt(reason, source):
+def trip_halt(reason, source, **extra):
     """Set the kill switch. source: who tripped it — 'user' / 'healthcheck' /
-    a strategy name. The in-memory flag is set FIRST so this process is
+    a strategy name. `extra`: more fields for the pages (lib/account_bitget's
+    `mismatch`), carried as is by runtime portfolio_reporter.halt_state. The
+    in-memory flag is set FIRST so this process is
     halted even if the file write below fails (full disk); the write failure
     still propagates so callers know the halt did not persist machine-wide."""
     global _halt_flag
     _halt_flag = True
-    os.makedirs(os.path.dirname(HALT_PATH), exist_ok=True)
-    tmp = HALT_PATH + ".tmp"
+    path = halt_file()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
     with open(tmp, "w") as f:
-        json.dump({"ts": _now(), "reason": reason, "source": source}, f)
-    os.replace(tmp, HALT_PATH)
-    audit("halt_tripped", reason=reason, source=source)
+        json.dump({**extra, "ts": _now(), "reason": reason, "source": source}, f)
+    atomic_replace(tmp, path)
+    audit("halt_tripped", reason=reason, source=source,
+          **({"account": _process_account()} if path != HALT_PATH else {}),
+          **({"fields": sorted(extra)} if extra else {}))   # what the HALT carried (lib/halt_release reads it)
 
 
-def clear_halt(source):
-    """Remove the kill switch. Only on explicit user instruction."""
+UNEXPLAINED_MAX = 5
+
+
+def annotate_halt(item):
+    """Add `item` ({park_id, venue, symbol, at, reason}) to the HALT already on, under `unexplained` —
+    ts, reason and source untouched: whoever set it (the user's stop) keeps it, and the platform raises a
+    halt P1 per new park_id from this list (api agent_overview). One entry per park_id, the newest
+    UNEXPLAINED_MAX kept. Never creates a HALT; False when there is none or it cannot be rewritten."""
+    path = halt_on_file()
+    try:
+        info = load_json(path)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(info, dict):
+        return False
+    rows = [r for r in info.get("unexplained") or [] if isinstance(r, dict)
+            and r.get("park_id") != item.get("park_id")] if isinstance(info.get("unexplained"), list) else []
+    info["unexplained"] = (rows + [item])[-UNEXPLAINED_MAX:]
+    tmp = path + ".tmp"
+    try:
+        if not os.path.exists(path):  # released in between: never re-create the HALT
+            return False
+        with open(tmp, "w") as f:
+            json.dump(info, f)
+        atomic_replace(tmp, path)
+    except OSError:
+        return False
+    audit("halt_annotated", park_id=item.get("park_id"), source=info.get("source"))
+    return True
+
+
+def reword_halt(reason, only_if=None, **extra):
+    """Replace the reason (and `extra` fields; None drops one) of the HALT already on — ts and source
+    untouched. `only_if(info)`: checked on the HALT as read here, so a HALT set in between is never
+    reworded. Never creates a HALT; False when there is none, only_if says no, or it cannot be rewritten."""
+    path = halt_on_file()   # an account process's own HALT when that is the one on (coexist spec §4)
+    try:
+        info = load_json(path)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(info, dict) or (only_if is not None and not only_if(info)):
+        return False
+    info["reason"] = reason
+    for k, v in extra.items():
+        if v is None:
+            info.pop(k, None)
+        else:
+            info[k] = v
+    tmp = path + ".tmp"
+    try:
+        if not os.path.exists(path):  # released in between: never re-create the HALT
+            return False
+        with open(tmp, "w") as f:
+            json.dump(info, f)
+        atomic_replace(tmp, path)
+    except OSError:
+        return False
+    audit("halt_reworded", reason=reason, source=info.get("source"))
+    return True
+
+
+def clear_halt(source, account=None):
+    """Remove the kill switch — `account`'s pause instead of state/HALT when given. Called by the
+    user's own 啟動下單 (the runtime's resume command) — never by the agent, even when the user asks:
+    it walks them to that button instead. The agent's one exception is lib/halt_release.py."""
     global _halt_flag
-    _halt_flag = False
-    if os.path.exists(HALT_PATH):
-        os.remove(HALT_PATH)
-    audit("halt_cleared", source=source)
+    path = account_halt_path(account) if account else HALT_PATH
+    # this process's in-memory flag is the pause it trips (halt_file): only clearing that one drops it
+    if (account == _process_account()) if account else halt_file() == HALT_PATH:
+        _halt_flag = False
+    if os.path.exists(path):
+        os.remove(path)
+    audit("halt_cleared", source=source, **({"account": account} if account else {}))
 
 
 def release_memory_halt():
@@ -328,8 +758,7 @@ def halt_info_for(strategy):
     if not os.path.exists(halt_path_for(strategy)):
         return None
     try:
-        with open(halt_path_for(strategy)) as f:
-            return json.load(f)
+        return load_json(halt_path_for(strategy))
     except Exception:
         return {"reason": "scoped HALT present but unreadable"}
 
@@ -341,7 +770,7 @@ def trip_halt_for(strategy, reason, source):
     tmp = halt_path_for(strategy) + ".tmp"
     with open(tmp, "w") as f:
         json.dump({"ts": _now(), "reason": reason, "source": source}, f)
-    os.replace(tmp, halt_path_for(strategy))
+    atomic_replace(tmp, halt_path_for(strategy))
     audit("halt_tripped", reason=reason, source=source, scope=strategy)
 
 
@@ -361,6 +790,197 @@ MONEY_PID_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__f
                              "state", "execution", "money_pids")
 _money_marked = False
 
+# Two agent turns running at once (desktop chat tabs; also the cloud's web turns and scheduled-report turns,
+# which set the same variable — runtime/web_bridge.py, runtime/report_runner.py): two turns' manual orders /
+# closes on the same position would race (both read "1 lot open", both close it). A process that moves money
+# from INSIDE an agent turn (it carries BLAVE_TURN_INTERRUPT_FILE; the reconciler, the daemon, strategy
+# processes and cron never do) holds one machine-wide lock from its first order to its exit. Same turn (a
+# script and its children) shares it via the owner file.
+#   - hold_turn_money(): the close / execution entry points (flatten, close_symbol, stop_strategy, run_twap)
+#     call it BEFORE reading any position, and only there it waits (TURN_MONEY_WAIT_S) — what they read
+#     after the wait is current.
+#   - check_restart_stop() (the gate every lib/order_* passes before an order reaches the venue) takes it
+#     without waiting: an ad-hoc script read its position before that point, so going on after a wait would
+#     act on a stale read. Busy → TurnMoneyBusy at once, nothing sent.
+#   Importing an order lib (research / price scripts) takes nothing. Resident processes never take it:
+#   the reconciler and the strategy wrappers drop the turn variables at start, and any process a turn left
+#   behind (BLAVE_TURN_PID — the agent_turn process — no longer exists) counts as outside the turn.
+# TURN_MONEY_WAIT_S stays well under the agent's Bash default timeout (runtime/agent_turn.py
+# BASH_DEFAULT_TIMEOUT_MS, 120 s): a wait that ran into it would be moved to the background and the agent
+# would never see "Nothing was sent" (tests/check_turn_money_lock.py pins the gap).
+TURN_MONEY_LOCK = os.path.join(os.path.dirname(MONEY_PID_DIR), "turn_money.lock")
+TURN_MONEY_WAIT_S = 90
+_turn_money_fd = None
+
+
+class TurnMoneyBusy(RuntimeError):
+    pass
+
+
+def _try_lock(fd):
+    if os.name == "nt":
+        import msvcrt
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    import fcntl
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+_turn_money_shared = False
+
+
+def _proc_started(pid):
+    """An opaque start stamp of process `pid` (the same string runtime/agent_turn._proc_started writes next to its
+    pid in BLAVE_TURN_PID — tests/check_turn_money_lock.py pins the two), or None when it cannot be read.
+    Linux: /proc/<pid>/stat starttime; macOS: `ps -o lstart=`; Windows: GetProcessTimes creation time."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.restype = ctypes.c_void_p
+            h = k32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return None
+            try:
+                k32.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+                c, e, k, u = (wintypes.FILETIME() for _ in range(4))
+                if not k32.GetProcessTimes(ctypes.c_void_p(h), ctypes.byref(c), ctypes.byref(e), ctypes.byref(k), ctypes.byref(u)):
+                    return None
+                return str((c.dwHighDateTime << 32) | c.dwLowDateTime)
+            finally:
+                k32.CloseHandle(ctypes.c_void_p(h))
+        if sys.platform.startswith("linux"):
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().rsplit(")", 1)[1].split()[19]
+        import subprocess
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5,
+                             env={**os.environ, "LC_ALL": "C", "TZ": "UTC0"}).stdout   # lstart prints LOCAL time: pin locale and zone, or a turn script with another TZ reads a different stamp
+        return " ".join(out.split()) or None
+    except Exception:
+        return None
+
+
+_turn_gone = False
+
+
+def _turn_process_gone():
+    """True when BLAVE_TURN_PID ("<pid>:<start stamp>", the agent_turn process — runtime/agent_turn.main) no
+    longer exists, or that pid now belongs to another process (its start stamp differs: pid reuse). Such a
+    process is one a turn left behind (nohup / tmux started from inside it), not part of a live turn — it takes
+    no turn lock. Anything that cannot be read counts as still there (in the turn, as before): no / unparsable
+    BLAVE_TURN_PID (an older runtime), a pid we may not query, a stamp we cannot read."""
+    global _turn_gone
+    if _turn_gone:
+        return True
+    raw = os.environ.get("BLAVE_TURN_PID") or ""
+    pid_s, _, stamp = raw.partition(":")
+    if not pid_s.isdigit() or int(pid_s) <= 0:
+        return False
+    pid = int(pid_s)
+    gone = False
+    if os.name == "nt":
+        try:
+            import ctypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.restype = ctypes.c_void_p
+            h = k32.OpenProcess(0x00100000 | 0x1000, False, pid)   # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                gone = ctypes.get_last_error() == 87   # ERROR_INVALID_PARAMETER: no such process
+            else:
+                try:
+                    gone = k32.WaitForSingleObject(ctypes.c_void_p(h), 0) == 0   # signaled = exited
+                finally:
+                    k32.CloseHandle(ctypes.c_void_p(h))
+        except Exception:
+            gone = False
+    else:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            gone = True
+        except OSError:
+            gone = False
+    if not gone and stamp:
+        now = _proc_started(pid)
+        gone = now is not None and now != stamp   # unreadable stamp → still there
+    _turn_gone = gone   # gone stays gone; alive is checked again next time
+    return gone
+
+
+def _turn_money_lock(wait_s):
+    global _turn_money_fd, _turn_money_shared
+    turn = os.environ.get("BLAVE_TURN_INTERRUPT_FILE") or ""
+    if not turn or _turn_money_fd is not None or _turn_money_shared or _turn_process_gone():
+        return
+    owner = TURN_MONEY_LOCK + ".owner"
+    try:
+        os.makedirs(os.path.dirname(TURN_MONEY_LOCK), exist_ok=True)
+        fd = os.open(TURN_MONEY_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as e:
+        logging.warning(f"guard: turn money lock unavailable: {e}")
+        return
+    deadline = time.monotonic() + wait_s
+    while True:
+        if _try_lock(fd):
+            try:
+                with open(owner, "w") as f:
+                    f.write(turn)
+            except OSError as e:
+                # an owner file still naming the previous holder would let that turn's scripts "share" a lock
+                # they do not hold: no owner, no lock
+                os.close(fd)
+                raise TurnMoneyBusy(
+                    f"Could not record this conversation as the order-lock holder ({e}). Nothing was sent. "
+                    "Tell the user; this usually means the disk is full.") from None
+            _turn_money_fd = fd
+            atexit.register(_turn_money_release, owner, turn)
+            return
+        try:
+            with open(owner) as f:
+                if f.read() == turn:   # this turn already holds it (a parent script): share, never self-deadlock
+                    os.close(fd)
+                    _turn_money_shared = True
+                    return
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            os.close(fd)
+            waited = f", and this one waited {wait_s} s for it" if wait_s else ""
+            raise TurnMoneyBusy(
+                "Another conversation on this computer is placing or closing an order right now"
+                f"{waited}. Nothing was sent. Tell the user, and run this again once that conversation has "
+                "finished — re-read the position first, it may already have changed.")
+        time.sleep(0.25)
+
+
+def _turn_money_release(owner, turn):
+    """atexit: clear the owner file if it still names this turn, so no later script of this turn reads it
+    as "my turn holds the lock" after this process (the holder) is gone. The flock itself goes with the fd."""
+    try:
+        with open(owner) as f:
+            if f.read() != turn:
+                return
+        os.remove(owner)
+    except OSError:
+        pass
+
+
+def hold_turn_money():
+    """Close / execution entry points: take the turn money lock BEFORE reading any position (waits up to
+    TURN_MONEY_WAIT_S, then TurnMoneyBusy). No-op outside an agent turn. Marks the process as a money
+    process too (the chat's Stop spares it)."""
+    _turn_money_lock(TURN_MONEY_WAIT_S)
+    mark_money_process()
+
 
 def mark_money_process():
     global _money_marked
@@ -370,10 +990,32 @@ def mark_money_process():
     path = os.path.join(MONEY_PID_DIR, str(os.getpid()))
     try:
         os.makedirs(MONEY_PID_DIR, exist_ok=True)
-        open(path, "w").close()
+        with open(path, "w") as f:
+            f.write(_own_created())
         atexit.register(_unmark_money_process, path)
     except OSError as e:
         logging.warning(f"guard: money-process marker write failed: {e}")
+
+
+def _own_created():
+    """Windows: this process's creation time (FILETIME ticks), so turn_stop can tell this marker
+    from one left by a hard-killed process whose pid was reused. "" elsewhere or on failure
+    (turn_stop then counts the marker as it always did)."""
+    if os.name != "nt":
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        k32.GetProcessTimes.restype = wintypes.BOOL
+        t = [wintypes.FILETIME() for _ in range(4)]
+        if not k32.GetProcessTimes(k32.GetCurrentProcess(), *(ctypes.byref(x) for x in t)):
+            return ""
+        return str((t[0].dwHighDateTime << 32) | t[0].dwLowDateTime)
+    except Exception:
+        return ""
 
 
 def _unmark_money_process(path):

@@ -14,9 +14,10 @@ const cut = (src, head) => { const i = src.indexOf(head); if (i < 0) throw new E
 const WIRE = cut(mainSrc, "function quitOnSignals(");
 
 if (process.versions.electron) {
-  // ② 的子行程:沒有視窗。argv 最後一個是 "wired" | "bare"
+  // ② 的子行程:沒有視窗。argv 帶 "wired" | "bare"
   const { app } = require("electron");
-  const wired = process.argv[process.argv.length - 1] === "wired";
+  app.setPath("userData", fs.mkdtempSync(path.join(require("os").tmpdir(), "blave-quit-")));  // 不落到預設的 Electron userData
+  const wired = process.argv.includes("wired");  // 不看最後一個:Electron 啟動器可能在後面補旗標(測試用的 --use-mock-keychain 包裝就是)
   let asked = 0, allow = false;
   app.on("window-all-closed", () => {});
   app.on("before-quit", (e) => { asked++; process.stdout.write("ASK " + asked + "\n"); if (!allow) e.preventDefault(); });
@@ -38,8 +39,8 @@ if (process.versions.electron) {
   t("掛在 ready 之後(Chromium 自己的處理是啟動時裝的,後掛的才算數),走的是 app.quit()——也就是 before-quit 那兩道攔截", /\n  quitOnSignals\(process, \(\) => app\.quit\(\)\);/.test(ready) && mainSrc.indexOf("quitOnSignals(process,") > mainSrc.indexOf("app.whenReady().then(() => {"));
   const bq = cut(mainSrc, 'app.on("before-quit", (e) =>');
   const thens = bq.match(/\.then\(\(r\) => \{[^\n]*/g) || [];
-  t("按了取消:quitAsking 還原、quitConfirmed 不設(下一次結束照樣會問);對話框自己出錯也還原", thens.length === 2 && thens.every((x) => /^\.then\(\(r\) => \{ quitAsking = false; if \(r\.response === sg\.goIndex\) \{ quitConfirmed = true;/.test(x) && /\}, \(\) => \{ quitAsking = false; \}\);$/.test(x)), thens);
-  t("攔截的條件只看「現在」:正在下單(tradeMaybeLive)或回合在跑,沒有「問過一次就不再問」的旗標", /const live = !quitting && !quitConfirmed && tradeMaybeLive\(\);/.test(bq) && /if \(!quitting && !quitConfirmed && \(activeTurn \|\| turnStarting\)\) \{/.test(bq) && !/asked|askedOnce|quitAsked/.test(bq));
+  t("按了取消:quitAsking 還原、quitConfirmed 不設(下一次結束照樣會問);對話框自己出錯也還原;兩種都收回 draftOk(下次結束再問草稿那一道)", thens.length === 2 && thens.every((x) => /^\.then\(\(r\) => \{ quitAsking = false; if \(r\.response === sg\.goIndex\) \{ quitConfirmed = true;/.test(x) && / \} else quitCanceled\(\); \}, \(\) => \{ quitAsking = false; quitCanceled\(\); \}\);$/.test(x)) && /function quitCanceled\(\) \{ draftOk = false; draftNote = false; if \(restarting === "installing"\) setRestarting\(null\); moveKick\(\); \}/.test(mainSrc), thens);
+  t("攔截的條件只看「現在」:正在下單(tradeMaybeLive)或回合在跑,沒有「問過一次就不再問」的旗標", /const live = !quitting && !quitConfirmed && tradeMaybeLive\(\);/.test(bq) && /if \(!quitting && !quitConfirmed && anyTurnOrQueued\(\)\) \{/.test(bq) && !/asked|askedOnce|quitAsked/.test(bq));
 
   // ---- ②
   const done = () => { console.log(red ? `\n${red} FAILED` : "\nALL PASS"); process.exit(red ? 1 : 0); };

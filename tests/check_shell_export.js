@@ -20,6 +20,9 @@ ok("台股 2330 / 台指 TXF / 讀不到 SYMBOL → XQ 照常給選", X.xpAvail(
 // e2e 0.1.8 #26:組合策略(Type C)三個平台都可點——轉出只做單一標的
 const typeC = { stats: { benchmark_n: 1000, "Sharpe Ratio": 1.1 }, code: "# Strategy: x\nUNIVERSE = ['BTCUSDT']\n" };
 ok("組合策略(stats 帶 benchmark_n):三個平台都不能選,原因是 portfolio", X.XP_ORDER.every((k) => !X.xpAvail(k, typeC) && X.xpOff(k, typeC) === "portfolio"));
+ok("台股組合策略(stats 帶 benchmark_bh,值是 null 也算、沒有 benchmark_n):三個平台都不能選",
+  [{ ret_pct: 61.75, series: [1, 1.1] }, null].every((bh) => { const d = { stats: { benchmark_bh: bh, "Sharpe Ratio": 1 }, code: "UNIVERSE = ['2330', '2317']\n" };
+    return X.xpIsPortfolio(d) && X.XP_ORDER.every((k) => X.xpOff(k, d) === "portfolio"); }));
 ok("還沒回測的組合策略:認檔頭 # Type: C", X.xpIsPortfolio({ stats: null, code: "# Strategy: 輪動\n# Type:     C (multi-asset, weight-based)\nUNIVERSE = []\n" }) && X.xpOff("pine", { stats: null, code: "# Type: C\n" }) === "portfolio");
 ok("Type A / 判不出來:照常給選(加密的 XQ 仍是 crypto 那條)", !X.xpIsPortfolio({ stats: { "Sharpe Ratio": 1 }, code: "# Type:     A (single symbol)\nSYMBOL = \"2330\"\n" }) && !X.xpIsPortfolio({}) && !X.xpIsPortfolio(null)
   && !X.xpIsPortfolio({ code: "x = 1  # Type: C\n" }) && X.xpOff("xq", { symbol: "BTCUSDT" }) === "crypto" && X.xpOff("pine", { symbol: "BTCUSDT" }) === null && X.xpOff("xq", { symbol: "2330" }) === null);
@@ -29,15 +32,32 @@ ok("Type B(檔頭 # Type: B):三個平台都不能選,原因是 nosignal", X.xpI
   && !X.xpIsTypeB({ code: "# Type:     A (single symbol)\n" }) && !X.xpIsTypeB({ code: "x = 1  # Type: B\n" }) && !X.xpIsTypeB({ code: "# Type: Breakout\n" }) && !X.xpIsTypeB({}) && !X.xpIsTypeB(null));
 ok("三列同一個原因 → 原因只講一次(組合、Type B);只有 XQ 不能選 / 都能選 → 各列自己講", X.xpOffAll(typeC) === "portfolio" && X.xpOffAll(typeB) === "nosignal"
   && X.xpOffAll({ symbol: "BTCUSDT" }) === null && X.xpOffAll({ symbol: "2330" }) === null && X.xpOffAll(null) === null);
-ok("選單:頂端那一句與各列的原因走同一張 key 表,三種原因都有字", /if \(all\) m\.appendChild\(xpMk\("p", "xp-why", t\(XP_OFF_KEY\[all\]\)\)\)/.test(xp) && /if \(!all\) r\.appendChild\(xpMk\("span", "d", t\(XP_OFF_KEY\[off\]\)\)\)/.test(xp)
+// 設計稽核 S6:三列都不能選時選單裡一個 menuitem 都沒有 → 觸發器 aria-disabled、按了在 #xp-note 講原因(同時光機)
+ok("三個平台都轉不了:觸發器 aria-disabled、按了講原因不開選單;各列原因與它走同一張 key 表,三種原因都有字",
+  /if \(xpDisabled\(\) \|\| xpOffNow\(\)\) \{ b\.setAttribute\("aria-disabled", "true"\);/.test(xp) && /const off0 = xpOffNow\(\); if \(off0\) \{ xpNote\(xpEnd\(t\(XP_OFF_KEY\[off0\]\)\)\); return; \}/.test(xp)
+  && /r\.append\(XP_PLATFORM\[k\] \+ " ", lang, xpMk\("span", "d", t\(XP_OFF_KEY\[off\]\)\)\)/.test(xp) && !/xp-why/.test(xp)
   && ["portfolio", "nosignal", "crypto"].every((k) => new RegExp(k + ': "xp\\.off\\.' + k + '"').test(xp))
   && ["en", "zh"].every((l) => ["xp.off.portfolio", "xp.off.nosignal", "xp.off.crypto"].every((k) => fs.readFileSync(path.join(SHELL, "i18n", l + ".po"), "utf8").includes('msgid "' + k + '"'))));
+// 設計稽核 v030 S7:#xp-note 那一行三句都收句號——選單列的 desc 照舊不帶,顯示在 #xp-note 時由 xpEnd 補(xp.why.tm 本身就帶)
+{ const line = (xp.match(/^const xpEnd = .*$/m) || [""])[0], end = (L) => new Function("LANG", line + "\nreturn xpEnd;")(L);
+  const S = {}; require("vm").runInNewContext(fs.readFileSync(path.join(SHELL, "renderer", "strings.js"), "utf8") + "\nthis.S = STRINGS;", S);
+  ok("#xp-note 的三種原因句都收句號(zh「。」、en「.」),跟 xp.why.tm 一致;選單列的 desc 不帶",
+    !!line && ["zh", "en"].every((L) => ["xp.off.portfolio", "xp.off.nosignal", "xp.off.crypto"].every((k) => !/[。.]$/.test(S.S[L][k]) && end(L)(S.S[L][k]) === S.S[L][k] + (L === "zh" ? "。" : "."))
+      && S.S[L]["xp.why.tm"].endsWith(L === "zh" ? "。" : ".") && !S.S[L]["xp.why.busy"])); }
 // e2e 0.1.8 #67:Type B 的程式碼分頁不叫人去跑回測
 ok("沒有回測那一句:Type B 換成 rp.noBtB,key 放在 data-i18n 上(切語言照它重譯)", /nb\.dataset\.i18n = typeof xpIsTypeB === "function" && xpIsTypeB\(B\.data\) \? "rp\.noBtB" : "rp\.noBt"; nb\.textContent = t\(nb\.dataset\.i18n\);/.test(app));
-const tpl = { xq: "把策略 {id} 轉成 XQ XS 版。", mc: "mc {id}", pine: "pine {id}" };
-ok("固定句只代入資料夾名", X.xpMsg("xq", "btc_sma-1", tpl) === "把策略 btc_sma-1 轉成 XQ XS 版。");
-ok("資料夾名不合規(空白、引號、換行、>64)→ 不送", [" x", "a\"b", "a\nb", "x".repeat(65), ""].every((id) => X.xpMsg("pine", id, tpl) === null));
-ok("未知 target / 範本沒有恰好一個 {id} → 不送", X.xpMsg("ninja", "a", tpl) === null && X.xpMsg("xq", "a", { xq: "{id}{id}" }) === null && X.xpMsg("xq", "a", { xq: "no id" }) === null);
+const tpl = { xq: "把策略「{display_name}」（{name}）轉成 XQ XS 版。", mc: "mc {display_name} {name}", pine: "pine {display_name} {name}" };
+ok("固定句代入名稱與資料夾代號(agent 靠代號找資料夾,同 web);沒有名稱用代號", X.xpMsg("xq", "btc_sma-1", tpl, "BTC 突破獵手") === "把策略「BTC 突破獵手」（btc_sma-1）轉成 XQ XS 版。" && X.xpMsg("xq", "btc_sma-1", tpl) === "把策略「btc_sma-1」（btc_sma-1）轉成 XQ XS 版。");
+ok("資料夾名不合規(空白、引號、換行、>64)→ 不送", [" x", "a\"b", "a\nb", "x".repeat(65), ""].every((id) => X.xpMsg("pine", id, tpl, "名") === null));
+ok("未知 target / 範本沒有恰好一個 {name} 與 {display_name} → 不送", X.xpMsg("ninja", "a", tpl) === null && X.xpMsg("xq", "a", { xq: "{display_name}{name}{name}" }) === null && X.xpMsg("xq", "a", { xq: "{name}" }) === null);
+{ const S = {}; require("vm").runInNewContext(fs.readFileSync(path.join(SHELL, "renderer", "strings.js"), "utf8") + "\nthis.S = STRINGS;", S);
+  const fp = /^const FIXED_PROMPTS = .*$/m.exec(app)[0].replace(/^const /, "var "), cut = (n) => { const i = app.indexOf("function " + n + "("); let d = 0; for (let k = app.indexOf("{", i); ; k++) { if (app[k] === "{") d++; else if (app[k] === "}" && --d === 0) return app.slice(i, k + 1); } };
+  const C = { STRINGS: S.S, LANG: "zh", RP: { list: [{ name: "btc_breakout_hunter", displayName: "BTC 突破獵手" }] }, t: (k, v) => S.S.zh[k].replace(/\{(\w+)\}/g, (_, n) => v[n]) };
+  require("vm").runInNewContext(fp + "\n" + ["fixedMatch", "fixedName", "fixedLabel"].map(cut).join("\n"), C);
+  const ok3 = ["zh", "en"].every((L) => ["xq", "mc", "pine"].every((k) => { const sent = X.xpMsg(k, "btc_breakout_hunter", { [k]: S.S[L]["xp.msg." + k] }, "BTC 突破獵手");
+    const lab = require("vm").runInNewContext("fixedLabel(" + JSON.stringify(sent) + ", 'label')", C); return sent.includes("btc_breakout_hunter") && typeof lab === "string" && lab.includes("BTC 突破獵手") && !lab.includes("btc_breakout_hunter"); }));
+  ok("QA 0159 R5-3 送出的句子帶代號(agent 用);對話裡經 FIXED_PROMPTS 顯示成不帶代號的一行(三個平台、兩語)", ok3
+    && /xpMsg\(target, id, xpTpl\(\), typeof fixedName === "function" \? fixedName\(id\) : id\)/.test(xp)); }
 const chunk = { type: "export", target: "pine", strategy: "btc_sma", filename: "btc_sma_pine.pine", content: "//@version=6\n" };
 ok("runtime 的 chunk 形狀收", X.xpChunkOk(chunk));
 ok("壞 chunk 不收(target、strategy、空內容)", !X.xpChunkOk({ ...chunk, target: "ea" }) && !X.xpChunkOk({ ...chunk, strategy: "../x" }) && !X.xpChunkOk({ ...chunk, content: "" }) && !X.xpChunkOk(null));
@@ -92,24 +112,18 @@ ok("卡的「下載…」用 id 找回那一輪的快照;亂給的 id / 別的 s
 
 // ── ③ 接線 ──
 ok("onTurnEvent 有 export 分支,交給 xpChunk", /else if \(c\.type === "export"\) \{\s*\n\s*if \(typeof xpChunk === "function"\) xpChunk\(c\);/.test(app));
-const end = app.indexOf("window.blave.onTurnEnd("), paintAt = app.indexOf("paintAi(liveBubble, liveBubble._raw, false)", end), cardAt = app.indexOf("xpTurnEnd(liveBubble)", end);
+const end = app.indexOf("function turnEndPre("), paintAt = app.indexOf("paintAi(liveBubble, liveBubble._raw, false)", end), cardAt = app.indexOf("xpTurnEnd()", end);
 ok("回合結束:paintAi 定稿之後才掛轉出卡(順序反了卡會被清掉)", end > 0 && paintAt > end && cardAt > paintAt);
 ok("rpPaintHead 叫 xpPaint(觸發器與程式碼分頁跟著換策略 / 視角)", /function rpPaintHead\(B\) \{[\s\S]*?xpPaint\(\);[\s\S]*?\n\}/.test(app));
 ok("save-export / reveal-export 走 handle()(過 fromOurPage),reveal 只認 token", /handle\("save-export", /.test(main) && /handle\("reveal-export", \(_e, token\) => \{ const p = savedExports\.get\(/.test(main));
 ok("主行程收到 export chunk 就落地、回合結束寫 index", /c\.type === "export"\) \{ const rec = noteExport\(c, sessionId\)/.test(main) && /flushExports\(sessionId, turnXp\)/.test(main));
-{ // 同一則回覆裡結果卡永遠最後:有 .res-group 就插在它前面
-  const put = new Function((/^function xpPut\(host, card\) \{.*\}$/m.exec(xp) || [""])[0] + "\nreturn xpPut;")();
-  const mk = (g) => { const kids = g ? ["text", g] : ["text"]; return { kids, querySelector: () => g, appendChild: (c) => kids.push(c) }; };
-  const g = { before: (c) => h1.kids.splice(h1.kids.indexOf(g), 0, c) }, h1 = mk(g), h2 = mk(null);
-  put(h1, "xp"); put(h2, "xp");
-  ok("轉出卡在結果卡之前(xpPut);沒有結果卡就接在最後;export.js 不再直接 appendChild(xpCard", JSON.stringify(h1.kids.map((x) => (x === g ? "res" : x))) === '["text","xp","res"]' && h2.kids.join() === "text,xp" && !/appendChild\(xpCard/.test(xp));
-}
+ok("轉出卡一律走 results.js 的卡槽(resSlotPut,check_shell_results_slot.js 驗位置);export.js 不再直接 appendChild(xpCard", /list\.forEach\(\(c\) => resSlotPut\(host, xpCard\(c\)\)\);/.test(xp) && !/appendChild\(xpCard/.test(xp));
 { // e2e 0.1.8 #49:這一輪沒有 export chunk(模型漏寫標記),檔案照樣在資料夾裡 → 回合結束仍重掃,程式碼分頁當下就多一份
-  const src = cut(xp, "function xpTurnEnd(bubble)", "function xpCard(", "xpTurnEnd / xpReload");
+  const src = cut(xp, "function xpTurnEnd()", "function xpCard(", "xpTurnEnd / xpReload");
   const run = async (pending, rpName) => {
     const RP = { name: rpName, data: rpName ? { exports: [] } : null }, seen = { load: [], paint: 0, cards: 0 };
     const env = { XP: { pending }, RP, rpBag: () => RP, xpCodePaint: () => { seen.paint++; }, scrollChat: () => {},
-      xpHost: () => ({}), xpPut: () => { seen.cards++; }, xpCard: (c) => c,
+      xpHost: () => ({}), resSlotPut: () => { seen.cards++; }, xpCard: (c) => c,
       window: { blave: { loadStrategy: async (n) => { seen.load.push(n); return { exports: [{ target: "pine", content: "x" }], cryptoKline: false }; } } } };
     const f = new Function(...Object.keys(env), src + "\nreturn xpTurnEnd;")(...Object.values(env));
     f(null); await new Promise((r) => setTimeout(r, 0));

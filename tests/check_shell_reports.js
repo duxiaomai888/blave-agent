@@ -54,9 +54,9 @@ if (!process.versions.electron) {
   ok("① 有定期字眼:泡泡照樣只有那一句;這一輪帶的指示是 report_recur,沒有定期字眼是 report_once", P.rptCompose("每天早上 5 點 30 分給我一份加密市場晨報", "zh", S("zh")) === "幫我建立報告：「每天早上 5 點 30 分給我一份加密市場晨報」。"
     && P.rptCompose("daily TW brief", "en", S("en")) === 'Write me a report: "daily TW brief".' && P.rptNote("每週一早上給我一份 DOGE 的單標的晨報") === "report_recur" && P.rptNote("daily TW brief") === "report_recur" && P.rptNote("台股晨報") === "report_once");
   { const appSrc = fs.readFileSync(path.join(__dirname, "..", "shell", "renderer", "app.js"), "utf8"), mainSrc2 = fs.readFileSync(path.join(__dirname, "..", "shell", "main.js"), "utf8"), rt = fs.readFileSync(path.join(__dirname, "..", "runtime", "agent_turn.py"), "utf8");
-    ok("① 接線:rptSend 送的是泡泡那一句 + 指示的代號;字串表不再有 msgOnce / msgRecur(沒有東西會把它接回訊息裡)", /const msg = rptCompose\(desc, LANG, t\("rpt\.new\.msgLead"\)\);/.test(src) && /submitMessage\(msg, \{ note: rptNote\(desc\) \}\)/.test(src)
+    ok("① 接線:rptSend 送的是泡泡那一句 + 指示的代號;字串表不再有 msgOnce / msgRecur(沒有東西會把它接回訊息裡)", /const msg = rptCompose\(desc, LANG, t\("rpt\.new\.msgLead"\)\);/.test(src) && /csSendAway\(msg, \{ note: rptNote\(desc\), src: "form" \}\)/.test(src)
       && !("rpt.new.msgOnce" in STR.zh) && !("rpt.new.msgRecur" in STR.zh) && !("rpt.new.msgOnce" in STR.en) && !/msgOnce|msgRecur/.test(src));
-    ok("① 指示跟著那一輪存:重送同一句沿用(不從訊息本文推回來);泡泡畫的就是送出去的訊息本文", /lastUserNote = opts && typeof opts\.note === "string" \? opts\.note : msg === lastUserText \? lastUserNote : null;\s*[^\n]*engDropHeld\(\);[^\n]*\n\s*const bubble = opts && opts\.bubble && opts\.bubble\.isConnected \? opts\.bubble : addMsg\("you", msg, attachment \? attachment\.name : null\);/.test(appSrc)
+    ok("① 指示跟著那一輪存:重送同一句沿用(不從訊息本文推回來);泡泡畫的就是送出去的訊息本文", /lastUserNote = opts && typeof opts\.note === "string" \? opts\.note : msg === lastUserText \? lastUserNote : null;\s*[^\n]*engDropHeld\(\);[^\n]*\n\s*const bubble = opts && opts\.bubble && opts\.bubble\.isConnected \? opts\.bubble : addMsg\("you", msg, attachments\.map\(\(a\) => a\.name\)\);/.test(appSrc)
       && /message: msg, handoff: opts && opts\.handoff, note: lastUserNote,/.test(appSrc));
     ok("① 主行程只認表上的代號,用環境變數交給 runtime(不進 argv、不進訊息);runtime 的表有同樣兩個代號", /const TURN_NOTES = \["report_once", "report_recur"\];/.test(mainSrc2) && /\.\.\.\(TURN_NOTES\.indexOf\(note\) >= 0 \? \{ BLAVE_TURN_NOTE: note \} : \{\}\),/.test(mainSrc2)
       && /"report_once": \(/.test(rt) && /"report_recur": \(/.test(rt)); }
@@ -152,9 +152,9 @@ if (!process.versions.electron) {
     ok("② 過了 5 分鐘重打;沒登入 → UNREACH 不打;rptCloudInvalidate 清掉之後再問就重打", c5 !== c4 && (await M.cloudReports(false)).code === "UNREACH" && (() => { tok = "U"; M.rptCloudInvalidate(); const n = hostCalls.length; return M.cloudReports(false).then((c6) => c6 !== c5 && hostCalls.length === n + 1); })());
   })().then(() => {
     // ── ③ 接線 ──
-    ok("③ index.html:側欄「報告」#rpt-nav 在「策略庫」後、同一個 #side-nav 裡;#rpt 在 #lib 後、#main-empty 前;兩個 css;script 順序 report-robust →(0.1.10 report-wf)→ md → report-blocks → reports →(0.1.8 report-share → report-sharelist → report-pdf)→ newstrategy → trade",
-      html.indexOf('id="rpt-nav"') > html.indexOf('id="lib-nav"') && html.indexOf('id="rpt-nav"') < html.indexOf("</nav>") && html.indexOf('id="rpt"') > html.indexOf('id="lib"') && html.indexOf('id="rpt"') < html.indexOf('id="main-empty"')
-      && /<link rel="stylesheet" href="report-blocks\.css">\s*<link rel="stylesheet" href="reports\.css">/.test(html) && /<script src="report-robust\.js"><\/script>\s*<script src="report-wf\.js"><\/script>\s*<script src="md\.js"><\/script>\s*<script src="report-blocks\.js"><\/script>\s*<script src="reports\.js"><\/script>\s*<script src="report-share\.js"><\/script>\s*<script src="report-sharelist\.js"><\/script>\s*<script src="report-pdf\.js"><\/script>\s*<script src="newstrategy\.js"><\/script>\s*<script src="trade\.js">/.test(html));
+    ok("③ index.html:側欄沒有「報告」列(0.1.57 入口搬進左下選單 #side-menu,spec first-strategy-sidebar §A1);#rpt 在 #lib 後、#main-empty 前;兩個 css;script 順序 report-robust →(0.1.10 report-wf → 0.1.34 report-xt)→ md → report-blocks → reports →(0.1.8 report-share → report-sharelist → report-pdf)→ newstrategy → trade",
+      !html.includes('id="rpt-nav') && html.indexOf('id="side-menu"') > html.indexOf('id="ws-conn"') && html.indexOf('id="rpt"') > html.indexOf('id="lib"') && html.indexOf('id="rpt"') < html.indexOf('id="main-empty"')
+      && /<link rel="stylesheet" href="report-blocks\.css">\s*<link rel="stylesheet" href="reports\.css">/.test(html) && /<script src="report-robust\.js"><\/script>\s*<script src="report-wf\.js"><\/script>\s*<script src="report-xt\.js"><\/script>\s*<script src="md\.js"><\/script>\s*<script src="report-blocks\.js"><\/script>\s*<script src="reports\.js"><\/script>\s*<script src="report-share\.js"><\/script>\s*<script src="report-sharelist\.js"><\/script>\s*<script src="report-pdf\.js"><\/script>\s*<script src="newstrategy\.js"><\/script>\s*<script src="trade\.js">/.test(html));
     ok("③ #rpt 的骨架:region + aria-labelledby 到 h5、h5 tabindex=-1、工具列份數 + #rpt-ask(aria-haspopup、aria-label rpt.askAria、字由 JS 寫)、#rpt-msg、返回鈕(hidden)、#rpt-body tabindex=0、#rpt-state role=status、#rpt-read(hidden)",
       /<div class="rpt" id="rpt" role="region" aria-labelledby="rpt-h" hidden>/.test(html) && /<h5 class="main-head-name" id="rpt-h" tabindex="-1" data-i18n="rpt\.nav">/.test(html) && /<span class="rpt-count" id="rpt-count"><\/span>/.test(html)
       && /<button class="btn-out has-ic" id="rpt-ask" type="button" aria-haspopup="dialog" data-i18n-aria="rpt\.askAria"><svg[^>]*>[\s\S]*?<\/svg><span id="rpt-ask-t"><\/span><\/button>/.test(html) && !/id="rpt-ask-t" data-i18n/.test(html)
@@ -165,35 +165,36 @@ if (!process.versions.electron) {
       && /<span class="foot-msg" id="rpn-msg" role="status"><\/span>\s*<span class="del-where" id="rpn-where" hidden><\/span>/.test(html) && /<button type="submit" class="btn-fill" id="rpn-send" data-i18n="rpt\.new\.send">/.test(html));
     ok("③ preload 四支;main 四個 handle(只收自家頁面)、登出清雲端報告快取、libraryList 回 why", /reportsList: \(\) => ipcRenderer\.invoke\("reports-list"\)/.test(pre) && /reportLoad: \(id\) => ipcRenderer\.invoke\("report-load", id\)/.test(pre) && /cloudReports: \(force\) => ipcRenderer\.invoke\("cloud-reports", force\)/.test(pre) && /cloudReport: \(id, ver\) => ipcRenderer\.invoke\("cloud-report", id, ver\)/.test(pre)
       && /handle\("reports-list", \(\) => reportsList\(\), \{ reports: \[\] \}\);/.test(mainSrc) && /handle\("report-load", \(_e, id\) => reportLoad\(id\), null\);/.test(mainSrc) && /handle\("cloud-reports", \(_e, force\) => cloudReports\(force === true\), \{ code: "UNREACH", reports: \[\] \}\);/.test(mainSrc) && /handle\("cloud-report", \(_e, id, ver\) => cloudReport\(id, ver\), \{ code: "UNREACH", report: null, images: \{\} \}\);/.test(mainSrc)
-      && /rptCloudInvalidate\(\);/.test(cutFn(mainSrc, "clearToken")) && /const why = dataAccess === "none" \? dataAccessWhy\(signedIn\) : null;/.test(cutFn(mainSrc, "libraryList")) && (cutFn(mainSrc, "libraryList").match(/dataAccess, why \}/g) || []).length === 2);
+      && /rptCloudInvalidate\(\);/.test(cutFn(mainSrc, "clearToken")) && /const why = dataAccess && dataAccess !== "included" && dataAccess !== "billed" \? dataAccessWhy\(signedIn\) : null;/.test(cutFn(mainSrc, "libraryList")) && (cutFn(mainSrc, "libraryList").match(/dataAccess, why \}/g) || []).length === 2);
     { const pt = cutFn(src, "rptPaintTools"), sy = cutFn(src, "rptSync");
       ok("③ 回合中「新增報告」點了才講(spec-0.1.12-library-notes §1):busy 不用原生 disabled、改 aria-disabled + title;訊息槽只在點過(busyTold)才寫 turn.busy、空著時也不 hidden 且先掛 role=status;點擊走 rptBusyTell 不開框;清在 rptSync 開頭;pending / stopped / stale 照舊 disabled + 常駐句",
         /ask\.disabled = st !== "free" && st !== "busy";/.test(pt) && /if \(st === "busy"\) \{ ask\.setAttribute\("aria-disabled", "true"\); ask\.title = t\("turn\.busy"\); \}/.test(pt)
         && /else if \(st === "busy"\) text = RPT\.busyTold \? t\("turn\.busy"\) : null;/.test(pt) && /msg\.hidden = !text && st !== "busy";/.test(pt) && /if \(st === "busy"\) msg\.setAttribute\("role", "status"\); else msg\.removeAttribute\("role"\);/.test(pt) && /if \(st === "pending"\) text = t\("rpt\.note\.pending"\);/.test(pt) && /text = t\(st === "stopped" \? "ho\.gate\.stopped" : "ho\.gate\.stale"\);/.test(pt)
-        && /^function rptSync\(\) \{\n  if \(!\(typeof running !== "undefined" && running === true\)\) RPT\.busyTold = false;/.test(sy) && !/busyTold = false/.test(pt)
+        && /^function rptSync\(\) \{\n  if \(!csAnyTurn\(\)\) RPT\.busyTold = false;/.test(sy) && !/busyTold = false/.test(pt)
         && /g\("rpt-ask"\)\.addEventListener\("click", \(\) => \{ if \(g\("rpt-ask"\)\.getAttribute\("aria-disabled"\) === "true"\) \{ rptBusyTell\(\); return; \} rptNewOpen\(g\("rpt-ask"\)\); \}\);/.test(src)
         && /#rpt-ask\[aria-disabled="true"\]/.test(fs.readFileSync(path.join(SHELL, "renderer", "app.css"), "utf8"))); }
-    ok("③ 視圖互斥:envShowMain 兩個分支都在 libShowMain 後問 rptShowMain;trOpen / stratSelect / rpCloudSelect / libOpen 都 rptLeave;rptOpen 先 libLeave", /libShowMain\(gate\);[^\n]*\n\s*if \(typeof rptShowMain === "function"\) rptShowMain\(gate\);/.test(cutFn(trSrc, "envShowMain")) && /if \(typeof rptShowMain === "function"\) rptShowMain\(false\);\n\}$/.test(cutFn(trSrc, "envShowMain"))
+    ok("③ 視圖互斥:envShowMain 兩個分支都在 libShowMain 後問 rptShowMain;trOpen / stratSelect / rpCloudSelect / libOpen 都 rptLeave;rptOpen 先 libLeave", /libShowMain\(gate\);[^\n]*\n\s*if \(typeof rptShowMain === "function"\) rptShowMain\(gate\);/.test(cutFn(trSrc, "envShowMain")) && /if \(typeof udShowMain === "function"\) udShowMain\(\);\n\s*if \(typeof libShowMain === "function"\) libShowMain\(false\);\n\s*if \(typeof rptShowMain === "function"\) rptShowMain\(false\);\n\}$/.test(cutFn(trSrc, "envShowMain"))   // 0.1.69 資料頁(renderer/userdata.js)排在策略庫、報告之前(check_shell_library 釘住 rptShowMain(false) 收尾)
+      && /if \(typeof udLeave === "function"\) udLeave\(\);/.test(cutFn(src, "rptLeave")) && /if \(typeof udLeave === "function"\) udLeave\(\);/.test(cutFn(src, "rptOpen"))
       && /if \(typeof rptLeave === "function"\) rptLeave\(S\.env\);/.test(cutFn(trSrc, "trOpen")) && /if \(name && typeof rptLeave === "function"\) rptLeave\("local"\);/.test(cutFn(appSrc, "stratSelect")) && /if \(name && typeof rptLeave === "function"\) rptLeave\("cloud"\);/.test(cutFn(appSrc, "rpCloudSelect"))
       && /if \(typeof rptLeave === "function"\) rptLeave\(\);/.test(cutFn(libSrc, "libOpen")) && /if \(typeof libLeave === "function"\) libLeave\(\);/.test(cutFn(src, "rptOpen"))
       && ["ns-scrim", "rpn-scrim"].every((id) => cutFn(trSrc, "envCanSwitch").includes('$("' + id + '").hidden')));   // 兩個表單框開著不切視角(app 選單那條不經 DOM 的 inert)
     ok("③ 稽核必修:pending 每袋一份;turn-end 已在輪詢就不重開窗(B5)、rptLoad 回布林且失效不靜默(S3)、回合結束不自動打開(本機與雲端輪詢都不叫 rptOpen,這一輪的報告交給結果卡 resReportItem);本體快取與新報告都比版本鍵(B1);cloud-report IPC 帶 ver;created_at 兩端夾 2000–2100(B4)",
-      /pending: \{ local: null, cloud: null \}/.test(src) && /if \(RPT\.pending\.cloud && !RPT\.poll\) rptCloudPollStart\(RPT\.pending\.cloud\);/.test(cutFn(src, "rptTurnEnd")) && (cutFn(src, "rptLoad").match(/console\.warn\("\[reports\] load superseded"/g) || []).length === 2 && /return true;\n\}$/.test(cutFn(src, "rptLoad"))
+      /pending: \{ local: null, cloud: null \}/.test(src) && /if \(mine\(RPT\.pending\.cloud\) && !RPT\.poll\) rptCloudPollStart\(RPT\.pending\.cloud\);/.test(cutFn(src, "rptTurnEnd")) && (cutFn(src, "rptLoad").match(/console\.warn\("\[reports\] load superseded"/g) || []).length === 2 && /return true;\n\}$/.test(cutFn(src, "rptLoad"))
       && !/rptOpen\(/.test(cutFn(src, "rptTurnEnd")) && !/rptOpen\(/.test(cutFn(src, "rptCloudPollTick")) && /return fresh\.map\(\(r\) => resReportItem\(r, "local", rptKey\(r\)\)\);/.test(cutFn(src, "rptTurnEnd")) && /resAdd\(to\.rt, \[resReportItem\(r, "cloud", rptKey\(r\)\)\]\)/.test(cutFn(src, "rptCloudPollTick")) && /key = env \+ "\|" \+ ver, cached = RPT\.docs\.get\(key\);/.test(cutFn(src, "rptFetch"))
       && /new Set\(\(RPT\.data\[env\] \|\| \[\]\)\.map\(rptKey\)\)/.test(cutFn(src, "rptSend")) && /cloudReport: \(id, ver\) => ipcRenderer\.invoke\("cloud-report", id, ver\)/.test(pre) && /const RPT_TS_MIN = 946684800, RPT_TS_MAX = 4102444800;/.test(mainSrc) && /v >= 946684800 && v <= 4102444800/.test(cutFn(cloudSrc, "interpretReports")));
     ok("③ 回合:三個出口都 rptSync;turn-end 在 libTurnEnd 之後叫 rptTurnEnd;hasToken 翻轉的六處(登出＋五條登入路徑)都 rptInvalidate;applyStatic 叫 rptRepaint;escTop 鏈在 del 之後就是 #rpn-scrim;trapTab 圈到 input / textarea",
-      (appSrc.match(/if \(typeof rptSync === "function"\) rptSync\(\);/g) || []).length === 3 && /if \(typeof libTurnEnd === "function"\) libTurnEnd\(\); const rx = typeof rptTurnEnd === "function" \? rptTurnEnd\(rt\) : null;/.test(appSrc) && (appSrc.match(/if \(typeof rptInvalidate === "function"\) rptInvalidate\(\);/g) || []).length === 6
-      && /if \(typeof rptRepaint === "function"\) rptRepaint\(\);/.test(cutFn(appSrc, "applyStatic")) && /delClose\(false\) : !\$\("rpn-scrim"\)\.hidden \? rptNewClose :/.test(cutFn(appSrc, "escTop")) && /"button, select, input, textarea"/.test(cutFn(appSrc, "trapTab")));
+      /if \(typeof rptSync === "function"\) rptSync\(\);/.test(require("fs").readFileSync(require("path").join(__dirname, "..", "shell", "renderer", "chattabs.js"), "utf8")) && /if \(typeof libTurnEnd === "function"\) libTurnEnd\(\); const rx = typeof rptTurnEnd === "function" \? rptTurnEnd\(rt\) : null;/.test(appSrc) && (appSrc.match(/if \(typeof rptInvalidate === "function"\) rptInvalidate\(\);/g) || []).length === 6
+      && /if \(typeof rptRepaint === "function"\) rptRepaint\(\);/.test(cutFn(appSrc, "applyStatic")) && /delClose\(false\); \} : !\$\("rpn-scrim"\)\.hidden \? rptNewClose :/.test(cutFn(appSrc, "escTop")) && /"button, select, input, textarea"/.test(cutFn(appSrc, "trapTab")));
     ok("③ 渲染器搬運(§1.7):整支沒有 innerHTML / insertAdjacentHTML / eval / new Function;三處 delta——image 的參照 sha256 || file、makeCtx 收 markdown 且 mdFragment 先問它、中文字面改跳脫;NodeFilter 走 global;marked / DOMPurify 沒被引進 index.html",
       !/innerHTML\s*=|insertAdjacentHTML|\beval\(|new Function/.test(rbSrc) && /var ref = sha \|\| str\(b\.file\);/.test(rbSrc) && /ctx\.imageUrl\(ref\)/.test(rbSrc) && /markdown: markdown,/.test(rbSrc) && /if \(ctx\.markdown\) \{/.test(cutFn(rbSrc, "mdFragment")) && !/[一-鿿]/.test(rbSrc.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, ""))
       && /global\.NodeFilter\.SHOW_TEXT/.test(rbSrc) && !/\bNodeFilter\.SHOW_TEXT/.test(rbSrc.replace(/global\.NodeFilter/g, "")) && !/marked|purify/i.test(html) && /global\.renderAgentReport = renderAgentReport;/.test(rbSrc));
     const rbCode = rbCss.replace(/\/\*[\s\S]*?\*\//g, "");
-    ok("③ report-blocks.css:token 換成語意角色——沒有 --color-dark* / greyLightMedium / greyMedium;greyDark 只剩 .is-na 一處;沒有 hex;熱圖 td nowrap;沒有 768 斷點", !/--color-dark|--color-greyLightMedium|--color-greyMedium/.test(rbCode) && (rbCode.match(/--color-greyDark/g) || []).length === 1 && /\.rb-heat td\.is-na \{\s*color: var\(--color-greyDark\);/.test(rbCode)
+    ok("③ report-blocks.css:token 換成語意角色——沒有 --color-dark* / greyLightMedium / greyMedium / greyDark(0.1.28 .is-na 換 --ink-disabled);沒有 hex;熱圖 td nowrap;沒有 768 斷點", !/--color-dark|--color-greyLightMedium|--color-greyMedium|--color-greyDark/.test(rbCode) && /\.rb-heat td\.is-na \{\s*color: var\(--ink-disabled\);/.test(rbCode)
       && !/#[0-9a-fA-F]{3,6}\b/.test(rbCss) && /\.rb-report \.rb-heat td \{[^}]*white-space: nowrap;/.test(rbCss) && !/@media \(max-width: 768px\)/.test(rbCss) && /var\(--color-watermark\)/.test(rbCss));
     { const tok = read(path.join(R, "tokens.css"));
       ok("③ tokens.css:--color-watermark 兩態(light = greyLight、dark = darkBorder);程式碼高亮四色兩態", /--color-watermark: #d5dde4;/.test(tok) && /--color-watermark: #2d383e;/.test(tok) && ["keyword", "string", "number", "comment"].every((k) => (tok.match(new RegExp("--color-code-" + k + ": #")) || []).length === 1 && (tok.match(new RegExp("--color-code-" + k + ":", "g")) || []).length === 2)); }
     ok("③ reports.js / reports.css:沒有 innerHTML、不寫 localStorage;埋點 reports_list(rptOpen)/ reports_read(畫出 article)/ reports_ask(r.started 之後)三個都在 telemetry.js 白名單;reports.css 只引變數", !/innerHTML|insertAdjacentHTML|Storage/.test(src) && /libTrack\("reports_list"\)/.test(cutFn(src, "rptOpen")) && /libTrack\("reports_read"\)/.test(cutFn(src, "rptRender"))
-      && /if \(!ok\) \{[^\n]*return; \}[^\n]*\n[\s\S]*?libTrack\("reports_ask"\)/.test(cutFn(src, "rptSend")) && /rptNewLock\(true\);[\s\S]*?await submitMessage[\s\S]*?rptNewLock\(false\);/.test(cutFn(src, "rptSend")) && /\["rpn-send", "rpn-cancel", "rpn-close"\]/.test(src) && ["reports_list", "reports_read", "reports_ask"].every((n) => require(path.join(SHELL, "telemetry.js")).EVENTS.feature_used.name.includes(n)) && !/#[0-9a-fA-F]{3,6}\b/.test(read(path.join(R, "reports.css"))));
+      && /if \(!ok\) \{[^\n]*return; \}[^\n]*\n[\s\S]*?libTrack\("reports_ask"\)/.test(cutFn(src, "rptSend")) && /rptNewLock\(true\);[\s\S]*?const sp = csSendAway\([^\n]*ok = await sp;[\s\S]*?rptNewLock\(false\);/.test(cutFn(src, "rptSend")) && /\["rpn-send", "rpn-cancel", "rpn-close"\]/.test(src) && ["reports_list", "reports_read", "reports_ask"].every((n) => require(path.join(SHELL, "telemetry.js")).EVENTS.feature_used.name.includes(n)) && !/#[0-9a-fA-F]{3,6}\b/.test(read(path.join(R, "reports.css"))));
     { const keys = [...new Set([...src.matchAll(/\bt\("((?:rpt|rb|modal)\.[^"]+)"/g)].map((m) => m[1]).concat([...html.matchAll(/data-(?:i18n(?:-aria|-ph)?|tpl)="((?:rpt|rb)\.[^"]+)"/g)].map((m) => m[1])))];
       const missing = keys.filter((k) => !(k in STR.zh) || !(k in STR.en));
       ok("③ 用到的 " + keys.length + " 個 rpt.* / rb.* / modal.* key zh / en 都齊;zh 全形標點", missing.length === 0 && Object.keys(STR.zh).filter((k) => /^(rpt|rb|modal)\./.test(k)).every((k) => !/[一-鿿][,.?:;!]/.test(STR.zh[k])), missing);
@@ -238,16 +239,41 @@ app.whenReady().then(async () => {
   const js = (s) => w.webContents.executeJavaScript(s, true);
   const T = (k, v) => js(`t(${JSON.stringify(k)}, ${JSON.stringify(v || {})})`);
   const Q = `const q = (x) => [...document.querySelectorAll(x)], g = (id) => document.getElementById(id);`;
-  const view = () => js(`(() => { ${Q} return { on: !g("rpt").hidden, cur: g("rpt-nav").getAttribute("aria-current"), lib: g("lib").hidden, tr: g("tr").hidden, empty: g("main-empty").hidden, headList: g("rpt-head-list").hidden, back: g("rpt-back").hidden, read: g("rpt-read").hidden,
+  const view = () => js(`(() => { ${Q} return { on: !g("rpt").hidden, cur: (amPaint(), g("side-menu").querySelector('.am-i[aria-current="page"]') ? "page" : null), lib: g("lib").hidden, tr: g("tr").hidden, empty: g("main-empty").hidden, headList: g("rpt-head-list").hidden, back: g("rpt-back").hidden, read: g("rpt-read").hidden,
     ids: q("#rpt-rows .rpt-row").map((b) => b.dataset.id).join(), count: g("rpt-count").textContent, countVis: getComputedStyle(g("rpt-count")).visibility, ask: g("rpt-ask-t").textContent, askDis: g("rpt-ask").disabled, msg: g("rpt-msg").hidden ? null : g("rpt-msg").textContent, msgErr: g("rpt-msg").classList.contains("err"), mark: q("#rpt-msg .fault-mark").length,
     state: g("rpt-state").hidden ? null : g("rpt-state").textContent, stateCls: g("rpt-state").className, stateBtns: q("#rpt-state button").length, more: q("#rpt-rows .rpt-more").map((b) => b.textContent).join(), sk: q("#rpt-rows .rpt-sk").length, article: q("#rpt-read article.rb-report").length,
     focus: document.activeElement && (document.activeElement.id || document.activeElement.dataset.id || document.activeElement.className), current: q('#rpt-rows .rpt-row[aria-current="true"]').map((b) => b.dataset.id).join() }; })()`);
   const rowOf = (id) => js(`(() => { ${Q} const b = q('#rpt-rows .rpt-row[data-id="${id}"]')[0]; return { t: b.querySelector(".t").textContent, title: b.querySelector(".t").title, m: b.querySelector(".m").textContent, mono: b.querySelector(".m .mono").textContent, imgs: b.querySelectorAll("img").length, h: b.getBoundingClientRect().height }; })()`);
 
+  // 設計稽核 0157 熱區:選單項目列本身 44 高(zh／en 一樣)、email 那行沒有 <p> 預設外距、〔登入〕膠囊至少 44 寬、統一框文字鈕熱區 44 高
+  { const hit = (lang) => js(`(async () => { setLang(${JSON.stringify(lang)}); applyStatic(); amOpen(); await new Promise((r) => setTimeout(r, 60));
+      const items = [...document.querySelectorAll("#side-menu .am-i")].filter((x) => !x.hidden && x.offsetParent).map((x) => Math.round(x.getBoundingClientRect().height));
+      const who = Object.assign(document.createElement("p"), { className: "am-who", textContent: "a@b.c" }); document.getElementById("side-menu").prepend(who);
+      const wm = getComputedStyle(who); const whoM = [wm.marginTop, wm.marginBottom]; who.remove(); amClose(false);
+      const pill = Object.assign(document.createElement("button"), { className: "cv-pill", textContent: ${JSON.stringify(lang === "zh" ? "登入" : "Sign In")} }); document.getElementById("foot-row").appendChild(pill);
+      const pw = pill.getBoundingClientRect().width; pill.remove();
+      const acts = Object.assign(document.createElement("div"), { className: "cap-acts" }), qb = Object.assign(document.createElement("button"), { className: "btn-quiet", textContent: "x" });
+      acts.appendChild(qb); document.body.appendChild(acts); const qs = getComputedStyle(qb, "::before"); const q = [parseFloat(qs.height), parseFloat(qs.width)]; acts.remove();
+      // ::before is laid out on the padding box (clientHeight, inside the 1px frame): 26 + 9 + 9 = 44. Only the buttons
+      // drawn now — the phone one is [hidden] until a phone can be paired, and a hidden box has no hit area to measure
+      const foot = [...document.querySelectorAll(".foot-row .ic-btn")].filter((x) => !x.hidden && x.offsetParent).map((x) => {
+        const cs = getComputedStyle(x), bf = getComputedStyle(x, "::before");
+        return { id: x.id, border: cs.borderTopWidth, frame: Math.round(x.getBoundingClientRect().height),
+                 h: x.clientHeight - parseFloat(bf.top) - parseFloat(bf.bottom) }; });
+      return { items, whoM, pw, q, foot }; })()`);
+    for (const lang of ["zh", "en"]) {
+      const h = await hit(lang);
+      ok(`④ 熱區(${lang}):選單項目每列 ≥44 高、email 行上下外距 0、〔登入〕膠囊 ≥44 寬、.cap-acts 文字鈕熱區 44 高 ≥44 寬`,
+        h.items.length > 0 && h.items.every((x) => x >= 44) && h.whoM.join() === "0px,0px" && h.pw >= 44 && h.q[0] === 44 && h.q[1] >= 44
+        // spec sidebar-foot-consistency-2026-11-19:底列圖示鈕都有 1px 框,熱區高仍 44
+        && h.foot.length > 0 && h.foot.every((f) => f.border === "1px" && f.frame === 28 && Math.round(f.h) >= 44), JSON.stringify(h));
+    }
+    await js(`setLang("zh"); applyStatic();`); }
+
   // 開
-  await js(`(async () => { document.getElementById("rpt-nav").click(); await new Promise((r) => setTimeout(r, 120)); })()`); await wait(60);
+  await js(`(async () => { rptMenuGo(); await new Promise((r) => setTimeout(r, 120)); })()`); await wait(60);
   let v = await view(), row = await rowOf("am-0901");
-  ok("④ 側欄「報告」→ #rpt 出、入口 aria-current、歡迎頁 / 策略庫 / 自動下單收;三列照 created_at 新到舊;份數「3 份報告」;鈕「新增報告」可按;焦點在鈕;reports_list", v.on && v.cur === "page" && v.lib && v.tr && v.empty && !v.headList && v.back && v.read && v.ids === "wk-2026-08-31,mcpt-2317,am-0901" && v.count === (await T("rpt.count.other", { n: 3 })) && v.countVis === "visible"
+  ok("④ 選單「報告」→ #rpt 出、選單那一列 aria-current、歡迎頁 / 策略庫 / 自動下單收;三列照 created_at 新到舊;份數「3 份報告」;鈕「新增報告」可按;焦點在鈕;reports_list", v.on && v.cur === "page" && v.lib && v.tr && v.empty && !v.headList && v.back && v.read && v.ids === "wk-2026-08-31,mcpt-2317,am-0901" && v.count === (await T("rpt.count.other", { n: 3 })) && v.countVis === "visible"
     && v.ask === (await T("rpt.ask")) && !v.askDis && v.msg === null && v.focus === "rpt-ask" && (await js("window.__r.tracked.includes('reports_list')")), JSON.stringify(v));
   ok("④ 列:標題(agent 的字只進 textContent、全文放 title)、第二行 MM/DD HH:MM(.mono)+ 類型字;認不得的類型不出字;列高 ≥ 48", row.t === "晨報 <img onerror=x>" && row.title === row.t && row.imgs === 0 && /^\d\d\/\d\d \d\d:\d\d$/.test(row.mono) && row.m === row.mono && row.h >= 52 && (await rowOf("wk-2026-08-31")).m.endsWith(" · " + (await T("rpt.type.performance"))), JSON.stringify(row));
   { const edge = (narrow) => js(`(() => { const g = (x) => document.getElementById(x), p = g("rpt"); if (${narrow}) { p.style.flex = "none"; p.style.width = "480px"; }
@@ -257,7 +283,8 @@ app.whenReady().then(async () => {
     ok("④ 列留白(spec-report-row-padding §2):第一列 .t 的 left = 頁首 h5 = 份數(±1)、填色外擴 12、.rpt-body 無橫向溢出、列高 52;寬欄與中欄 480 各量一次", fine(wide) && fine(nar), JSON.stringify({ wide, nar })); }
   // 空狀態
   await js(`window.__r.list = { reports: [] }; rptLoad("local", true);`); await wait(120); v = await view();
-  ok("④ 空狀態(可按):兩行置中、沒有第二顆鈕;份數藏字留位(visibility hidden);工具列照常", v.state === (await T("rpt.empty")) + (await T("rpt.emptyHint")) && /rpt-empty/.test(v.stateCls) && v.stateBtns === 0 && v.ids === "" && v.countVis === "hidden" && !v.askDis, JSON.stringify(v));
+  { const f = await js(`(() => { const c = document.querySelector("#rpt-rows .fog .fog-card"); return { card: c && c.querySelector("p").textContent, btn: c && c.querySelector("button").textContent, askHidden: document.getElementById("rpt-ask").hidden }; })()`);
+    ok("④ 空狀態(可按):Setup fog(spec desktop-ui-fixes §13),一句一鈕;工具列那顆藏;份數藏字留位(visibility hidden);沒有置中兩行", v.state === null && f.card === (await T("rpt.fogNew")) && f.btn === (await T("rpt.ask")) && f.askHidden && v.countVis === "hidden" && !/rpt-empty/.test(v.stateCls), JSON.stringify([v, f])); }
   // 13 份 → 更早
   const many = Array.from({ length: 13 }, (_, i) => ({ id: "r" + i, title: "R" + i, type: "research", created_at: 1788000000 - i }));
   await js(`window.__r.list = { reports: ${JSON.stringify(many)} }; rptLoad("local", true);`); await wait(120); v = await view();
@@ -295,8 +322,8 @@ app.whenReady().then(async () => {
   const box = () => js(`(() => { ${Q} const sc = g("rpn-scrim"), f = g("rpn-modal"); return { open: !sc.hidden, cloud: f.querySelector(".modal-head").classList.contains("cloud"), env: g("rpn-env").hidden, where: g("rpn-where").hidden, honest: g("rpn-honest").textContent, chips: q("#rpn-modal .pf-act").map((b) => b.textContent).join("|"), desc: g("rpn-desc").value, descH: g("rpn-desc").getBoundingClientRect().height,
     dis: g("rpn-send").disabled, msg: g("rpn-msg").textContent, busy: q("#rpn-msg .cf-busy .spin16").length, focus: document.activeElement && document.activeElement.id, inert: g("view-ws").inert, w: f.getBoundingClientRect().width, send: g("rpn-send").textContent }; })()`);
   await js(`(async () => { document.getElementById("rpt-ask").click(); await new Promise((r) => setTimeout(r, 120)); })()`); await wait(60); let bx = await box();
-  ok("④ 「新增報告」→ 開框:440、焦點在描述欄、3 顆 .pf-act 範例 chip、誠實句(不帶目的地)、送出鈕「請 agent 建立」常態可按、本機不掛雲端記號、底下 inert", bx.open && Math.round(bx.w) === 440 && bx.focus === "rpn-desc" && bx.chips.split("|").length === 3 && bx.chips.startsWith(await T("rpt.new.chip.tw")) && bx.honest === (await T("rpt.new.honest"))
-    && !bx.dis && bx.send === (await T("rpt.new.send")) && !bx.cloud && bx.env && bx.where && bx.inert && bx.msg === "", JSON.stringify(bx));
+  ok("④ 「新增報告」→ 開框:440、焦點在描述欄、3 顆 .pf-act 範例 chip、誠實句(不帶目的地)、送出鈕「請 agent 建立」描述空著停用、本機不掛雲端記號、底下 inert", bx.open && Math.round(bx.w) === 440 && bx.focus === "rpn-desc" && bx.chips.split("|").length === 3 && bx.chips.startsWith(await T("rpt.new.chip.tw")) && bx.honest === (await T("rpt.new.honest"))
+    && bx.dis && bx.send === (await T("rpt.new.send")) && !bx.cloud && bx.env && bx.where && bx.inert && bx.msg === "", JSON.stringify(bx));
   const h0 = bx.descH;
   await js(`document.querySelector('#rpn-modal [data-tpl="rpt.new.tpl.tw"]').click();`); bx = await box();
   ok("④ 點範例 chip → 範本填進描述欄(逐字 = web 的 workspace_rp_tpl_tw)、欄撐高、焦點回描述欄", bx.desc === (await T("rpt.new.tpl.tw")) && bx.descH > h0 && bx.focus === "rpn-desc", JSON.stringify(bx));
@@ -321,7 +348,7 @@ app.whenReady().then(async () => {
   // turn-end:多出新報告 → 不自動打開(結果卡 spec §1):清單原地多一列、交出結果卡項目、人在清單上就不亮記號
   const NEW = Object.assign({}, WEEKLY, { id: "new1", title: "新的報告" });
   await js(`(async () => { window.__r.list = { reports: ${JSON.stringify([{ id: "new1", title: "新的報告", type: "performance", created_at: 1799999999 }].concat(LIST))} }; window.__r.docs.new1 = { report: ${JSON.stringify(NEW)}, images: {} }; running = false; window.__r.items = await rptTurnEnd(); })()`); await wait(300); v = await view();
-  a = await js(`(() => ({ reading: rptBag("local").reading, pending: RPT.pending.local, loaded: window.__r.calls.filter((x) => x === "load:new1").length, items: window.__r.items.map((x) => x.kind + ":" + x.ref + ":" + x.ver).join(), mark: !document.getElementById("rpt-nav-new").hidden }))()`);
+  a = await js(`(() => ({ reading: rptBag("local").reading, pending: RPT.pending.local, loaded: window.__r.calls.filter((x) => x === "load:new1").length, items: window.__r.items.map((x) => x.kind + ":" + x.ref + ":" + x.ver).join(), mark: RPT.mark }))()`);
   ok("④ turn-end:本機多出 new1 → 不打開(沒讀 new1)、清單原地多一列在最上面、回 new1 的結果卡項目(版本鍵 new1@)、pending 收掉、鈕回「新增報告」、人在清單上不亮記號", a.reading === null && a.pending === null && a.loaded === 0 && a.items === "report:new1:new1@" && !a.mark && v.ids.startsWith("new1,") && v.headList === false && v.article === 0 && v.ask === (await T("rpt.ask")), JSON.stringify([a, v]));
   // 沒新報告:灰字;離開視圖就清
   await js(`document.getElementById("rpt-back").click(); RPT.pending.local = { env: "local", before: new Set(RPT.data.local.map(rptKey)) }; rptTurnEnd();`); await wait(300); v = await view();
@@ -333,17 +360,17 @@ app.whenReady().then(async () => {
   ok("④ B1 同 id 覆寫:mtime 變了就算新報告(不打開)、上一輪的 noNew 灰字清掉", a.reading === null && a.noNew === null && v.article === 0 && v.msg === null, JSON.stringify([a, v]));
   // 設計稽核:等待期間人在別的視圖(自動下單)→ 不拉回,側欄入口只做記號;回到報告區記號收掉
   await js(`(async () => { await trOpen("over"); RPT.pending.local = { env: "local", before: new Set(RPT.data.local.map(rptKey)) }; window.__r.list = { reports: ${JSON.stringify([{ id: "new2", title: "又一份", type: "research", created_at: 1799999998 }, { id: "new1", title: "新的報告(改過)", type: "performance", created_at: 1799999999, mtime: 2 }].concat(LIST))} }; rptTurnEnd(); })()`); await wait(500);
-  a = await js(`(() => ({ tr: !document.getElementById("tr").hidden, rpt: !document.getElementById("rpt").hidden, mark: document.getElementById("rpt-nav-new").hidden, reading: rptBag("local").reading }))()`);
-  await js(`(async () => { document.getElementById("rpt-nav").click(); await new Promise((r) => setTimeout(r, 150)); })()`); await wait(60);
-  const b6 = await js(`(() => { const mark = document.getElementById("rpt-nav-new").hidden, reading = rptBag("local").reading; document.getElementById("rpt-back").click(); return { rpt: !document.getElementById("rpt").hidden, mark, reading, ids: [...document.querySelectorAll("#rpt-rows .rpt-row")].map((b) => b.dataset.id).join() }; })()`);
+  a = await js(`(() => ({ tr: !document.getElementById("tr").hidden, rpt: !document.getElementById("rpt").hidden, mark: !RPT.mark, reading: rptBag("local").reading }))()`);
+  await js(`(async () => { rptMenuGo(); await new Promise((r) => setTimeout(r, 150)); })()`); await wait(60);
+  const b6 = await js(`(() => { const mark = !RPT.mark, reading = rptBag("local").reading; document.getElementById("rpt-back").click(); return { rpt: !document.getElementById("rpt").hidden, mark, reading, ids: [...document.querySelectorAll("#rpt-rows .rpt-row")].map((b) => b.dataset.id).join() }; })()`);
   ok("④ 等待期間切到自動下單:報告好了不拉回(仍在自動下單、報告區收著)、側欄「報告」出記號;點進報告 → 清單、記號收掉、有 new2", a.tr && !a.rpt && !a.mark && a.reading === null && b6.rpt && b6.mark && b6.reading === null && b6.ids === "new1,new2,wk-2026-08-31,mcpt-2317,am-0901", JSON.stringify([a, b6]));
-  await js(`(async () => { await libOpen(); await new Promise((r) => setTimeout(r, 60)); document.getElementById("rpt-nav").click(); await new Promise((r) => setTimeout(r, 120)); })()`); await wait(60); v = await view();
+  await js(`(async () => { await libOpen(); await new Promise((r) => setTimeout(r, 60)); rptMenuGo(); await new Promise((r) => setTimeout(r, 120)); })()`); await wait(60); v = await view();
   ok("④ 開策略庫(互斥:#rpt 收、入口 aria-current 拿掉)再回來:灰字清掉、清單重問(5 份)", v.on && v.msg === null && v.ids.split(",").length === 5 && v.count === (await T("rpt.count.other", { n: 5 })), JSON.stringify(v));
   // 一般對話(不經「新增報告」框)產出的報告——含同 id 覆寫:認得出是這一輪寫的(亮記號),但中欄一律不動
   { const CM = { id: "crypto-market-20260926", title: "加密市場晨報", type: "morning", created_at: 1790380800 }, CMDOC = Object.assign({}, WEEKLY, { id: CM.id, title: CM.title });
     const plainTurn = async (mtime, extra) => { const err = await js(`(async () => { try { ${extra || ""} window.__r.sendResult = { started: true }; await submitMessage("幫我做加密晨報"); running = false;
       window.__r.list = { reports: ${JSON.stringify([Object.assign({}, CM, { mtime: "__M__" })].concat(LIST))}.map((r) => r.mtime === "__M__" ? Object.assign(r, { mtime: ${mtime} }) : r) }; rptTurnEnd(); return null; } catch (e) { return String(e && e.stack || e); } })()`); if (err) console.log("      plainTurn: " + err); await wait(700); };
-    const where = () => js(`(() => ({ rpt: !document.getElementById("rpt").hidden, empty: !document.getElementById("main-empty").hidden, tr: !document.getElementById("tr").hidden, reading: rptBag("local").reading, mark: !document.getElementById("rpt-nav-new").hidden, msg: document.getElementById("rpt-msg").hidden ? null : document.getElementById("rpt-msg").textContent, turnAt: RPT.turnAt }))()`);
+    const where = () => js(`(() => ({ rpt: !document.getElementById("rpt").hidden, empty: !document.getElementById("main-empty").hidden, tr: !document.getElementById("tr").hidden, reading: rptBag("local").reading, mark: RPT.mark, msg: document.getElementById("rpt-msg").hidden ? null : document.getElementById("rpt-msg").textContent, turnAt: RPT.turnAt }))()`);
     await js(`window.__r.keepList = window.__r.list; window.__r.keepReading = rptBag("local").reading; window.__r.docs[${JSON.stringify(CM.id)}] = { report: ${JSON.stringify(CMDOC)}, images: {} }; rptBag("local").reading = null; rptLeave("local"); envShowMain();`); await wait(80);
     const before = await where();
     // 舊檔在回合開始前就在(mtime 很舊)→ 不是這一輪寫的,不開
@@ -356,7 +383,7 @@ app.whenReady().then(async () => {
     await js(`document.getElementById("rpt-back").click();`); await wait(60);
     await plainTurn("Date.now()", `await trOpen("over");`); a = await where();
     ok("④ 一般對話、人在自動下單:這一輪寫了報告也不拉回,側欄「報告」出記號", a.tr && !a.rpt && a.mark, JSON.stringify(a));
-    await js(`(async () => { document.getElementById("rpt-nav").click(); await new Promise((r) => setTimeout(r, 150)); document.getElementById("rpt-back").click(); })()`); await wait(80);
+    await js(`(async () => { rptMenuGo(); await new Promise((r) => setTimeout(r, 150)); document.getElementById("rpt-back").click(); })()`); await wait(80);
     // 瀏覽器展開層蓋在中欄(BR.exp)→ 也不開(展開層由用戶自己收,或按結果卡時收)
     await plainTurn("Date.now()", `rptLeave("local"); await trOpen("over"); BR.exp = { mode: "one", id: "x" };`); a = await where();
     const brLeft = await js(`(() => { const x = BR.exp; BR.exp = null; return x; })()`);
@@ -364,15 +391,14 @@ app.whenReady().then(async () => {
     // 還原成這段之前的樣子(後面的步驟接著用 new1 / new2 那份清單)
     await js(`(async () => { await rptOpen(); document.getElementById("rpt-back").click(); window.__r.list = window.__r.keepList; await rptLoad("local", true); rptBag("local").reading = window.__r.keepReading; })()`); await wait(150); }
   // 回合中(spec-0.1.12-library-notes §1,點了才講):鈕 aria-disabled + title、訊息槽空;點了才寫 turn.busy、不開框;回合結束那句收掉、鈕回可按
+  // 0.1.37 對話分頁(a8fa4d8e):回合中不再擋「新增報告」,送出另開一條分頁(csSendAway)
   await js(`running = true; rptSync();`); v = await view();
   const busyA = await js(`(() => { const b = document.getElementById("rpt-ask"); return { aria: b.getAttribute("aria-disabled"), title: b.title, dis: b.disabled }; })()`);
-  const busyQuiet = !v.askDis && v.msg === "" && (await js(`document.getElementById("rpt-msg").getAttribute("role") === "status"`)) && busyA.aria === "true" && busyA.title === (await T("turn.busy"));
   await js(`document.getElementById("rpt-ask").click();`); await wait(80);
-  const vTold = await view(), told = vTold.msg === (await T("turn.busy")) && (await js(`document.getElementById("rpn-scrim").hidden && document.getElementById("rpt-ask").getAttribute("aria-describedby") === "rpt-msg" && document.getElementById("rpt-msg").getAttribute("role") === "status"`));
-  await js(`rptSync();`); const keep = (await view()).msg === (await T("turn.busy"));
-  await js(`running = false; rptSync();`); const vEnd = await view();
-  const ended = !vEnd.askDis && vEnd.msg === null && (await js(`!document.getElementById("rpt-ask").hasAttribute("aria-disabled") && !document.getElementById("rpt-ask").title`));
-  ok("④ 回合中:「新增報告」aria-disabled + title、不常駐那句;點了才出 turn.busy(不開框、role=status)、忙碌中重畫還在;結束收掉、鈕回可按", busyQuiet && told && keep && ended, JSON.stringify([v, busyA, vTold, vEnd]));
+  const vTold = await view(), opened = await js(`!document.getElementById("rpn-scrim").hidden`);
+  await js(`rptNewClose(); running = false; rptSync();`); await wait(60); const vEnd = await view();
+  ok("④ 回合中不擋(對話分頁):「新增報告」沒有 aria-disabled／title、不出 turn.busy;點了照常開新增報告框;回合結束不變", !v.askDis && v.msg === null && busyA.aria === null && !busyA.title && !busyA.dis
+    && opened && vTold.msg === null && !vEnd.askDis && vEnd.msg === null, JSON.stringify([v, busyA, vTold, opened, vEnd]));
   // 兩袋:本機在讀 new1;切到雲端(停機)→ 雲端清單照 api 順序、鈕 disabled + ho.gate.stopped;切回本機仍在讀 new1
   await js(`document.querySelector('#rpt-rows .rpt-row[data-id="new1"]').click();`); await wait(450);
   await js(`window.__r.cloudList = { code: "OK", reports: [{ id: "c-old", title: "雲端舊", type: "morning", created_at: 1, stored_at: 9 }, { id: "c-new", title: "雲端新", type: "research", created_at: 5, stored_at: 8 }] };
@@ -424,20 +450,20 @@ app.whenReady().then(async () => {
   ok("④ 聊天發起:等到窗口結束都沒有新報告 → 收掉、不自動打開、不出「沒多出報告」灰字(那句只回應框送出的)", a.poll === null && a.pending === null && a.reading === null && a.noNew === null, JSON.stringify(a));
   // 雲端視角:送出時在雲端自動下單頁、等待期間沒動 → 也不打開、亮記號;等待期間切到策略庫 → 同樣只做記號
   const chatTurn = (id, during) => js(`(async () => { rptCloudPollStop(); RPT.pending.cloud = null; rptLeave("cloud"); envShowMain(); rptTurnStart({ env: "cloud" }); rptTurnTool({ type: "tool", tool: "Bash", status: "running", where: "cloud" });
-    ${during} window.__r.cloudList = { code: "OK", reports: [{ id: "${id}", title: "晨報", created_at: ${nowS}, stored_at: ${nowS + 5} }] }; $("rpt-nav-new").hidden = true; rptTurnEnd(); })()`);
+    ${during} window.__r.cloudList = { code: "OK", reports: [{ id: "${id}", title: "晨報", created_at: ${nowS}, stored_at: ${nowS + 5} }] }; RPT.mark = false; rptTurnEnd(); })()`);
   await chatTurn("c-stay", ""); await wait(300);
-  a = await js(`(() => ({ reading: rptBag("cloud").open ? rptBag("cloud").reading : null, mark: !$("rpt-nav-new").hidden }))()`);
+  a = await js(`(() => ({ reading: rptBag("cloud").open ? rptBag("cloud").reading : null, mark: RPT.mark }))()`);
   ok("④ 聊天發起:送出時在雲端自動下單頁、等待期間沒切走 → 不打開、側欄「報告」出記號", a.reading === null && a.mark, JSON.stringify(a));
   await js(`document.getElementById("rpt-back").click();`);
   await chatTurn("c-away", "await libOpen();"); await wait(300);
-  a = await js(`(() => ({ rptOpen: rptBag("cloud").open, lib: !$("lib").hidden, mark: !$("rpt-nav-new").hidden }))()`);
+  a = await js(`(() => ({ rptOpen: rptBag("cloud").open, lib: !$("lib").hidden, mark: RPT.mark }))()`);
   ok("④ 聊天發起:等待期間切到策略庫 → 不拉回、只亮側欄記號", !a.rptOpen && a.lib && a.mark, JSON.stringify(a));
-  await js(`libLeave(); $("rpt-nav-new").hidden = true; envShowMain();`);
+  await js(`libLeave(); RPT.mark = false; envShowMain();`);
   // 切回本機:仍在讀 new1
   await js(`ENV.cur = "local"; TR_BAGS.cloud.st = null; envShowMain();`); await wait(60); v = await view();
   ok("④ 切回本機:回到本機那袋——仍在讀 new1、article 畫出", v.on && v.headList && !v.back && v.article === 1 && (await js(`rptBag("local").reading`)) === "new1", JSON.stringify(v));
   // en:組句
-  await js(`(async () => { setLang("en"); applyStatic(); document.getElementById("rpt-back").click(); RPT.pending.local = null; running = false; rptSync(); document.getElementById("rpt-ask").click(); await new Promise((r) => setTimeout(r, 100)); document.getElementById("rpn-desc").value = "market brief"; document.getElementById("rpn-send").click(); })()`); await wait(250);
+  await js(`(async () => { setLang("en"); applyStatic(); document.getElementById("rpt-back").click(); RPT.pending.local = null; running = false; rptSync(); document.getElementById("rpt-ask").click(); await new Promise((r) => setTimeout(r, 100)); const d = document.getElementById("rpn-desc"); d.value = "market brief"; d.dispatchEvent(new Event("input")); document.getElementById("rpn-send").click(); })()`); await wait(250);
   s = await js(`(() => { const m = window.__r.sent[window.__r.sent.length - 1]; const out = { msg: m.message, note: m.note, h: document.getElementById("rpt-h").textContent, ask: document.getElementById("rpt-ask-t").textContent }; setLang("zh"); applyStatic(); return out; })()`);
   ok("④ en:送出的是 web 的英文句(只有用戶那句;指示走 note=report_once)、頁首與鈕換字", s.msg === 'Write me a report: "market brief".' && s.note === "report_once" && s.h === "Reports" && s.ask === "Agent is writing…", JSON.stringify(s));
   ok("④ 整個流程沒有開過外部瀏覽器、reports.js 的字只進 textContent(#rpt-rows 沒有 img / script)", (await js(`document.querySelectorAll("#rpt-rows img, #rpt-rows script").length`)) === 0);

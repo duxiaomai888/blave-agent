@@ -10,7 +10,7 @@
 //   - 對外 IP 只認 IPv4:Binance 的白名單只收 IPv4;拿到 IPv6 就當成沒拿到,不把一個貼了也沒用的位址給用戶。
 //     呼叫端打 my_ip 時也要強制走 IPv4(family: 4),否則雙棧網路會回 IPv6。
 //   - 重查只通知、不自動停單、不移除金鑰(binance_check.recheckVerdict 的契約;Wei 拍板);要連續兩次都中才發(CONFIRM_MS 之後再打一次)。
-//   - 權限:提領開著連接時不收(WITHDRAW_ENABLED);重查不看提領(binance_check.recheck);
+//   - 權限:提領權限不檢查(Wei 2026-10-15:有提領權限的 key 也收,連接框只建議不開);
 //     現貨交易或合約交易至少開一個就收(lib/order_binance 兩種都下得了);沒開的那個由畫面如實講。
 //
 // 這個檔不 require electron;HTTP、檔案、計時器、通知都由呼叫端注入(tests/check_shell_binance_link.js 用假的)。
@@ -47,7 +47,7 @@ const pub = (r) => (r ? { ok: !!r.ok, code: String(r.code), detail: { ipRestrict
 
 /* opts:{
      http(url, headers) → Promise<{status, body}>      打 Binance(binance_check.check 用)
-     myIp() → Promise<{status, body}> | 丟例外           打自家 api 的 my_ip(呼叫端負責強制 IPv4 與帶 token)
+     myIp() → Promise<{status, body}> | 丟例外           打自家 api 的 my_ip(呼叫端負責強制 IPv4;不帶 token)
      send(env) → Promise<{ok, error?}>                   把 env 經 trusted 的路交給 daemon 寫進 .env
      readEnv() → string | null                           讀 workspace 的 .env(重查用)
      loadState() → object | null, saveState(obj)         上一次有結論的結果+當時的 IP(不含金鑰)
@@ -77,7 +77,7 @@ function createBinanceLink(opts) {
     if (opts.onChange) try { opts.onChange(state()); } catch (_) { /* 畫面壞掉不影響重查 */ } }
   const state = () => { const s = load(); return { last: s.last, verdict: s.verdict, checkedAt: s.checkedAt, lockUntil }; };
 
-  async function ip() { let res = null; try { res = await opts.myIp(); } catch (_) { /* 連不上 / 沒登入 */ } return pickIp(res); }
+  async function ip() { let res = null; try { res = await opts.myIp(); } catch (_) { /* 連不上 */ } return pickIp(res); }
 
   /* 連接:先查權限,過了才交給 daemon 存。回 { ok, code, detail, lockMs? };ok:false 一律沒有儲存。 */
   async function connect(apiKey, secret) {

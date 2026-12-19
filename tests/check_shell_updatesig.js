@@ -209,14 +209,14 @@ const V = (info, o = {}) => sig.verifyManifest(info, { keys: o.keys || [pubA], f
     fs.mkdirSync(home, { recursive: true });
     const r = cp.spawnSync(process.execPath, [path.join(SHELL, "tools", "sign-update.js"), "keygen", "--dry-run"], { encoding: "utf8", env: { ...process.env, HOME: home, BLAVE_UPDATE_SIGNING_KEY: kpath } });
     t("keygen --dry-run:不產生私鑰、不改 update-keys.json、只印會寫到哪", r.status === 0 && /演練/.test(r.stdout) && !fs.existsSync(kpath) && !fs.existsSync(path.dirname(kpath)) && fs.readFileSync(path.join(SHELL, "update-keys.json"), "utf8") === before);
-    fs.writeFileSync(path.join(SHELL, "update-keys.json"), before); }   // 退步時它會寫進 repo 的那份:還原,紅留在上面那條
+    if (fs.readFileSync(path.join(SHELL, "update-keys.json"), "utf8") !== before) fs.writeFileSync(path.join(SHELL, "update-keys.json"), before); }   // 退步時它會寫進 repo 的那份:還原,紅留在上面那條
   t("keygen 不覆寫已存在的私鑰", (() => { try { signer.keygen(keyPath, keysFile); return false; } catch (e) { return /不覆寫/.test(e.message); } })());
 
   // ── 5. 釘死的前提(electron-updater 升版、打包、CI 改形狀時會紅)──
   const nsisSrc = fs.readFileSync(path.join(SHELL, "node_modules", "electron-updater", "out", "NsisUpdater.js"), "utf8");
   const baseSrc = fs.readFileSync(path.join(SHELL, "node_modules", "electron-updater", "out", "BaseUpdater.js"), "utf8");
   const dl = nsisSrc.slice(nsisSrc.indexOf("doDownloadUpdate("), nsisSrc.indexOf("async verifySignature("));
-  t("electron-updater 釘死 6.8.9(掛點是內部方法)", require(path.join(SHELL, "package.json")).dependencies["electron-updater"] === "6.8.9");
+  t("electron-updater 釘死 6.8.12(掛點是內部方法)", require(path.join(SHELL, "package.json")).dependencies["electron-updater"] === "6.8.12");
   t("NsisUpdater:下載完在暫存前叫 this.verifySignature(暫存檔),回字串就刪檔丟 ERR_UPDATER_INVALID_SIGNATURE",
     /const signatureVerificationStatus = await this\.verifySignature\(destinationFile\);\s*if \(signatureVerificationStatus != null\) \{\s*await removeTempDirIfAny\(\);[\s\S]{0,400}ERR_UPDATER_INVALID_SIGNATURE/.test(dl));
   t("BaseUpdater:先發 update-downloaded 再掛結束時安裝(update-downloaded 裡同步關 autoInstallOnAppQuit 才有用)", /this\.dispatchUpdateDownloaded\(event\);\s*this\.addQuitHandler\(\);/.test(baseSrc) && /if \(this\.quitHandlerAdded \|\| !this\.autoInstallOnAppQuit\) \{\s*return;/.test(baseSrc));

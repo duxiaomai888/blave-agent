@@ -1,6 +1,6 @@
 # Order library template — copy to lib/order_{exchange}.py and implement below.
-# PERP (USDT-M swap) venues only — Taiwan brokers follow lib/order_sinopac.py's
-# signed-diff contract instead, not this file.
+# PERP (USDT-M swap) venues only — Taiwan brokers follow lib/order_president.py's
+# shape (hand-wired in manager/reconciler.py) instead, not this file.
 #
 # Before implementing: read skills/blave-quant/references/{exchange}-skill.md for
 # endpoints, auth, broker attribution, and response schema, and read
@@ -23,13 +23,14 @@
 #   IDEMPOTENT       client_order_id unique per intent; resubmits must not
 #                    double an order.
 #   HALTABLE+AUDITED every order-mutating request goes through lib/guard:
-#                    state/HALT blocks NEW-EXPOSURE orders before any network
-#                    call, but closes/reduces/cancels MUST still pass (classify
-#                    intent from the request BODY, not just the URL params).
-#                    Call guard.check_restart_stop(intent, fields) BEFORE
-#                    the HALT check: after a machine restart it refuses every
-#                    order, closes included (tests/check_restart_stop_order_gate.py
-#                    fails for any lib/order_*.py that skips it).
+#                    classify intent from the request BODY, not just the URL
+#                    params, and call guard.check_restart_stop(intent, fields)
+#                    BEFORE the entry check: it refuses every order after a
+#                    machine restart and under state/HALT (closes included;
+#                    cancels pass) — tests/check_restart_stop_order_gate.py
+#                    fails for any lib/order_*.py that skips it. Right after
+#                    it, guard.check_account("<venue>", env, intent, fields):
+#                    the key's own account and its hold (tests/check_multi_account_a0.py).
 #   STOP-SAFE        right after `from lib import guard`, call
 #                    guard.mark_money_process(): the chat's Stop then never kills
 #                    a process that loaded this lib (tests/check_turn_stop.py fails
@@ -58,6 +59,10 @@ def format_qty(env: dict, symbol: str, qty: float, price: float = None) -> str:
     order). NEVER feed its return into place_market_order — that re-converts
     contracts→contracts and oversizes orders N× on ctVal≠1 instruments
     (measured live: 10× on ETH). See references/manager.md, units pitfall.
+
+    Below the minimum: raise ValueError(reject_token.tag(reject_token.BELOW_MIN_SIZE, msg)) —
+    manager/flatten and close_symbol treat only that token as dust. A suspended / delisting instrument:
+    reject_token.SYMBOL_UNAVAILABLE (a failed close, never booked flat).
     """
     raise NotImplementedError
 
@@ -82,7 +87,7 @@ def close_position_partial(env: dict, symbol: str, direction: str, qty: float,
     """
     Reduce an existing position by a BASE-currency qty, reduce-only semantics.
     direction is the position BEING CLOSED ('long'|'short'). Must work under
-    state/HALT (closing is always allowed). If the venue's close call is already
+    a close pass under state/HALT (manager/flatten.py). If the venue's close call is already
     qty-capable, alias it — but this NAME must exist (see header).
     """
     raise NotImplementedError

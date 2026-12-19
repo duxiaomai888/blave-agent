@@ -4,11 +4,33 @@ import os
 import numpy as np
 import pandas as pd
 import logging
-import matplotlib
-matplotlib.use('Agg')
-matplotlib.rcParams['font.family'] = ['Noto Sans CJK TC', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', 'Heiti TC', 'Arial Unicode MS', 'DejaVu Sans']
-logging.getLogger('matplotlib.font_manager').setLevel(logging.ERROR)
-import matplotlib.pyplot as plt
+
+# Same list as lib/matplotlibrc (why Arial and PingFang TC: see there).
+CJK_FONTS = ['Noto Sans CJK TC', 'Arial', 'Microsoft JhengHei', 'PingFang TC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', 'Heiti TC', 'Arial Unicode MS', 'DejaVu Sans']
+
+
+def _plt():
+    """pyplot on Agg with CJK fonts, imported on the first chart: a live tick draws none and
+    should not pay pyplot's import time and memory every bar."""
+    import matplotlib
+    matplotlib.use('Agg')
+    # only over matplotlib's own default: a font the caller (or lib/matplotlibrc) set stays
+    if matplotlib.rcParams['font.family'] == matplotlib.rcParamsDefault['font.family']:
+        matplotlib.rcParams['font.family'] = CJK_FONTS
+    logging.getLogger('matplotlib.font_manager').setLevel(logging.ERROR)
+    import matplotlib.pyplot as plt
+    return plt
+
+
+def __getattr__(name):
+    # `from lib.analysis import plt` (a module attribute until the import went lazy) keeps working
+    if name == 'plt':
+        return _plt()
+    if name == 'matplotlib':
+        _plt()
+        import matplotlib
+        return matplotlib
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def precise_pnl(close_v, open_v, w_curr, w_prev, exec_shifted, fee):
@@ -61,6 +83,15 @@ def count_trades(delta_w):
     return int(np.count_nonzero(np.round(np.nan_to_num(np.asarray(delta_w, dtype=float)), 4)))
 
 
+def count_round_trips(position):
+    """Completed round trips of a Type A position series: a held position that goes back to
+    flat counts one, a long↔short flip counts one (it closes; the new side opens the next),
+    the position still open at the end counts none. Same 4 dp rounding as count_trades, so
+    scaling in and out of one position is one round trip, not several."""
+    side = np.sign(np.round(np.nan_to_num(np.asarray(position, dtype=float)), 4))
+    return int(np.count_nonzero((side[:-1] != 0) & (side[1:] != side[:-1])))
+
+
 def periods_per_year(index, n=None):
     """Bars per year derived from the actual date range of `index` (n bars over
     span_days) — works for any market (crypto 24/7, stocks 252d, futures ~250d,
@@ -89,9 +120,12 @@ def compute_stats(pf_ret, index):
     std_r    = r.std(ddof=1) if n > 1 else 0.0
     sharpe   = mean_r / std_r * math.sqrt(ppy) if std_r > 0 else 0.0
 
-    neg      = r[r < 0]
-    std_down = neg.std(ddof=1) if len(neg) > 1 else 0.0
-    sortino  = mean_r / std_down * math.sqrt(ppy) if std_down > 0 else 0.0
+    # Downside deviation (Sortino & van der Meer; empyrical.downside_risk): RMS of the
+    # shortfall below MAR=0 over ALL bars. Not the std of the losing bars — that is
+    # centred on the losers' own mean, shrinks with every flat bar, and is 0 when
+    # every loss has the same size.
+    dd_down  = math.sqrt(np.mean(np.minimum(r, 0.0) ** 2)) if n > 0 else 0.0
+    sortino  = mean_r / dd_down * math.sqrt(ppy) if dd_down > 0 else 0.0
 
     gains  = r[r > 0].sum()
     losses = (-r[r < 0]).sum()
@@ -156,6 +190,7 @@ def regime_analysis(df, result, vol_lookback=720, hours_per_year=8760):
 
 def plot_regime(df, result, title='Regime Analysis', vol_lookback=720, hours_per_year=8760, output_path=os.path.join(tempfile.gettempdir(), 'regime.png')):
     """Bar chart of ann_ret/sharpe/mdd by year, trend regime, volatility regime."""
+    plt = _plt()
     raw_groups = _build_regimes(
         result['strat_ret'], df['Close'].values, df.index, result['realized_vol'],
         hours_per_year, vol_lookback,
@@ -197,10 +232,70 @@ def plot_regime(df, result, title='Regime Analysis', vol_lookback=720, hours_per
     return output_path
 
 
-def plot_pnl(df, result, title='Strategy PnL', output_path=os.path.join(tempfile.gettempdir(), 'pnl.png'), extra_panels=None):
+# The chat copy's heading (spec clarify-form-v2-2026-12-16 A2): (pt, weight, chart_style color) per line —
+# version and status, the numbers, the strategy code. 40pt is ~15px once the 14-inch chart is shown ~372px
+# wide in the chat; the old 12pt title was ~4px.
+HEADLINE_STYLE = ((40, 'bold', 'TEXT'), (40, 'normal', 'TEXT'), (20, 'normal', 'TEXT_SOFT'))
+_HEADLINE_LEAD = 1.3     # line pitch, × font size
+_HEADLINE_PAD_IN = 0.15  # above the first line and below the last
+_SAVE_DPI = 150          # both plots savefig at this; the heading is measured at it too (glyph widths shift with dpi)
+
+
+def _fit_text(t, max_px, renderer):
+    """Shorten a drawn Text to max_px wide, ending in an ellipsis."""
+    s = t.get_text()
+    if t.get_window_extent(renderer).width <= max_px:
+        return
+    while s:
+        s = s[:-1]
+        t.set_text(s.rstrip() + '…')
+        if t.get_window_extent(renderer).width <= max_px:
+            return
+
+
+def _draw_headline(fig, ax, lines):
+    """Three left-aligned lines above the plot, flush with ax's left edge; the figure keeps its size
+    and the plot area gives up the height. A None line is left out (no version known → no first line).
+    Lays the figure out itself (tight_layout below the heading)."""
+    from lib import chart_style
+    rows = [(txt, st) for txt, st in zip(lines, HEADLINE_STYLE) if txt]
+    fig.set_dpi(_SAVE_DPI)
+    w_in, h_in = fig.get_size_inches()
+    head_in = 2 * _HEADLINE_PAD_IN + sum(st[0] * _HEADLINE_LEAD / 72 for _, st in rows)
+    fig.tight_layout(rect=(0, 0, 1, 1 - head_in / h_in))
+    x0 = ax.get_position().x0
+    renderer = fig.canvas.get_renderer()
+    max_px = (1 - x0) * w_in * fig.dpi - 16
+    y = 1 - _HEADLINE_PAD_IN / h_in
+    for txt, (pt, weight, color) in rows:
+        t = fig.text(x0, y, str(txt), ha='left', va='top', fontsize=pt, fontweight=weight,
+                     color=getattr(chart_style, color))
+        _fit_text(t, max_px, renderer)
+        y -= pt * _HEADLINE_LEAD / 72 / h_in
+
+
+def _title_or_headline(plt, fig, ax, title, headline):
+    """headline given and drawable → the heading; otherwise (or on any error) the plain title."""
+    if headline:
+        try:
+            _draw_headline(fig, ax, headline)
+            return
+        except Exception as e:  # a heading is an extra: never fail the chart over it
+            logging.warning("chart heading skipped: %s", e)
+            for t in list(fig.texts):
+                t.remove()
+    ax.set_title(title, fontsize=12)
+    plt.tight_layout()
+
+
+def plot_pnl(df, result, title='Strategy PnL', output_path=os.path.join(tempfile.gettempdir(), 'pnl.png'), extra_panels=None,
+             headline=None):
     """Generic 2-panel PnL chart: price+return / drawdown.
     extra_panels: list of dicts [{'data': array, 'label': str, 'color': str, 'hlines': [(y, color, label)]}]
+    headline: (line 1 or None, line 2 or None, line 3) drawn instead of the title (HEADLINE_STYLE);
+    only the copy that goes into the chat has one — pnl.png keeps the title.
     """
+    plt = _plt()
     close  = df['Close'].values
     dates  = df.index
     cum    = result['cum']
@@ -239,7 +334,6 @@ def plot_pnl(df, result, title='Strategy PnL', output_path=os.path.join(tempfile
     lines1, labels1 = ax1.get_legend_handles_labels()
     lines2, labels2 = ax2.get_legend_handles_labels()
     ax1.legend(lines1 + lines2, labels1 + labels2, fontsize=9, loc='upper left')
-    ax1.set_title(title, fontsize=12)
 
     # Panel 2: drawdown
     axes[1].fill_between(dates, dd * 100, 0, color='#e74c3c', alpha=0.6)
@@ -257,44 +351,117 @@ def plot_pnl(df, result, title='Strategy PnL', output_path=os.path.join(tempfile
         ax.set_ylabel(panel.get('label', ''), fontsize=10)
         ax.legend(fontsize=9, loc='upper right')
 
-    plt.tight_layout()
-    plt.savefig(output_path, dpi=150)
+    _title_or_headline(plt, fig, ax1, title, headline)
+    plt.savefig(output_path, dpi=_SAVE_DPI)
     plt.close()
     print(f'Chart saved: {output_path}')
     return output_path
 
 
-def random_bh_benchmark(close_df, strat_total_ret, strat_sharpe, n=1000, seed=42):
+# Portfolios per block: T × 50 floats instead of T × n.
+_BENCH_BLOCK = 50
+# Keeps α > 0 when the strategy holds one name (N=1 → α=0). numpy's small-α Dirichlet
+# stays finite here; measured median 1/Σw² ≈ 1.0 at S=20 and ≈ 1.04 at S=1700.
+_BENCH_ALPHA_MIN = 1e-4
+BENCH_BAND_PCTS = (5, 25, 50, 75, 95)
+
+
+def held_count(delta_w, w_held):
+    """Median number of names held on a rebalance row — a row where count_trades sees a
+    trade (|Δw| nonzero at 4 dp); w_held is the weight row in force from that bar on
+    (the runner's w_curr). None when the strategy never rebalanced."""
+    dw   = np.round(np.nan_to_num(np.asarray(delta_w, dtype=float)), 4)
+    rows = (dw != 0).any(axis=1)
+    if not rows.any():
+        return None
+    held = (np.round(np.nan_to_num(np.asarray(w_held, dtype=float))[rows], 4) > 0).sum(axis=1)
+    return float(np.median(held))
+
+
+def bench_alpha(n_held, S):
+    """Symmetric Dirichlet concentration whose expected effective holdings (1/E[Σw²])
+    equal n_held out of S names: (Sα+1)/(α+1) = N. Capped at 1 — uniform on the
+    simplex, the pre-0.1.26 benchmark — from N ≥ (S+1)/2 on, which is also where the
+    formula reaches 1; the cap is checked first because N = S divides by zero."""
+    if n_held is None or n_held >= (S + 1) / 2:
+        return 1.0
+    return max((n_held - 1) / (S - n_held), _BENCH_ALPHA_MIN)
+
+
+def _bench_band(day_eq):
+    """benchmark_band from the (days × n) day-end equity of every random portfolio: each
+    day's own percentiles across the n paths, not any one portfolio's path. None when a
+    value is non-finite or ≤ 0 — the frontend draws nothing rather than a broken band,
+    and a raw NaN would make the api refuse the whole strategy (allow_nan=False)."""
+    q = np.round(np.percentile(day_eq, BENCH_BAND_PCTS, axis=1), 4)   # (5, days)
+    if not np.isfinite(q).all() or (q <= 0).any():
+        return None
+    return {f'p{p}': q[i].tolist() for i, p in enumerate(BENCH_BAND_PCTS)}
+
+
+def random_bh_benchmark(close_df, strat_total_ret, strat_sharpe, n=1000, seed=42, bands=True,
+                        n_held=None):
     """
-    Compare strategy against n random B&H portfolios (Dirichlet weights).
+    Compare strategy against n random constant-mix portfolios over the whole universe
+    (symmetric Dirichlet weights, rebalanced to them every bar, no fees).
+
+    n_held (held_count): the strategy's typical number of names; sets the Dirichlet
+    concentration (bench_alpha) so the random portfolios are about as concentrated as
+    the strategy. None → α = 1, the pre-0.1.26 draw, bit for bit.
+
+    Portfolios are worked through a block at a time, which also yields
+    stats['benchmark_band'] (day-end equity percentiles, one point per calendar day, the
+    same days as lib.pnl.daily_returns_typeC). bands=True additionally builds the full
+    T × n matrix for the per-bar p5/p50/p95 that only pnl.png draws (returned as
+    bench_pct, else None): 2.8 GB RSS for 5 symbols of 5min bars over a year — past a 4 GB
+    machine's headroom for a performance refresh that draws no chart.
     """
     daily_ret = close_df.pct_change().fillna(0).values
-    rng       = np.random.default_rng(seed)
-    W         = rng.dirichlet(np.ones(daily_ret.shape[1]), size=n)  # (n, S)
-    all_daily = pd.DataFrame(daily_ret @ W.T, index=close_df.index) # (T, n)
+    S         = daily_ret.shape[1]
+    alpha     = bench_alpha(n_held, S)
+    W         = np.random.default_rng(seed).dirichlet(np.full(S, alpha), size=n)  # (n, S)
+    method    = 'dirichlet_eff_n' if n_held is not None else 'dirichlet_uniform'
+    if not np.isfinite(W).all():   # an older numpy's small-α draw can underflow to 0/0
+        alpha, method = 1.0, 'dirichlet_uniform'
+        W     = np.random.default_rng(seed).dirichlet(np.ones(S), size=n)
 
     # compute total return and Sharpe for each portfolio using compute_stats
     all_ret_list    = []
     all_sharpe_list = []
-    for col in all_daily.columns:
-        s, _, _, _, _ = compute_stats(all_daily[col].values, close_df.index)
-        equity = np.cumprod(1 + np.nan_to_num(all_daily[col].values))
+
+    def _one(col):
+        s, _, _, _, _ = compute_stats(col, close_df.index)
+        equity = np.cumprod(1 + np.nan_to_num(col))
         all_ret_list.append((equity[-1] - 1) * 100)
         all_sharpe_list.append(s)
+
+    # day-end bar of every calendar day, empty days carrying the previous one — the
+    # resample daily_returns_typeC applies, so the band lines up with daily_dates
+    day_end = (pd.Series(np.arange(len(close_df)), index=close_df.index)
+               .resample('1D').last().ffill().astype(int).values)
+    day_eq = []
+    for lo in range(0, n, _BENCH_BLOCK):
+        block = daily_ret @ W[lo:lo + _BENCH_BLOCK].T  # (T, ≤ _BENCH_BLOCK)
+        for k in range(block.shape[1]):
+            _one(block[:, k])
+        day_eq.append(np.cumprod(1 + np.nan_to_num(block), axis=0)[day_end])
+    band = _bench_band(np.hstack(day_eq))
+
+    bench_pct = None
+    if bands:
+        all_equity = np.cumprod(1 + daily_ret @ W.T, axis=0)  # (T, n)
+        bench_pct  = pd.DataFrame({
+            'p5':  np.percentile(all_equity, 5,  axis=1),
+            'p50': np.percentile(all_equity, 50, axis=1),
+            'p95': np.percentile(all_equity, 95, axis=1),
+        }, index=close_df.index)
     all_ret    = pd.Series(all_ret_list)
     all_sharpe = pd.Series(all_sharpe_list)
-
-    all_equity = np.cumprod(1 + all_daily.values, axis=0)  # (T, n)
-    bench_pct  = pd.DataFrame({
-        'p5':  np.percentile(all_equity, 5,  axis=1),
-        'p50': np.percentile(all_equity, 50, axis=1),
-        'p95': np.percentile(all_equity, 95, axis=1),
-    }, index=close_df.index)
 
     pct_ret    = float((all_ret    < strat_total_ret).mean() * 100)
     pct_sharpe = float((all_sharpe < strat_sharpe).mean()    * 100)
 
-    print(f"\n── Random B&H Benchmark (n={n}) ──")
+    print(f"\n── Random portfolio benchmark (n={n}, alpha={alpha:.4g}) ──")
     print(f"  Total Return  median={all_ret.median():.1f}%  "
           f"p5={all_ret.quantile(.05):.1f}%  p95={all_ret.quantile(.95):.1f}%")
     print(f"  Sharpe        median={all_sharpe.median():.2f}  "
@@ -303,6 +470,8 @@ def random_bh_benchmark(close_df, strat_total_ret, strat_sharpe, n=1000, seed=42
 
     stats = {
         'benchmark_n':                   n,
+        'benchmark_method':              method,
+        'benchmark_eff_n':               None if n_held is None else round(float(n_held), 1),
         'benchmark_median_ret_%':        round(float(all_ret.median()),         2),
         'benchmark_p5_ret_%':            round(float(all_ret.quantile(.05)),    2),
         'benchmark_p95_ret_%':           round(float(all_ret.quantile(.95)),    2),
@@ -310,13 +479,49 @@ def random_bh_benchmark(close_df, strat_total_ret, strat_sharpe, n=1000, seed=42
         'benchmark_strategy_ret_pct':    round(pct_ret,    1),
         'benchmark_strategy_sharpe_pct': round(pct_sharpe, 1),
     }
+    if band is not None:
+        stats['benchmark_band'] = band
     return stats, bench_pct
 
 
 
+def bh_benchmark(bench_close, close_df, kind, symbol, adjusted=True):
+    """Buy-and-hold of one benchmark series over the strategy's own bars: bought at the first
+    bar's close, held to the last, no fees (the stats say so). bench_close is the benchmark's
+    Close — adjusted (dividends) unless `adjusted` says otherwise; it is carried forward onto close_df.index, so a day the benchmark did not
+    trade (a split halt) is flat. series is the day-end equity multiple (1.0 at the start) per
+    calendar day, the days of lib.pnl.daily_returns_typeC — the benchmark_band contract.
+    Returns (stats, per-bar equity Series for pnl.png); (None, None) when the benchmark has no
+    price on or before the first bar."""
+    s = pd.Series(bench_close, dtype=float)
+    s = s[np.isfinite(s) & (s > 0)].sort_index()
+    idx = close_df.index
+    if idx.tz is not None and s.index.tz is None:
+        s.index = s.index.tz_localize(idx.tz)
+    if s.empty or s.index[0] > idx[0]:
+        return None, None
+    px = s.reindex(s.index.union(idx)).ffill().reindex(idx).values
+    ret = np.zeros(len(px))
+    ret[1:] = px[1:] / px[:-1] - 1
+    sharpe, _, _, mdd, ann = compute_stats(ret, idx)
+    equity = px / px[0]
+    day_end = (pd.Series(np.arange(len(idx)), index=idx)
+               .resample('1D').last().ffill().astype(int).values)
+    stats = {'kind': kind, 'symbol': symbol, 'adjusted': adjusted, 'fee_pct': 0,
+            'ret_pct':  round(float(equity[-1] - 1) * 100, 2),
+            'cagr_pct': round(float(ann) * 100, 2) if math.isfinite(ann) else None,
+            'mdd_pct':  round(float(mdd) * 100, 2),
+            # per bar like the strategy's own 'Sharpe Ratio'; api marketplace reads this key
+            'sharpe_ratio': round(float(sharpe), 4) if math.isfinite(sharpe) else None,
+            'series':   np.round(equity[day_end], 4).tolist()}
+    return stats, pd.Series(equity, index=idx)
+
+
 def plot_pnl_portfolio(pf_ret, close_df, title='Portfolio PnL', output_path=os.path.join(tempfile.gettempdir(), 'pnl.png'),
-                       bench_pct=None):
-    """2-panel PnL chart for Type C strategies. bench_pct: DataFrame with p5/p50/p95 columns."""
+                       bench_pct=None, bench_line=None, bench_label=None, headline=None):
+    """2-panel PnL chart for Type C strategies. bench_pct: DataFrame with p5/p50/p95 columns;
+    bench_line: a buy-and-hold equity Series over the same bars. headline: as plot_pnl's."""
+    plt = _plt()
     pf_equity = np.cumprod(1 + pf_ret.values)
     dd  = pf_equity / np.maximum.accumulate(pf_equity) - 1
     idx = close_df.index
@@ -326,21 +531,27 @@ def plot_pnl_portfolio(pf_ret, close_df, title='Portfolio PnL', output_path=os.p
 
     if bench_pct is not None:
         b = bench_pct.reindex(idx, method='ffill')
-        ax1.fill_between(idx, b['p5'], b['p95'], color='#9E9E9E', alpha=0.2, label='Random B&H p5–p95')
-        ax1.plot(idx, b['p50'], color='#9E9E9E', linewidth=1, linestyle='--', label='Random B&H median')
+        ax1.fill_between(idx, b['p5'], b['p95'], color='#9E9E9E', alpha=0.2, label='Random p5–p95')
+        ax1.plot(idx, b['p50'], color='#9E9E9E', linewidth=1, linestyle='--', label='Random median')
 
+    if bench_line is not None:
+        ax1.plot(idx, bench_line.reindex(idx).values, color='#9E9E9E', linewidth=1.2,
+                 linestyle='--', label=bench_label)
     ax1.plot(idx, pf_equity, color='#2196F3', linewidth=2, label=title)
     ax1.set_ylabel('Portfolio Value')
     ax1.legend(fontsize=9)
     ax1.grid(alpha=0.3)
-    ax1.set_title(title)
 
     ax2.fill_between(idx, dd, 0, color='#2196F3', alpha=0.4)
     ax2.set_ylabel('Drawdown')
     ax2.grid(alpha=0.3)
 
-    plt.tight_layout()
-    plt.savefig(output_path, dpi=150)
+    if headline:
+        _title_or_headline(plt, fig, ax1, title, headline)
+    else:
+        ax1.set_title(title)
+        plt.tight_layout()
+    plt.savefig(output_path, dpi=_SAVE_DPI)
     plt.close()
     print(f'Chart saved: {output_path}')
     return output_path
@@ -354,6 +565,7 @@ def plot_candlestick(df, title='走勢圖', output_path=os.path.join(tempfile.ge
     df must have columns: Open, High, Low, Close, Volume (case-sensitive).
     extra_lines: list of dicts [{'data': array, 'label': str, 'color': str}] — overlaid on price panel.
     """
+    plt = _plt()
     xs      = np.arange(len(df))
     opens   = df['Open'].values
     highs   = df['High'].values

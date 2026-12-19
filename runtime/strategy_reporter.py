@@ -159,13 +159,17 @@ _VERSION_404_BACKOFF_S = 3600
 # STRATEGY_NAME is the technical id; DISPLAY_NAME / DESCRIPTION are the
 # human-facing name + one-line blurb driving the workspace list/detail, so a
 # user isn't reading snake_case ids. MODE="live" = deployed for live trading ->
-# "live"; anything else (backtest/draft) -> "draft".
-FIELDS = ("STRATEGY_NAME", "DISPLAY_NAME", "DESCRIPTION", "MODE")
+# "live"; anything else (backtest/draft) -> "draft". LOGIC = the entry/exit/stop
+# rules, usually a multi-line triple-quoted string (strategy_logic()).
+FIELDS = ("STRATEGY_NAME", "DISPLAY_NAME", "DESCRIPTION", "MODE", "LOGIC")
 # Fallback only — see strategy_consts(). A quote inside the value ends the match
 # early here ("Bob's BTC trend" -> "Bob"), which is why ast is the primary path.
 _FALLBACK_RE = {
-    field: re.compile(r'^\s*%s\s*=\s*["\']([^"\']*)["\']' % field, re.M)
-    for field in FIELDS
+    **{field: re.compile(r'^\s*%s\s*=\s*["\']([^"\']*)["\']' % field, re.M)
+       for field in FIELDS if field != "LOGIC"},
+    "LOGIC": re.compile(
+        r'^\s*LOGIC\s*=\s*(?:"""(.*?)"""|\'\'\'(.*?)\'\'\'|["\']([^"\'\n]*)["\'])',
+        re.M | re.S),
 }
 
 
@@ -185,7 +189,7 @@ def strategy_consts(src):
         for field, pattern in _FALLBACK_RE.items():
             m = pattern.search(src)
             if m:
-                out[field] = m.group(1)
+                out[field] = m.group(m.lastindex)   # LOGIC's pattern has one group per quote style
         return out
     for node in ast.walk(tree):
         if not isinstance(node, ast.Assign):
@@ -197,6 +201,63 @@ def strategy_consts(src):
             if isinstance(target, ast.Name) and target.id in FIELDS and target.id not in out:
                 out[target.id] = node.value.value
     return out
+
+
+# Strategy logic (contract: the workspace's 策略邏輯 disclosure). The desktop app parses the
+# same file with shell/main.js stratLogic — both run tests/fixtures/strategy_logic.json, so
+# change the two together.
+LOGIC_KEYS = ("entry", "exit", "stop")
+_LOGIC_RULE_MAX, _LOGIC_RULES_MAX, _LOGIC_TEXT_MAX = 300, 12, 2000
+_LOGIC_PREFIX_RE = re.compile(r"^(entry|exit|stop)\s*[:：]\s*(.*)$")
+# Older strategies carry the rules only as a header comment. Same 2000-char header window as
+# strategy_type(); continuation lines are comments indented at least two spaces after `#`.
+_LOGIC_HEADER_RE = re.compile(r"^[ \t]*#[ \t]*Logic[ \t]*[:：](.*)$", re.M)
+_LOGIC_CONT_RE = re.compile(r"^[ \t]*#[ \t]{2,}(\S.*)$")
+_LINE_SPLIT_RE = re.compile(r"\r\n|\r|\n")   # not str.splitlines(): JS splits on these three only
+
+
+def _logic_rules(text):
+    groups = {k: [] for k in LOGIC_KEYS}
+    current = None
+    for raw in _LINE_SPLIT_RE.split(text):
+        line = raw.strip()
+        if not line:
+            continue
+        m = _LOGIC_PREFIX_RE.match(line)
+        if m:
+            current = groups[m.group(1)]
+            current.append(m.group(2).strip())
+        elif current is not None:
+            current[-1] = (current[-1] + " " + line).strip()
+    return {k: [r[:_LOGIC_RULE_MAX] for r in v if r][:_LOGIC_RULES_MAX]
+            for k, v in groups.items()}
+
+
+def strategy_logic(src, logic_const=None):
+    """{"entry": [...], "exit": [...], "stop": [...]} | {"text": str} | None.
+
+    `logic_const` is the file's LOGIC string (strategy_consts()["LOGIC"]); without one,
+    the `# Logic:` header comment, where a `[...]` value is the template's placeholder."""
+    text = (logic_const or "").strip()
+    if text:
+        if not any(_LOGIC_PREFIX_RE.match(l.strip()) for l in _LINE_SPLIT_RE.split(text)):
+            return {"text": text[:_LOGIC_TEXT_MAX]}
+        rules = _logic_rules(text)
+        if any(rules.values()):
+            return rules
+    m = _LOGIC_HEADER_RE.search(src[:2000])
+    if not m:
+        return None
+    parts = [m.group(1).strip()]
+    for line in _LINE_SPLIT_RE.split(src[m.end():])[1:]:
+        cont = _LOGIC_CONT_RE.match(line)
+        if not cont:
+            break
+        parts.append(cont.group(1).strip())
+    text = " ".join(p for p in parts if p).strip()
+    if not text or text.startswith("["):
+        return None
+    return {"text": text[:_LOGIC_TEXT_MAX]}
 
 
 # Telemetry attributes for the platform's funnel events (strategy_created / backtest_done /
@@ -212,15 +273,34 @@ _TYPE_RE = re.compile(r"^#\s*Type:\s*([ABC])\b", re.M | re.ASCII)
 _TW_FUTURES = "tw_futures"   # internal: resolved by SYMBOL below, never reported
 _PRICE_FETCHERS = {
     "fetch_kline": "crypto", "fetch_kline_batch": "crypto", "fetch_bingx_kline": "crypto",
+    "fetch_okx_kline": "crypto", "fetch_bitunix_kline": "crypto", "fetch_hyperliquid_kline": "crypto",
     "fetch_twstock_price": "tw_stock", "fetch_twstock_price_adj": "tw_stock",
     "fetch_twstock_price_batch": "tw_stock", "fetch_twstock_price_adj_batch": "tw_stock",
+    "fetch_twstock_wide": "tw_stock",
     "fetch_twstock_ohlcv": "tw_stock",
     "fetch_twfutures_ohlcv": _TW_FUTURES, "fetch_twfutures_ohlcv_batch": _TW_FUTURES,
+    "fetch_txf_daily_public": _TW_FUTURES,
     "fetch_stock_futures_batch_daily": "tw_stock_futures",
     "fetch_usstock_price": "us_stock",
+    "fetch_forex_price": "forex",
     "fetch_db_kline": "global_futures",
 }
 _TW_INDEX_FUTURES = ("TXF", "MXF", "TMF")
+# Telemetry-only fallback (strategy_market_hint): the lib.data price fetchers _PRICE_FETCHERS
+# deliberately lacks. Never fold these into _PRICE_FETCHERS — strategy_market drives order venue
+# checks, quote currency and bar timing, and a BTC strategy filtering on the TAIEX would turn mixed.
+_TW_INDEX_LEG = "tw_index_leg"   # internal: resolved by SYMBOL, never reported
+_HINT_FETCHERS = {
+    "fetch_binance_ticker_24h": "crypto",
+    "fetch_twstock_quote": "tw_stock", "fetch_twstock_quote_batch": "tw_stock",
+    "fetch_twstock_quote_all": "tw_stock",
+    "fetch_twse_day_all_public": "tw_stock",
+    "fetch_twmarket_index": _TW_INDEX_LEG, "fetch_twmarket_index_public": _TW_INDEX_LEG,
+}
+_MARKETS = frozenset({"crypto", "tw_index_futures", "tw_stock_futures", "tw_stock", "us_stock",
+                      "forex", "global_futures", "mixed"})
+_TW_STOCK_CODE_RE = re.compile(r"\d{4,6}[A-Z]?")
+_FUTURES_CODE_RE = re.compile(r"[A-Z]{2}F")
 _FETCHER_NAME_RE = re.compile(r"\bfetch_[a-z0-9_]+\b")
 _SYMBOL_RE = re.compile(r'''^\s*SYMBOL\s*=\s*["']([^"']*)["']''', re.M)
 
@@ -257,9 +337,46 @@ def _referenced_fetchers(src):
     return found & set(_PRICE_FETCHERS), symbol
 
 
+def usstock_tickers(src):
+    """The tickers the source's fetch_usstock_price calls name — a string literal, or a
+    module-level name bound once to one — spelled as lib.data._us_symbol does ('brk.b' →
+    'BRK-B'); None when the file does not parse or any call's ticker is something else (a
+    loop variable, a list), i.e. cannot be told without running the code. Empty set: no call."""
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError):
+        return None
+    consts, seen = {}, set()
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                and isinstance(node.targets[0], ast.Name):
+            n = node.targets[0].id
+            ok = isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+            consts[n] = node.value.value if ok and n not in seen else None
+            seen.add(n)
+    out = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        if (f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None) \
+                != "fetch_usstock_price":
+            continue
+        arg = node.args[0] if node.args else next(
+            (k.value for k in node.keywords if k.arg == "symbol"), None)
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            t = arg.value
+        elif isinstance(arg, ast.Name) and consts.get(arg.id):
+            t = consts[arg.id]
+        else:
+            return None
+        out.add(t.strip().upper().replace(".", "-"))
+    return out
+
+
 def strategy_market(src):
     """Which market the strategy's prices come from: crypto / tw_index_futures /
-    tw_stock_futures / tw_stock / us_stock / global_futures / mixed (two or more), or None
+    tw_stock_futures / tw_stock / us_stock / forex / global_futures / mixed (two or more), or None
     (no lib.data price fetcher — the user's own data — or not decidable).
 
     fetch_twfutures_ohlcv[_batch] serves index and stock futures alike, so SYMBOL decides:
@@ -280,9 +397,99 @@ def strategy_market(src):
     return kinds.pop() if kinds else None
 
 
+def _hint_scan(src):
+    """(every name the source refers to, its literal SYMBOL or None, its string constants or
+    None when the file does not parse). One parse, one walk; same name / SYMBOL rules as
+    _referenced_fetchers, which stays untouched because strategy_market depends on it."""
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError):
+        code = "\n".join(line.split("#", 1)[0] for line in src.splitlines())
+        m = _SYMBOL_RE.search(code)
+        return set(_FETCHER_NAME_RE.findall(code)), (m.group(1) if m else None), None
+    names, symbol, strings = set(), None, []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            names.add(node.attr)
+        elif isinstance(node, ast.ImportFrom):
+            names.update(a.name for a in node.names)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            strings.append(node.value)
+        if symbol is None and isinstance(node, ast.Assign) \
+                and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) \
+                and any(isinstance(t, ast.Name) and t.id == "SYMBOL" for t in node.targets):
+            symbol = node.value.value
+    return names, symbol, strings
+
+
+def _ticker_forms(s):
+    """(front, back): front = upper-cased, .TW / .TWO dropped, punctuation kept — the only form
+    the Taiwan-stock shape is tested on, so '08:45' / '2024-01' never pass as a code; back =
+    front with only A-Z0-9 and a trailing R1 dropped, as strategy_market reads SYMBOL."""
+    front = s.strip().upper()
+    for suffix in (".TWO", ".TW"):
+        if front.endswith(suffix):
+            front = front[:-len(suffix)]
+            break
+    back = re.sub(r"[^A-Z0-9]", "", front)
+    if back.endswith("R1") and len(back) > 2:
+        back = back[:-2]
+    return front, back
+
+
+def strategy_market_hint(src, market):
+    """Funnel telemetry only — strategy_market's answer, else a guess from what it leaves
+    undecided: the fetchers in _HINT_FETCHERS, and an index-futures fetcher whose SYMBOL is
+    not a literal. Nothing that orders, prices or times bars may read this. Never raises."""
+    if market is not None:
+        return market
+    try:
+        hint = _market_hint(src)
+    except Exception:
+        return None
+    return hint if hint in _MARKETS else None
+
+
+def _market_hint(src):
+    names, symbol, strings = _hint_scan(src)
+    legs = []   # (is_tw_futures_leg, market or None)
+    for kind in {_HINT_FETCHERS[n] for n in names & set(_HINT_FETCHERS)}:
+        if kind != _TW_INDEX_LEG:
+            legs.append((False, kind))
+        elif symbol:
+            front, back = _ticker_forms(symbol)
+            if back in _TW_INDEX_FUTURES:
+                legs.append((False, "tw_index_futures"))
+            elif _TW_STOCK_CODE_RE.fullmatch(front):
+                legs.append((False, "tw_stock"))
+        # an undecided index leg is dropped: most often a filter next to the real market
+    futures = {n for n in names if _PRICE_FETCHERS.get(n) == _TW_FUTURES}
+    if futures:
+        leg = None
+        if futures == {"fetch_txf_daily_public"}:   # accepts TXF / MXF / TMF only
+            leg = "tw_index_futures"
+        elif strings:
+            forms = [_ticker_forms(c) for c in strings]
+            index = any(b in _TW_INDEX_FUTURES for _, b in forms)
+            other = any((_FUTURES_CODE_RE.fullmatch(b) and b not in _TW_INDEX_FUTURES)
+                        or _TW_STOCK_CODE_RE.fullmatch(f) for f, b in forms)
+            if index and not other:
+                leg = "tw_index_futures"
+        legs.append((True, leg))
+    decided = {m for _, m in legs if m}
+    if any(fut and m is None for fut, m in legs) and decided:
+        return "mixed"   # an undecidable futures leg next to another market, as strategy_market
+    if len(decided) > 1:
+        return "mixed"
+    return decided.pop() if decided else None
+
+
 def _type_market(s):
-    """{type, market} for one scanned strategy, unknowns left out. Telemetry only: a failure
-    here never costs the strategy its report."""
+    """{type, market, market_hint} for one scanned strategy, unknowns left out. Telemetry only:
+    a failure here never costs the strategy its report, and a failing hint never costs type /
+    market."""
     try:
         src = s.get("code") or ""
         attrs = {"type": strategy_type(src) or ("C" if s.get("is_portfolio") else None),
@@ -290,10 +497,61 @@ def _type_market(s):
     except Exception as e:
         print(f"strategy_reporter: type/market skipped for {s.get('name')}: {e!r}", file=sys.stderr)
         return {}
-    return {k: v for k, v in attrs.items() if v}
+    out = {k: v for k, v in attrs.items() if v}
+    if attrs["market"] is None:
+        try:
+            hint = strategy_market_hint(src, None)
+        except Exception:
+            hint = None
+        if hint:
+            out["market_hint"] = hint
+    return out
+
+
+# {path: (stamp, fallback_name, parsed)} — _parse_source's result while the file is unchanged.
+# web_bridge's watcher calls signature() every 3 seconds and agent_turn after every tool step,
+# and each call read and ast-parsed every strategy file. Rows go out as copies: _scan_sources,
+# scan() and attach_images add keys to them.
+_extract_cache = {}
+# Served from the cache only once the file's mtime is this old (a future mtime never is): a
+# write inside the filesystem's timestamp resolution, 2 s on FAT12/16/32, can keep the stamp.
+_EXTRACT_SETTLE_S = 2
+# Off on the desktop app (its daemon and report turns carry BLAVE_AGENT_LOCAL; agent_turn turns
+# it off for a chat turn): a workspace there may sit on FAT/exFAT or a synced folder, where a
+# same-length rename can keep inode, mtime and size and no ctime tells it apart, and a turn is
+# one process, so the cache saves little.
+_extract_cache_on = os.environ.get("BLAVE_AGENT_LOCAL") != "1"
+
+
+def _source_stamp(st):
+    """What tells the parsed file from a rewritten one. lib/strategy.py's rename puts the old
+    mtime back, so a new name of the same byte length leaves mtime and size equal: os.replace
+    gives the file a new inode, and utime moves the POSIX ctime. On Windows st_ctime is the
+    creation time, so the file index carries it there."""
+    stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+    return stamp if os.name == "nt" else stamp + (st.st_ctime_ns,)
 
 
 def _extract(path, fallback_name):
+    if not _extract_cache_on:
+        return _parse_source(path, fallback_name)
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    stamp = _source_stamp(st)
+    settled = time.time() - st.st_mtime >= _EXTRACT_SETTLE_S
+    hit = _extract_cache.get(path)
+    if settled and hit and hit[0] == stamp and hit[1] == fallback_name:
+        return dict(hit[2])
+    s = _parse_source(path, fallback_name)
+    if s is not None and settled:
+        _extract_cache[path] = (stamp, fallback_name, s)
+        return dict(s)
+    return s
+
+
+def _parse_source(path, fallback_name):
     try:
         # utf-8 explicit: Windows opens with the locale codepage and strategies
         # carry Chinese comments — a UnicodeDecodeError is not OSError and would
@@ -314,6 +572,7 @@ def _extract(path, fallback_name):
         "name": name,
         "display_name": consts.get("DISPLAY_NAME") or name,
         "description": consts.get("DESCRIPTION") or "",
+        "logic": strategy_logic(src, consts.get("LOGIC")),
         "status": status,
         "code": src[:100000],
     }
@@ -347,11 +606,31 @@ def _read_backtest(name):
     full only by report_cache (16MB endpoint); live chunks go through live_chunk()."""
     path = os.path.join(STRATEGIES_DIR, name, "stats.json")
     try:
-        with open(path) as f:
-            data = json.load(f)
+        data = atomic_file.load_json(path)
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+# The library listing a strategy was installed from (references/marketplace.md install flow,
+# written at the move step); the web's 策略庫 tells "on this machine" by it. Forks never get one.
+SOURCE_FILE = "source.json"
+
+
+def _read_source_id(name):
+    """strategies/<name>/source.json's `marketplace_id` as a positive int, else None.
+    Strict int: the web compares it with `===` against the listing id."""
+    path = os.path.join(STRATEGIES_DIR, name, SOURCE_FILE)
+    try:
+        if not os.path.isfile(path):   # a FIFO would block the reporter on open
+            return None
+        with open(path, encoding="utf-8") as f:
+            v = json.loads(f.read(4096)).get("marketplace_id")
+    except Exception:   # agent-written: a bad file is no file (incl. RecursionError on deep JSON, py3.10)
+        return None
+    if type(v) is int and 0 < v < 10 ** 10:
+        return v
+    return None
 
 
 def _read_scan(name):
@@ -362,8 +641,7 @@ def _read_scan(name):
     object. Shape validation is the api's job (agent_strategies._clean_scan)."""
     path = os.path.join(STRATEGIES_DIR, name, "scan.json")
     try:
-        with open(path) as f:
-            data = json.load(f)
+        data = atomic_file.load_json(path)
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
@@ -377,8 +655,7 @@ def _read_wf(name):
     Shape validation is the api's job (agent_strategies._clean_wf)."""
     path = os.path.join(STRATEGIES_DIR, name, "wf.json")
     try:
-        with open(path) as f:
-            data = json.load(f)
+        data = atomic_file.load_json(path)
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
@@ -390,27 +667,104 @@ def _read_wf(name):
 # definition — command_listener's version_restore handler asks the same function.
 _RESTORE_IN_PLACE_RE = re.compile(rb"^RESTORE_IN_PLACE\s*=\s*1\b", re.M)
 _lib_restore_cache = {}
-# = command_listener._RERUN_ERRS; anything else in rerun.json is not reported
-RERUN_ERRS = ("REFUSED", "DATA", "TIMEOUT", "EXIT")
+# = command_listener._RERUN_ERRS; anything else in rerun.json / perf_refresh.json is not reported
+RERUN_ERRS = ("REFUSED", "DATA", "TIMEOUT", "EXIT", "SUPERSEDED", "BUSY")
 
 
-def lib_restore_in_place():
+def _lib_flag(pattern):
     path = os.path.join(WORKSPACE, "lib", "strategy.py")
     try:
         st = os.stat(path)
     except OSError:
         return False
-    key = (st.st_mtime_ns, st.st_size)
-    hit = _lib_restore_cache.get(path)
-    if hit and hit[0] == key:
+    key = (path, pattern.pattern)
+    stamp = (st.st_mtime_ns, st.st_size)
+    hit = _lib_restore_cache.get(key)
+    if hit and hit[0] == stamp:
         return hit[1]
     try:
         with open(path, "rb") as f:
-            ok = bool(_RESTORE_IN_PLACE_RE.search(f.read()))
+            ok = bool(pattern.search(f.read()))
     except OSError:
         ok = False
-    _lib_restore_cache[path] = (key, ok)
+    _lib_restore_cache[key] = (stamp, ok)
     return ok
+
+
+def lib_restore_in_place():
+    return _lib_flag(_RESTORE_IN_PLACE_RE)
+
+
+# The machine's lib renames (lib/strategy.py STRATEGY_RENAME): its code_hash ignores the
+# DISPLAY_NAME line, restore() keeps the current name, rename() exists. Without it a rename
+# would read as an edit (drift flag on a live strategy, a new version on the next backtest), so
+# rename_strategy refuses and the report leaves `renamable` out — the page hides 〔改名〕.
+_STRATEGY_RENAME_RE = re.compile(rb"^STRATEGY_RENAME\s*=\s*1\b", re.M)
+
+
+def lib_renames():
+    return _lib_flag(_STRATEGY_RENAME_RE)
+
+
+_RENAME_NAME_RE = _CHART_NAME_RE   # = command_listener rename_strategy's name gate
+
+
+# = lib/strategy.py code_hash / raw_code_hash / hash_matches (the runtime never imports lib);
+# tests/fixtures/code_hash_name.json pins the three spellings (here, lib, shell/main.js).
+_HASH_NAME_LINE_RE = re.compile(
+    rb"(?:^|(?<=\n))DISPLAY_NAME[ \t]*=[ \t]*(?:\"[^\"\\\r\n]*\"|'[^'\\\r\n]*')[ \t]*(?:#[^\r\n]*)?(?:\r\n|\n|\r|\Z)")
+
+
+def raw_code_hash(src_bytes):
+    return hashlib.sha256(src_bytes).hexdigest()[:16]
+
+
+def code_hash(src_bytes):
+    return hashlib.sha256(_HASH_NAME_LINE_RE.sub(b"", src_bytes)).hexdigest()[:16]
+
+
+def hash_matches(src_bytes, stored):
+    return isinstance(stored, str) and stored in (code_hash(src_bytes), raw_code_hash(src_bytes))
+
+
+def version_code_hash(name, n):
+    """The hash v<n>'s code is compared by, or None. A lib that renames (lib_renames) wrote v<n>'s
+    code back under the file's current DISPLAY_NAME and its runner compares name-blind: the
+    name-blind hash of the stored code. An older lib wrote the bytes back as stored and compares
+    exactly: the blob's own code_hash."""
+    try:
+        blob = atomic_file.load_json(os.path.join(STRATEGIES_DIR, name, "versions", f"v{n}.json"),
+                                     encoding="utf-8")
+        h, code = blob.get("code_hash"), blob.get("code")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if lib_renames() and isinstance(code, str) and code:
+        return code_hash(code.encode("utf-8"))
+    return h if isinstance(h, str) and h else None
+
+
+def backtest_stale(name):
+    """True = strategy.py is not the code of any stored version (a version is minted only by a
+    successful backtest). The one judgment behind the save's STALE_BACKTEST refusal
+    (command_listener._stale_backtest_refusal) and the report's stale_backtest list. Not judged
+    (False): never versioned, index unreadable, no stored hash. The index's own stamps are tried
+    before the current version's blob, which is read only when none of them matches."""
+    try:
+        with open(os.path.join(STRATEGIES_DIR, name, "strategy.py"), "rb") as f:
+            src = f.read()
+        idx = atomic_file.load_json(os.path.join(STRATEGIES_DIR, name, "versions", "index.json"),
+                                    encoding="utf-8")
+    except (OSError, ValueError):
+        return False
+    if not isinstance(idx, dict):
+        return False
+    items = idx.get("items") if isinstance(idx.get("items"), list) else []
+    want = [h for h in (i.get("code_hash") for i in items if isinstance(i, dict)) if isinstance(h, str) and h]
+    if any(hash_matches(src, h) for h in want):
+        return False
+    cur = idx.get("current")
+    h = version_code_hash(name, cur) if isinstance(cur, int) and not isinstance(cur, bool) else None
+    return bool(want or h) and not hash_matches(src, h)
 
 
 def _read_rerun(vdir):
@@ -418,8 +772,7 @@ def _read_rerun(vdir):
     {n, status, at, err?} — only the keys the web reads, each type-checked; None when absent,
     unreadable or malformed (no pending state is safer than a wrong one)."""
     try:
-        with open(os.path.join(vdir, "rerun.json"), encoding="utf-8") as f:
-            doc = json.load(f)
+        doc = atomic_file.load_json(os.path.join(vdir, "rerun.json"), encoding="utf-8")
     except (OSError, ValueError):
         return None
     if not isinstance(doc, dict):
@@ -432,6 +785,94 @@ def _read_rerun(vdir):
     if status == "failed":
         out["err"] = doc.get("err") if doc.get("err") in RERUN_ERRS else "EXIT"
     return out
+
+
+PERF_REFRESH_FILE = "perf_refresh.json"   # = command_listener.PERF_REFRESH_FILE
+
+
+def _read_perf(name):
+    """The strategy's performance-freshness block for the report: {at, refresh?}, or None
+    when there is no stats.json. `at` = stats.json's mtime — the last performance update
+    (a backtest, a restore's re-run or a `stats_refresh`; a live tick does not write the
+    file). `refresh` = strategies/<name>/perf_refresh.json, written by command_listener
+    around a refresh: {status: running|failed, at, err?} with err in RERUN_ERRS (the page
+    reuses the re-run's reason strings); absent when idle, and a separate key from
+    versions.rerun on purpose — the two are drawn differently. Malformed → no refresh
+    block, same stance as _read_rerun."""
+    sdir = os.path.join(STRATEGIES_DIR, name)
+    try:
+        at = int(os.stat(os.path.join(sdir, "stats.json")).st_mtime)
+    except (OSError, ValueError):
+        return None
+    out = {"at": at}
+    try:
+        doc = atomic_file.load_json(os.path.join(sdir, PERF_REFRESH_FILE), encoding="utf-8")
+    except (OSError, ValueError):
+        return out
+    if not isinstance(doc, dict):
+        return out
+    status, rat = doc.get("status"), doc.get("at")
+    if status not in ("running", "failed") or isinstance(rat, bool) or not isinstance(rat, int):
+        return out
+    refresh = {"status": status, "at": rat}
+    if status == "failed":
+        refresh["err"] = doc.get("err") if doc.get("err") in RERUN_ERRS else "EXIT"
+    out["refresh"] = refresh
+    return out
+
+
+TRANSFER_FILE = "transfer.json"   # = command_listener.TRANSFER_FILE
+TRANSFER_REFUSED = ("LOOKAHEAD", "END_PINNED", "SETTLEMENT_MASK")   # = command_listener.TRANSFER_REFUSED
+TRANSFER_KEEP_S = 7 * 86400
+_TRANSFER_TAIL_MAX = 300
+
+
+def _read_transfer(name):
+    """strategies/<name>/transfer.json (the run a desktop 送上雲端 / 拉回 started on this side,
+    written by command_listener) as {kind, status, at, from?, err?, refused?, exit?, stopped_after_s?, tail?};
+    None when absent, malformed, settled more than TRANSFER_KEEP_S ago, or a failed backtest that a
+    later backtest has since answered (stats.json newer than the record)."""
+    try:
+        doc = atomic_file.load_json(os.path.join(STRATEGIES_DIR, name, TRANSFER_FILE), encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    kind, status, at = doc.get("kind"), doc.get("status"), doc.get("at")
+    if kind not in ("backtest", "trial") or status not in ("running", "failed", "done") \
+            or isinstance(at, bool) or not isinstance(at, int):
+        return None
+    if status != "running":
+        if time.time() - at > TRANSFER_KEEP_S:
+            return None
+        try:
+            if kind == "backtest" and os.stat(os.path.join(STRATEGIES_DIR, name, "stats.json")).st_mtime > at + 1:
+                return None
+        except OSError:
+            pass
+    out = {"kind": kind, "status": status, "at": at}
+    if doc.get("from") in ("desktop", "cloud"):
+        out["from"] = doc["from"]
+    if status == "failed":
+        out["err"] = doc.get("err") if doc.get("err") in RERUN_ERRS else "EXIT"
+        if out["err"] == "REFUSED" and doc.get("refused") in TRANSFER_REFUSED:
+            out["refused"] = doc["refused"]   # which check (the runner's verdict file); absent = cannot tell
+    if kind == "trial" and status != "running":
+        ex = doc.get("exit")
+        out["exit"] = ex if isinstance(ex, int) and not isinstance(ex, bool) else None
+        if doc.get("stopped_after_s") is not None:
+            out["stopped_after_s"] = 120
+        if isinstance(doc.get("tail"), str):
+            out["tail"] = doc["tail"][-_TRANSFER_TAIL_MAX:]
+    return out
+
+
+def _transfer_marker(name):
+    try:
+        st = os.stat(os.path.join(STRATEGIES_DIR, name, TRANSFER_FILE))
+    except (OSError, ValueError):
+        return "none"
+    return f"{st.st_mtime_ns}:{st.st_size}"
 
 
 def _read_versions(name):
@@ -453,8 +894,7 @@ def _read_versions(name):
     restore's background re-run is running or has failed (canon §5)."""
     vdir = os.path.join(STRATEGIES_DIR, name, "versions")
     try:
-        with open(os.path.join(vdir, "index.json"), encoding="utf-8") as f:
-            idx = json.load(f)
+        idx = atomic_file.load_json(os.path.join(vdir, "index.json"), encoding="utf-8")
         items = idx["items"]
         if not isinstance(items, list):
             raise ValueError("items is not a list")
@@ -509,8 +949,7 @@ def _deployed_names():
     → empty set (fail-open to current behavior: noisy, not mute); nothing may
     escape — this runs inside every signature() call on the live push path."""
     try:
-        with open(os.path.join(WORKSPACE, "state", "deployments.json")) as f:
-            reg = json.load(f)
+        reg = atomic_file.load_json(os.path.join(WORKSPACE, "state", "deployments.json"))
     except (OSError, ValueError):
         return set()
     if not isinstance(reg, dict):
@@ -529,13 +968,15 @@ def _stats_marker(name, status, deployed=frozenset()):
     draft → mtime+size: this file belongs to the agent, and a re-run that
     overwrites it in place should reach the open workspace mid-turn.
     live (file MODE) or deployed (registry, `deployed` from _deployed_names) →
-    existence only: a deployed strategy's stats.json belongs to the per-bar tick
-    thread (command_listener._tick_one → blave-agent lib/runner.py rewrites
-    it on every close, unconditionally — the `mode == 'backtest'` gate below that
-    write only guards the chart export). Tracking its mtime would fire a full
-    scan + a ≤1.5MB chunk + a workspace redraw once a bar, mid-conversation, for
-    something the user never asked about — worst on exactly the users with real
-    money running. Deployment truth is the REGISTRY, not the file: a web deploy
+    existence only: a deployed strategy's stats.json is rewritten by the
+    performance refresh (command_listener `stats_refresh` — the 更新績效 button
+    and the pre-report sweep; a live tick itself writes state.json only, since
+    blave-agent lib/runner.py stopped recomputing performance per bar). Older
+    libs still rewrite it on every close, and tracking its mtime there would fire
+    a full scan + a ≤1.5MB chunk + a workspace redraw once a bar, mid-conversation,
+    for something the user never asked about — worst on exactly the users with
+    real money running; the refresh pushes explicitly instead (_ON_APPLIED).
+    Deployment truth is the REGISTRY, not the file: a web deploy
     sets BLAVE_MODE=live in the env and leaves MODE="backtest" in the file, which
     is exactly the strategy the status=="live" check missed (uid=32321: every 5min
     close pushed a ~0.5MB strategies chunk). Existence is the sensitivity the
@@ -555,12 +996,26 @@ def _stats_marker(name, status, deployed=frozenset()):
     return f"{st.st_mtime_ns}:{st.st_size}"
 
 
+def _perf_marker(name):
+    """strategy_marker() column for the performance-refresh record: mtime+size or "none"
+    (see point 4 of strategy_marker's docstring)."""
+    try:
+        st = os.stat(os.path.join(STRATEGIES_DIR, name, PERF_REFRESH_FILE))
+    except (OSError, ValueError):
+        return "none"
+    return f"{st.st_mtime_ns}:{st.st_size}"
+
+
 def _content_marker(s):
     """The parts of a reported strategy that no mtime marker watches: the source itself
     and the version ledger. Hashed rather than embedded — a 20-entry `versions` summary
     is ~4KB, and the manifest carries one marker per strategy."""
-    blob = json.dumps([s.get("code"), s.get("display_name"), s.get("description"),
-                       s.get("versions")], sort_keys=True, ensure_ascii=False)
+    parts = [s.get("code"), s.get("display_name"), s.get("description"), s.get("versions")]
+    if s.get("source_marketplace_id") is not None:
+        # only when present: a strategy without source.json keeps the marker it had, so the
+        # update does not resend every strategy of the fleet once
+        parts.append(s["source_marketplace_id"])
+    blob = json.dumps(parts, sort_keys=True, ensure_ascii=False)
     return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:16]
 
 
@@ -590,15 +1045,24 @@ def strategy_marker(s, image_sig=None):
        platform's copy from the first report onwards — the workspace would show code
        nobody has run since.
 
+    4. The performance-refresh record (perf_refresh.json) is in it. A refresh that FAILS
+       leaves stats.json untouched, so every other column is unchanged — and the
+       strategy would never be re-sent: the api would hold `running` forever and the
+       page's 更新績效 would never settle. The file is written a few times a day at
+       most, so one more stat per strategy costs nothing.
+
     Still nothing here parses a file: signature()'s cheapness is what lets agent_turn
     call it after every tool step, and _scan_sources has already read the sources this
     marker hashes."""
     name = s["name"]
-    columns = json.dumps(
-        [s["status"], _stats_marker(name, None), _scan_marker(name), _wf_marker(name),
-         image_sig, _content_marker(s)],
-        sort_keys=True,
-    )
+    cols = [s["status"], _stats_marker(name, None), _scan_marker(name), _wf_marker(name),
+            image_sig, _content_marker(s), _perf_marker(name)]
+    # 5. A transfer run's record (transfer.json), for the same reason as point 4. Appended only when
+    # the file exists, so the strategies that never had one keep the marker they had (no fleet resend).
+    tm = _transfer_marker(name)
+    if tm != "none":
+        cols.append(tm)
+    columns = json.dumps(cols, sort_keys=True)
     # Hashed, not the columns verbatim: `image_sig` carries the image FILENAMES, which the
     # agent writes and which are routinely descriptive. Five default filenames already make
     # a 256-char marker and eight agent-named ones measured 522 — past the api's field
@@ -615,13 +1079,14 @@ def signature(include_newborn=False):
     stats.json is ~4.7MB, and parsing three of them on every step (0.30s vs
     0.004s, measured on uid=32321) lagged every chunk behind for nothing.
 
-    Not free, though: _scan_sources() still reads and ast-parses every strategy
-    file. That is milliseconds against hundreds, but it is not "one stat" — and
-    the deployment registry is read once per call here, not once per strategy."""
+    Not free, though: _scan_sources() reads and ast-parses every strategy file that
+    changed since the last call (_extract_cache), and all of them on the first call in a
+    process — about 0.5 s of CPU for 174 files on a cloud machine. The deployment
+    registry is read once per call here, not once per strategy."""
     deployed = _deployed_names()
     return json.dumps(sorted(
         [s["name"], s["status"], _stats_marker(s["name"], s["status"], deployed),
-         _scan_marker(s["name"]), _wf_marker(s["name"])]
+         _scan_marker(s["name"]), _wf_marker(s["name"]), s.get("source_marketplace_id")]
         for s in _scan_sources(include_newborn)
     ))
 
@@ -662,12 +1127,14 @@ def _scan_sources(include_newborn=False):
     by_name = {}
     if not os.path.isdir(STRATEGIES_DIR):
         return []
+    read = set()
     for entry in sorted(os.listdir(STRATEGIES_DIR)):
         if entry.startswith(".") or entry == "__pycache__" or entry.startswith("TEMPLATE"):
             continue
         full = os.path.join(STRATEGIES_DIR, entry)
         if os.path.isfile(full) and entry.endswith(".py"):
             src_path = full
+            read.add(full)
             s = _extract(full, entry[:-3])
         elif os.path.isdir(full):
             sp = os.path.join(full, "strategy.py")
@@ -678,11 +1145,15 @@ def _scan_sources(include_newborn=False):
             if not os.path.isfile(sp):
                 continue
             src_path = sp
+            read.add(sp)
             s = _extract(sp, entry)
         else:
             continue
         if not s:
             continue
+        src_id = _read_source_id(s["name"])
+        if src_id is not None:
+            s["source_marketplace_id"] = src_id
         if not include_newborn and s["name"] not in _seen_names \
                 and _is_newborn(s["name"], src_path):
             continue
@@ -691,24 +1162,24 @@ def _scan_sources(include_newborn=False):
         if prev is None or (prev["status"] != "live" and s["status"] == "live"):
             by_name[s["name"]] = s
     _seen_names.update(by_name)
+    for path in list(_extract_cache):
+        if path not in read:
+            _extract_cache.pop(path, None)  # deleted strategy; pop: concurrent scans
     return list(by_name.values())
 
 
-def scan(include_newborn=False):
+def scan(include_newborn=False, outputs=True):
     """The full inventory: sources plus each strategy's parsed backtest, parameter
     scan and walk-forward validation (all optional, all absent rather than null when
-    missing)."""
+    missing).
+
+    outputs=False (the timer, main()) leaves the three parsed files and what is judged from
+    them to _read_outputs, which report_cache runs only for the strategies it sends:
+    strategy_marker needs none of them, and parsing every stats.json each round was the
+    timer's whole cost on a machine with many strategies."""
     strategies = _scan_sources(include_newborn)
+    renamable = lib_renames()
     for s in strategies:
-        bt = _read_backtest(s["name"])
-        if bt is not None:
-            s["backtest"] = bt
-        sc = _read_scan(s["name"])
-        if sc is not None:
-            s["scan"] = sc
-        wf = _read_wf(s["name"])
-        if wf is not None:
-            s["wf"] = wf
         # Same character limit as the blob upload (canon §9b): the summary list has no
         # limit of its own, but a name the upload path refuses would put 20 entries in
         # front of the user whose blob GET / compare 404 forever — a permanent 「還在
@@ -717,23 +1188,80 @@ def scan(include_newborn=False):
             vs = _read_versions(s["name"])
             if vs is not None:
                 s["versions"] = vs
-        # Web-side hint so the 下單設定 picker can grey the checkbox out; the
-        # authoritative block is _cmd_amounts' save-time guard (a stale cache
-        # here must not be the only defense). False when unknown — fail open,
-        # see is_portfolio_stats.
-        s["is_portfolio"] = is_portfolio_stats(bt)
-        s.update(_type_market(s))   # the header wins; no header but a Type C backtest → C
+        pf = _read_perf(s["name"])
+        if pf is not None:
+            s["perf"] = pf
+        tr = _read_transfer(s["name"])
+        if tr is not None:
+            s["transfer"] = tr
+        if renamable and _RENAME_NAME_RE.fullmatch(s.get("name") or ""):
+            s["renamable"] = True
+        if outputs:
+            _read_outputs(s)
     return strategies
 
 
+def _read_outputs(s):
+    """One scanned strategy's backtest, parameter scan and walk-forward, and what is judged
+    from them; a strategy that already has them (is_portfolio is always set here) is left
+    as it is."""
+    if "is_portfolio" in s:
+        return s
+    bt = _read_backtest(s["name"])
+    if bt is not None:
+        s["backtest"] = bt
+    sc = _read_scan(s["name"])
+    if sc is not None:
+        s["scan"] = sc
+    wf = _read_wf(s["name"])
+    if wf is not None:
+        s["wf"] = wf
+    # Web-side hint so the 下單設定 picker can grey the checkbox out; the
+    # authoritative block is _cmd_amounts' save-time guard (a stale cache
+    # here must not be the only defense). False when unknown — fail open,
+    # see is_portfolio_stats.
+    s["is_portfolio"] = is_portfolio_stats(bt)
+    s.update(_type_market(s))   # the header wins; no header but a Type C backtest → C
+    return s
+
+
 # Live `strategies` chunks ride the webchat /report channel, capped at REPORT_BODY_MAX
-# (2MB, api/openclaw/webchat.py) — unlike report_cache's 16MB endpoint. Headroom for the
-# chunk wrapper + session_id.
+# (2MB, api/openclaw/webchat.py) — unlike report_cache's 16MB endpoint. This is tiers 1-2's
+# early budget, not the api's 413 line; that line and the wrapper/session_id headroom are
+# _LIVE_CHUNK_SEND_MAX below.
 _LIVE_CHUNK_BUDGET = int(1.5 * 1024 * 1024)
 # Stripped tier by tier until the chunk fits. The web redraws the open strategy from
 # every live chunk: tier 1 loses the 進出場紀錄 K 線/trades (back after the turn-end
 # cache refetch), tier 2 also the equity curve — the list/status/metrics always arrive.
-_LIVE_STRIP_TIERS = (("candles", "panes", "trades"), ("daily_dates", "daily_returns"))
+# A (key, subkey) pair drops only the subkey: benchmark_bh's ret_pct is a metric row.
+_LIVE_STRIP_TIERS = (("candles", "panes", "trades"),
+                     ("daily_dates", "daily_returns", "benchmark_band",
+                      ("benchmark_bh", "series")))  # band / bh series ride on daily_dates
+# The tiers above only cost the open strategy's charts until the turn-end refetch, so they
+# start early at the 1.5MB budget. Summary rows cost a lot more (no code, no backtest on the
+# rows the page has not opened), so they only start where the api would 413 the body:
+# REPORT_BODY_MAX (2 * 1024 * 1024, api openclaw/webchat.py:913 at 044e62d8, rejected when
+# `>`). The sent body is json.dumps(chunk) (ASCII-escaped, chars == bytes) plus WebSink's
+# `"session_id": "..."`, ≤ 82 bytes since the api caps session ids at 64 chars; 4KB covers
+# that with room for another wrapper field. Pinned in tests/check_live_chunk_summary_tier.py.
+_LIVE_CHUNK_SEND_MAX = 2 * 1024 * 1024 - 4096
+# Past both tiers the weight is outside `backtest` (code up to 100k chars, scan, wf,
+# versions…), so rows shrink to the web list's summary row: the keys below that the row
+# has (absent ones omitted), `symbol` lifted from the backtest. A subset of api
+# agent_strategies._summary_fields (no has_scan / sig / updated_at). The web list already
+# takes rows without `code` on every page load: filled from the detail the page fetched
+# earlier, or the open panel is left alone.
+_LIVE_SUMMARY_KEYS = ("name", "display_name", "status", "is_portfolio", "renamable", "type",
+                      "market", "market_hint", "source_marketplace_id", "symbol",
+                      "has_backtest", "has_trades")
+
+
+def _summary_row(s):
+    row = {k: s[k] for k in _LIVE_SUMMARY_KEYS if k in s}
+    bt = s.get("backtest")
+    if "symbol" not in row and isinstance(bt, dict) and bt.get("symbol"):
+        row["symbol"] = bt["symbol"]   # the web sizes 台指期 rows in lots by it
+    return row
 
 
 def live_chunk(strategies, touched=None):
@@ -742,10 +1270,27 @@ def live_chunk(strategies, touched=None):
     whole chunk stays under the /report cap — 7 strategies × 20k-candle tails = 413 and
     the workspace stopped updating (29026, 2026-08-21). Does not mutate `strategies`.
 
+    Still over _LIVE_CHUNK_SEND_MAX (what the api's /report takes) after both backtest
+    tiers: the strategies this turn did not touch become summary rows, then all of them.
+    Returns None when even that does not fit — the caller sends nothing rather than a body
+    the api answers with 413.
+
     `touched` (agent_turn only): names this turn's tools touched, so the web attributes a new
     strategy to the conversation that made it rather than to whichever sid carried it first.
-    Added before the budget loop so it counts toward the cap."""
+    Added before the budget loop so it counts toward the cap.
+
+    `has_backtest` / `has_trades` are set before any stripping: the web derives them from
+    the arrays when the booleans are absent, so a stripped chunk read as "no strategy has
+    a backtest". Same definition as api `agent_strategies._summary_fields` (non-empty list)."""
     out = [{k: v for k, v in s.items() if k != "images"} for s in strategies]
+    for s in out:
+        bt = s.get("backtest")
+        if not isinstance(bt, dict):
+            bt = {}
+        daily_returns = bt.get("daily_returns")
+        trades = bt.get("trades")
+        s["has_backtest"] = isinstance(daily_returns, list) and bool(daily_returns)
+        s["has_trades"] = isinstance(trades, list) and bool(trades)
     chunk = {"type": "strategies", "strategies": out}
     if touched is not None:
         chunk["touched"] = sorted(touched)
@@ -755,8 +1300,17 @@ def live_chunk(strategies, touched=None):
         for s in out:
             bt = s.get("backtest")
             if isinstance(bt, dict):
-                s["backtest"] = {k: v for k, v in bt.items() if k not in tier}
-    return chunk
+                bt = {k: v for k, v in bt.items() if k not in tier}
+                for key, sub in (t for t in tier if isinstance(t, tuple)):
+                    if isinstance(bt.get(key), dict):
+                        bt[key] = {k: v for k, v in bt[key].items() if k != sub}
+                s["backtest"] = bt
+    for keep in (touched or (), ()):
+        if len(json.dumps(chunk)) <= _LIVE_CHUNK_SEND_MAX:
+            return chunk
+        chunk["strategies"] = [s if s.get("name") in keep else _summary_row(s)
+                               for s in chunk["strategies"]]
+    return chunk if len(json.dumps(chunk)) <= _LIVE_CHUNK_SEND_MAX else None
 
 
 def _list_images(name):
@@ -911,6 +1465,7 @@ def attach_images(strategies, token=None, force=False):
                 entry["hash"] = h
             else:
                 if b64_left is None:
+                    _read_outputs(s)   # the timer's scan has no backtest yet; it counts here
                     # 這支不含圖片時的序列化長度:api 存得下的量減掉它,才是這一支真正
                     # 還能塞多少 base64。整份一起量而不是用固定值,因為 2.68MB 的策略
                     # 加 3MB 的圖必定超過存檔上限,而 0.1MB 的策略綽綽有餘。
@@ -972,8 +1527,7 @@ def _load_state_file(path):
     """An upload-progress file as a dict; {} when absent / unreadable / not an object —
     progress is a cache, and losing it costs a re-upload, never correctness."""
     try:
-        with open(path) as f:
-            state = json.load(f)
+        state = atomic_file.load_json(path)
         return state if isinstance(state, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -1005,8 +1559,7 @@ def _save_chart_state_entry(name, entry):
 def _read_chart_manifest(name):
     path = os.path.join(STRATEGIES_DIR, name, "chart", "manifest.json")
     try:
-        with open(path) as f:
-            m = json.load(f)
+        m = atomic_file.load_json(path)
     except (OSError, ValueError):
         return None
     if not isinstance(m, dict) or not isinstance(m.get("hash"), str):
@@ -1020,8 +1573,7 @@ def _read_chunk(name, c):
     """Raw bytes of strategies/<name>/chart/chunk-<id>.json, or None when its sha1 no
     longer matches the manifest — the runner swapped a new set in under us."""
     path = os.path.join(STRATEGIES_DIR, name, "chart", f"chunk-{c.get('id')}.json")
-    with open(path, "rb") as f:
-        raw = f.read()
+    raw = atomic_file.read_bytes(path)
     return raw if hashlib.sha1(raw).hexdigest() == c.get("sha1") else None
 
 
@@ -1234,11 +1786,7 @@ def sync_versions(strategies, token=None):
 def _config_version():
     """workspace 根的 VERSION(config 更新流程會 copy 進來)。讀不到 = None,
     fail-soft:舊機沒這個檔是常態,不值得噪音。"""
-    try:
-        with open(os.path.join(WORKSPACE, "VERSION")) as f:
-            return f.read().strip() or None
-    except OSError:
-        return None
+    return atomic_file.read_version(os.path.join(WORKSPACE, "VERSION"))
 
 
 def _can_report():
@@ -1310,8 +1858,7 @@ def report_failures():
     and the uploader cleared it, or someone deleted it by hand) is no longer a failure
     the user needs to see, so the folder — not the fact file — decides membership."""
     try:
-        with open(REPORT_FAILURES_PATH, encoding="utf-8") as f:
-            facts = json.load(f)
+        facts = atomic_file.load_json(REPORT_FAILURES_PATH, encoding="utf-8")
     except FileNotFoundError:
         return []
     if not isinstance(facts, dict):
@@ -1505,7 +2052,13 @@ def _send_one(s, round_id, token, marker, image_sig, acked, record=True):
     short-lived writer simply does not write: the cost is the timer re-sending those
     strategies once, within two minutes, and the api storing an identical object. The
     lock would have had to cover the image-signature file too, and getting that wrong
-    loses pictures for good."""
+    loses pictures for good.
+
+    `images` goes last whichever path added it first: the api's `sig` is a sha1 of the
+    object as sent, and the timer (outputs read after attach_images) and web_bridge (before
+    it) must send the same object as the same bytes, or the re-send reads as a change."""
+    if "images" in s:
+        s["images"] = s.pop("images")
     answer = _post_json(ONE_URL, {"strategy": s, "round": round_id, "marker": marker},
                         token)
     acked[s["name"]] = marker
@@ -1599,6 +2152,7 @@ def report_cache(strategies, token=None, image_sigs=None, record=True):
     for name in names:
         if acked.get(name) == markers[name]:
             continue
+        _read_outputs(by_name[name])
         try:
             _send_one(by_name[name], round_id, token, markers[name],
                       image_sigs.get(name), acked, record)
@@ -1617,8 +2171,10 @@ def report_cache(strategies, token=None, image_sigs=None, record=True):
             print(f"[strategy_reporter] api refused {name}: {e}", file=sys.stderr)
             refused.add(name)
 
+    # can_exec_test: command_listener._stats_refresh_args takes `exec_test` (ships in the same
+    # runtime, so a literal); the page sends it only when this is True (spec lag-test-tab §5-2)
     payload = {"names": names, "markers": markers, "round": round_id,
-               "can_report": _can_report()}
+               "can_report": _can_report(), "can_exec_test": True}
     version = _config_version()
     if version:
         payload["config_version"] = version
@@ -1650,7 +2206,7 @@ def report_cache(strategies, token=None, image_sigs=None, record=True):
     if missing:
         print(f"[strategy_reporter] api is missing {len(missing)} strategy(ies); resending",
               file=sys.stderr)
-        resend = [by_name[n] for n in missing]
+        resend = [_read_outputs(by_name[n]) for n in missing]
         # force: the api lost these, so send everything about them — including images it
         # may no longer have references for. Without this the workspace's 回測 tab keeps
         # its pictures only by the api refusing to reconcile S3 forever.
@@ -1685,7 +2241,7 @@ def main():
     if not PROXY_TOKEN:
         print("[strategy_reporter] BLAVE_PROXY_TOKEN not set; exiting", file=sys.stderr)
         sys.exit(1)
-    strategies = scan()
+    strategies = scan(outputs=False)   # report_cache reads the outputs of what it sends
     sigs = attach_images(strategies)
     # A failed report used to exit(1) right here, which also skipped the two syncs below
     # — that is how uid=32321 ended up missing three chart chunks while its cache was

@@ -6,6 +6,7 @@
 - `manager/manager.py` — portfolio optimizer
 - `manager/reconciler.py` — position reconciler (polling loop)
 - `manager/stop_strategy.py` / `manager/close_symbol.py` — stop one strategy / close one coin (see *Stopping one strategy / closing one coin*)
+- **Several exchange accounts on one cloud machine** (ids `binance`, `binance__a2`): one reconciler per account (`manager/reconciler.py --account <id>`, started by `start_reconciler.sh`), each with its own book, files (`state/accounts/<id>/`, `manager/accounts/<id>/`) and pause (`state/accounts/<id>/HALT`); `state/HALT` still stops every account. `manager/flatten.py` without `--account` closes every account (one flatten per account) and pauses the whole machine; `--account <id>` closes that account only. `close_symbol.py --account <id>` uses that account's keys and book (no key names); `stop_strategy.py --flatten --account <id>` the same. A reconciler started without `--account` on such a machine refuses to start (exit 78). Each account's close result is `state/accounts/<id>/last_flatten.json`; the machine-wide one (`state/last_flatten.json`) lists each account's closed and left keys under `accounts`. `healthcheck.py` watches each added account's reconciler (`reconciler[<id>]`). The machine's 啟動下單 lifts `state/HALT` and each account's automatic pause; an account the user paused, or one added and not started yet (source `account_added`), stays paused until its own start on the 自動下單 page — never clear one yourself. A second paper account written into `.env` by hand gets no reconciler (the original ones keep running; the platform is told) — add accounts from the 自動下單 page only.
 - `manager/portfolio_config.json` — gitignored; written by manager.py; also contains `"exchanges"` dict (see below)
   - **No `portfolio_config.json` at all (amounts never saved) = the reconciler is read-only:** it reads and reports positions and sends no order, closes included (`lib/portfolio.reconcile`). `manager/flatten.py` (the web 暫停並全部平倉 button, and the HALT flatten) is not scoped by it, but it closes only the bot's own book (see *self_ledger*) — never the user's manual positions (spot: min(book quantity, wallet); see the spot-fee caveat there). Setting amounts to 0 closes the bot's own positions — that saves a config.
 
@@ -14,7 +15,7 @@
 What may be added and edited in here is a closed list:
 
 - **`manager/executors/<name>.py`** — a custom execution style, the only new file this directory takes (`references/lib.md` › *Custom executors*; the loader in `lib/execute.py` reads exactly that path).
-- **`manager/reconciler.py`** — hand-wired venue plumbing, and only that: `get_positions()` / `place_order()` for a venue without an official lib (see *reconciler.py* below and `references/lib.md`). Official venues are auto-wired — do not touch it for them.
+- **`manager/reconciler.py` and `manager/flatten.py` — read-only for you** (the runtime refuses the edit; only a Blave update changes them). Supported venues are auto-wired; a venue Blave does not support yet needs Blave to ship code (`references/exchange-connect.md` rule 7).
 - **`manager/manager.py` and `manager/management_backtest.py` — never.** A new weighting method, including a variant of the built-in optimiser, is a new `allocators/<name>/allocator.py` (`references/allocator-code.md` › *Never edit the built-in*).
 
 ## management_backtest.py
@@ -36,30 +37,30 @@ python3 manager/manager.py --members a,b,c --allocator equal            # dry-ru
 python3 manager/manager.py --members a,b,c --allocator equal --apply    # write config
 ```
 
-`--target-vol`: sets target annual volatility; computes `leverage = target_vol / ann_vol`, where `ann_vol` is realized over the **trailing 90 days only** (`VOL_WINDOW`) — volatility clusters, so a regime from years back must not dilute what leverage is safe today. Sharpe and the walk-forward still use the full history; the proposal reports the days actually used as `vol_window_days`. A weighted strategy whose backtest has no data inside that window looks risk-free, which understates `ann_vol` and overstates the leverage derived from it — the script prints a `WARNING:` naming the strategy and how many days are missing. **Re-run those backtests before sizing anything on that leverage.** **Omit it and the account's own `target_vol_pct` is used** — passing a value overwrites that setting on `--apply`, so only pass one when the user asked to change it.
+`--target-vol`: sets target annual volatility; computes `leverage = target_vol / ann_vol`, where `ann_vol` is realized over the **trailing 90 days only** (`VOL_WINDOW`) — volatility clusters, so a regime from years back must not dilute what leverage is safe today. Sharpe and the walk-forward still use the full history; the proposal reports the days actually used as `vol_window_days`. A weighted strategy whose backtest has no data inside that window looks risk-free, which understates `ann_vol` and overstates the leverage derived from it — the script prints a `WARNING:` naming the strategy and how many days are missing. **Re-run those backtests before sizing anything on that leverage.** **Omit it and the config's own `target_vol_pct` is used** — passing a value overwrites that setting on `--apply`. A user asking to change target volatility, leverage or position size is asking for 部位大小 on the page (*Position sizing on the page*), not this flag: live positions follow `amounts`, so `--target-vol … --apply` would change nothing they trade on. This target and the `leverage` it yields are a reference figure in the proposal. They are not what the user set on the page and they do not size live positions (`amounts` does).
 
 **Name the method explicitly on `--apply`.** Omitting `--allocator` resolves to the method the live config was applied with (a config with no `allocator`, or a null one, means `slope` — it predates `equal`); only a portfolio that has never been applied falls to the default. That keeps a bare re-run from silently re-weighting live positions, but the command reads clearer when the method is spelled out.
 
-`--allocator <name>`: the weighting method — a built-in (`equal`, the default when the flag is omitted, or `slope`) or `allocators/<name>/allocator.py`. `management_backtest.py` takes the same flag and writes its output to `allocators/<name>/` so each method keeps its own `stats.json` + `pnl.png`. Contract, validation rules, and the create → backtest → dry-run → apply workflow: **`references/allocator-code.md`**. The `--apply` confirmation rule below applies identically to allocator runs.
+`--allocator <name>`: the weighting method — a built-in (`equal`, the default when the flag is omitted, `slope`, or `sharpe` — maximum portfolio Sharpe, equal weight when nothing in the window has a positive mean) or `allocators/<name>/allocator.py`. `management_backtest.py` takes the same flag and writes its output to `allocators/<name>/` so each method keeps its own `stats.json` + `pnl.png`. Contract, validation rules, and the create → backtest → dry-run → apply workflow: **`references/allocator-code.md`**. The `--apply` confirmation rule below applies identically to allocator runs.
 
 **Members with different history — the backtest clips, the proposal fills.** The members rarely start and stop together, and the two scripts handle that differently on purpose.
 
 `management_backtest.py` clips its **whole run** — fitting window included — to the **overlap**, the days every member has data. Outside the overlap a "portfolio" is one or two live members plus dead capital in the legs that do not exist yet, so the curve there measures which member is oldest, not the weighting method: 32321's six members spanned 4576 days on the union but only 1306 together, and 78% of that headline was a single strategy, diluted. `stats.json` records `member_spans` (each member's first/last backtest day) and `overlap` (`start`/`end`/`eval_days`, now the same period as `start`/`end`), and the stdout says how many days were dropped and which member set each bound. Nothing is filled, so there is no `absent_fill_annual_pct` / `absent_days` in a backtest result. Two ways it refuses (both exit 3, reason on the last stderr line): the members share **no** day → `no overlapping days: …` (re-run the stale member or drop one; shrinking the window cannot help), or the overlap is not longer than `--lookback` → the usual `insufficient history: N days <= lookback L`, which the page turns into 「改跑 N 天」. The page's own pre-check still bounds by the **union**, deliberately: `blave-agent` updates are user-initiated, so a page that pre-blocked on the overlap would lock out every machine still running the old union backtest. It therefore under-blocks, and the machine's exit 3 supplies the truth.
 
-`manager.py` cannot clip — a member that joined 60 days ago still has to be sized today — so it proposes from the last `lookback` days of the **union**, and a day a strategy had **no data at all** is charged `ABSENT_FILL_ANNUAL` (−2%/yr) *while the method fits*, counted as 0 everywhere the numbers are reported. Filling with 0 on both sides is what produced the old failure: the built-in methods maximise a ratio, an absent leg adds neither return nor variance, so its weight cancels out of the objective and the optimiser allocated to strategies with no history at random, redrawing every day. The charge is proportional to how much of the window is missing, so it decays as a young strategy accumulates days — and, being small, it barely dents a leg that has merely gone stale for a few weeks. The proposal records `absent_fill_annual_pct` and prints the missing days per member. Non-trading days are not absent: every strategy is resampled to calendar days with an explicit 0. Check: `python3 manager/check_absent_fill.py`.
+`manager.py` cannot clip — a member that joined 60 days ago still has to be sized today — so it proposes from the last `lookback` days of the **union**, and a day a strategy had **no data at all** is charged `ABSENT_FILL_ANNUAL` (−2%/yr) *while the method fits*, counted as 0 everywhere the numbers are reported. Filling with 0 on both sides is what produced the old failure: the built-in methods maximise a ratio, an absent leg adds neither return nor variance, so its weight cancels out of the objective and the optimiser allocated to strategies with no history at random, redrawing every day. The charge is proportional to how much of the window is missing, so it decays as a young strategy accumulates days — and, being small, it barely dents a leg that has merely gone stale for a few weeks. The proposal records `absent_fill_annual_pct` and prints the missing days per member. Non-trading days are not absent: every strategy is resampled to calendar days with an explicit 0. Check: `python3 manager/check_absent_fill.py`. The one proposal field that clips instead is `port_returns` (below): a drawdown measured on one-leg-short days comes out too shallow.
 
-The beats% is a **reference figure, not a verdict**: measured on real data, re-running it on a different sub-period moves it by tens of points, so never present it as a pass/fail bar.
+`random_benchmark` carries one beats% per headline metric — `managed_beats_pct_total_return`, `managed_beats_pct_sharpe`, `managed_beats_pct_max_drawdown` — each the share of the random static-weight portfolios (same members, same days, unlevered) that did strictly worse on that metric; for max drawdown, worse means a deeper drawdown. Check: `python3 manager/check_beats_pct.py`. Every beats% is a **reference figure, not a verdict**: measured on real data, re-running it on a different sub-period moves it by tens of points, so never present it as a pass/fail bar.
 
 Flags both scripts share (these are what the workspace's 投資組合 page drives; the agent can use them too):
 
 - `--members a,b,c` — restrict to those strategies (directory names under `strategies/`). Unknown name → exit 2, nothing written.
-- `--params-json '{"k": v}'` — override an allocator's `PARAMS` for this run (declared keys only). `slope` declares `lookback` (it fits on that window); `equal` declares nothing — it has no window, and the walk-forward treats every day as out of sample for it. `--target-vol` is not a method knob at all: it scales leverage and is no longer offered on the page.
-- `manager.py --json PATH` — also write the dry-run proposal as JSON (weights, sharpe, leverage, `history_days`…). `management_backtest.py --progress PATH` — write `{day, total}` during the walk-forward. `stats.json` additionally carries `members`, `params`, `managed_cum`, `member_spans`, `overlap` (`start`/`end`/`eval_days`) and `random_benchmark.band` + `band_start` (per-day p5/p50/p95 cumulative %).
+- `--params-json '{"k": v}'` — override an allocator's `PARAMS` for this run (declared keys only). `slope` and `sharpe` declare `lookback` (they fit on that window); `equal` declares nothing — it has no window, and the walk-forward treats every day as out of sample for it. `--target-vol` is not a method knob at all: it only sets the `leverage` field of the proposal. The user sizes the portfolio on the page instead — see *Position sizing on the page*.
+- `manager.py --json PATH` — also write the dry-run proposal as JSON (weights, sharpe, leverage, `history_days`…). `port_returns` is `{start, end, days, r}` — the unlevered daily return of the proposed weights, calendar-daily from `start`, clipped to the days every member with weight > 0 has data (unlike `sharpe`/`ann_vol_pct`; a zero-weight member never sets the span); `null` when that span is shorter than `VOL_WINDOW` (90 days) or the held members never overlap. The page sizes leverage by max drawdown from it. Check: `python3 manager/check_port_returns.py`. `management_backtest.py --progress PATH` — write `{day, total}` during the walk-forward. `stats.json` additionally carries `members`, `params`, `managed_cum`, `member_spans`, `overlap` (`start`/`end`/`eval_days`) and `random_benchmark.band` + `band_start` (per-day p5/p50/p95 cumulative %).
 - Exit codes: 2 = bad input (reason is the last stderr line); `management_backtest.py` exits 3 when the members share no day at all, or share fewer days than `--lookback` needs.
 
 The page writes `manager/proposal.json`, `manager/mgmt_job.json`, `manager/mgmt_progress.json` — never edit or delete them by hand.
 
-**manager.py never touches `account_value`.** It only writes `weights` and `leverage`. `account_value` is the live position-sizing base (`contribution = account_value * leverage * weight * position`), so changing capital is a separate, explicit action: edit `portfolio_config.json["account_value"]` by hand. There is intentionally no `--account` flag — updating weights must not be able to resize live positions.
+**manager.py never touches `account_value`.** It only writes `weights` and `leverage`. Live positions are sized by `amounts` (`lib/portfolio.strategy_amounts`); `account_value * leverage * weight` is only the fallback for a config that has never saved `amounts`. Changing `account_value` is therefore a separate, explicit action that only matters for such a legacy config; once `amounts` exists, the user changes capital on the page (*Position sizing on the page*). There is intentionally no `--account` flag — updating weights must not be able to resize live positions.
 
 **`--apply` flag — protects live trading.** Default is dry-run: weights are computed and printed but `portfolio_config.json` is untouched, so a research run can never silently change the weights the live reconciler is trading on. The optimiser is seeded (`np.random.seed(42)`), so the `--apply` re-run produces exactly the weights shown in the dry-run (same stats.json inputs).
 
@@ -69,9 +70,28 @@ Required workflow:
 3. Only after the user confirms, re-run the SAME command with `--apply` appended.
 4. Never pass `--apply` on the first run, and never assume confirmation from context.
 
+## Position sizing on the page
+
+Two separate choices, both the user's:
+
+- **How to split** — 管理方法 (`equal`, `slope`, `sharpe` or a custom allocator). This sets the weights.
+- **How big** — 部位大小, the button in the 權重分配 block on 策略組合 › 優化. The user enters 投入資金 and picks one of three:
+  - 目標波動: target ÷ the proposal's `ann_vol_pct` (trailing 90 days). `ann_vol_pct` is 0 when every weighted strategy's returns in that window are flat (no position, or a stale backtest with no data there); the page then says 「這份結果算不出目標波動，換一個方法」 — re-run those backtests or pick another method. A portfolio of one strategy is not a problem in itself: that strategy's own volatility is used.
+  - 最大回撤: leverage solved from `port_returns`; unavailable when the target would need a very high leverage or `port_returns` is null (under 90 days of overlap)
+  - 固定槓桿: the multiple the user typed
+
+Each row's amount = 投入資金 × implied leverage × weight (台指期 converts to lots). 確定 only changes the page; 套用金額 writes `amounts` to the machine. There is no default target. 30% is only the CLI default for `target_vol_pct`.
+
+When the user asks about leverage or target volatility:
+
+- Never say the target is fixed, not adjustable, or an account-level setting, and never say leverage cannot be set by hand.
+- Never run `--target-vol … --apply` or hand-edit `target_vol_pct` / `leverage` to honor a sizing request; send the user to 部位大小 and 套用金額.
+- The values typed into 部位大小 are not in the workspace; you cannot read them. Do not read `target_vol_pct` or `leverage` from `portfolio_config.json` or the proposal as what the user chose. What the user actually applied is `amounts`.
+- To change it: 策略組合 › 優化 → 跑優化 → 部位大小 → 確定 → 套用金額. Applying amounts is the user's own action (`references/portfolio-steps.md`); walk them through it, do not write `amounts` yourself. The mobile app has no 部位大小; point the user to the web or desktop app.
+
 ## portfolio_config.json — Exchange Routing
 
-`manager.py` writes `weights` and `leverage`. You must manually add (or update) the `"exchanges"` dict whenever a strategy is deployed or moved to a different exchange:
+`manager.py` writes `weights` and `leverage`. The `"exchanges"` dict is the venue binding — the user's own hands (AGENTS.md › Deployment redline): it is written when the user binds a venue and saves 下單設定 on the 自動下單 page, never by you, even when asked; to move a strategy to another exchange, walk the user through `references/portfolio-steps.md`. What it looks like, for reading only:
 
 ```json
 {
@@ -84,25 +104,31 @@ Required workflow:
 
 - Exchange routing is **not** in the strategy file — strategy files have no `EXCHANGE` field.
 - Strategies missing from `"exchanges"` are silently skipped by the reconciler.
-- The same strategy can be pointed at a different exchange by changing only this file.
+- The same strategy is pointed at a different exchange by the user rebinding it on the page — never by editing this file.
 - Valid values: any string the `place_order()` implementation in `reconciler.py` recognises (e.g. `"okx"`, `"taifex"`).
 
 ## reconciler.py
 
-Polls every 5 seconds; only reconciles when a strategy's `state.json` mtime changes (plus `state/execution/kick`, touched when an async execution completes). `get_positions()` and `place_order()` are exchange-specific stubs to fill in once. `lib/portfolio.py` contains `reconcile()` logic; applies `leverage` from portfolio_config.
+Polls every 5 seconds; only reconciles when a strategy's `state.json` mtime changes (plus `state/execution/kick`, touched when an async execution completes). `get_positions()` and `place_order()` route through `lib/venue_wiring.py` (the Taiwan brokers through their own blocks) — Blave's code, read-only for you. `lib/portfolio.py` contains `reconcile()` logic; applies `leverage` from portfolio_config.
 
-**Execution styles:** on auto-wired official venues, `place_order()` routes through `lib.execute.dispatch_order`, which reads `portfolio_config["execution"]` (per-strategy 市價/TWAP/custom — see `references/lib.md` › *Execution styles*). TWAP/custom run in a background thread; while one is in flight for a symbol, further legs for that symbol return `False` (deferred) and the residual gap re-reconciles after completion. Hand-wired venues (TW brokers) bypass this entirely.
+**Execution styles:** on auto-wired official venues, `place_order()` routes through `lib.execute.dispatch_order`, which reads the portfolio-wide `portfolio_config["execution_default"]` (one 市價/TWAP/chase/custom setting for every order — see `references/lib.md` › *Execution styles*). TWAP/custom run in a background thread; while one is in flight for a symbol, further legs for that symbol return `False` (deferred) and the residual gap re-reconciles after completion. Hand-wired venues (TW brokers) bypass this entirely.
 
 **Wiring exchange order libraries (required, not optional):** `get_positions()` and `place_order()` must call into a `lib/order_*.py` helper — never remain as `raise NotImplementedError`. When writing a new order library, immediately update `reconciler.py` to import and call it in the same session.
 
 **Auto-halt on exchange disconnect:** `reconciler.py` wraps `get_positions()` in `_get_positions_guarded()`, which classifies every failed read with the bound venue's `lib/account_<venue>.classify(exc)` (shared floor: `lib/venue_errors.py`) — body error code first, HTTP status as fallback, tables taken from each venue's official error-code docs (never from ccxt's maps, which disagree with the docs):
-- **TRANSIENT** — venue busy / down / rate-limited, timeouts, connection errors, HTTP 408/429/502/503/504. The round is skipped (no orders at all) and the failure neither counts toward nor resets the halt counter. After 30 minutes of continuous failure the machine emits one `exchange_unreachable` event (the platform notifies the user); when reads come back after that, `exchange_recovered`. It never halts: a 15-minute OKX `50001`/`50013` spell used to halt a live account until the user noticed, four days later.
+- **TRANSIENT** — venue busy / down / rate-limited, timeouts, connection errors, HTTP 408/429/502/503/504. The round is skipped (no orders at all). After 30 minutes of continuous failure the machine emits `exchange_unreachable` (with `kind`; the platform notifies the user as P1, paper as P2) and again every 2 hours while it lasts (`UNREACHABLE_REPEAT_S`), with the running minutes; when reads come back after that, `exchange_recovered` — only once that read has passed the account guard below (a guard that trips sends its HALT instead). It never halts: a 15-minute OKX `50001`/`50013` spell used to halt a live account until the user noticed, four days later.
 - **CREDENTIAL** — key invalid / revoked / expired, IP or permission refused, HTTP 401. HALT at once; only the user can fix a key.
-- **UNKNOWN** — everything else, including clock-skew codes, Capital and paper errors. Counted: `DISCONNECT_HALT_AFTER = 3` consecutive → HALT. Each one is logged with venue, exception class and code; grow a venue's table only from a code seen there AND documented by the venue.
+- **UNKNOWN** — everything else, including clock-skew codes, paper errors and Capital worker errors other than a lost link (Capital `1000`/`1041`/`1108`/`1109` from SKCOM's manual, or a query whose reply never came, are TRANSIENT; `300`/`307` stop only Capital, as President's failed login does). The query timeout is the worker's own marker, not a broker code, and a fault a restart does not fix lands there too — so a Capital outage never halts. President's worker writes `error_class` into its snapshot (where the read failed, never the broker's text): a refused query or a lost link after a fresh login is TRANSIENT, as are a missing or stale snapshot. An UNKNOWN round fails (no orders at all) and the reads go on; it never halts — a gateway's 503 page that three strikes could not classify once halted a President account for four days. Each one is logged with venue, exception class and code; grow a venue's table only from a code seen there AND documented by the venue.
 
-A good read resets the counter and the outage clock. `CapitalCacheLagError` (capital's Read-Your-Writes guard, `_capital_check_snapshot_caught_up`) is TRANSIENT, retried on the next poll instead of the 5-minute heartbeat, and neither opens an outage nor re-arms the account guard below. A venue lib without `classify` gets only the agnostic floor (network errors and HTTP status). Never catch-and-return `{}` in `get_positions()` — the classifier can only judge exceptions it sees.
+TRANSIENT and UNKNOWN failures share one outage clock (`state/reconciler_outage.json`): 30 minutes in, `exchange_unreachable`, and the status report's `reconciler.outage.long` turns true — the desktop app stops saying the bot is running. The first good read ends it and still goes through the account guard below before anything trades.
+
+A good read ends the outage. `CapitalCacheLagError` (capital's Read-Your-Writes guard, `_capital_check_snapshot_caught_up`) is TRANSIENT, retried on the next poll instead of the 5-minute heartbeat, and neither opens an outage nor re-arms the account guard below. A venue lib without `classify` gets only the agnostic floor (network errors and HTTP status). Never catch-and-return `{}` in `get_positions()` — the classifier can only judge exceptions it sees.
 
 **Account guard** (what "halt on any failure" used to protect): an empty positions read after the key moved to another account makes `reconcile()` re-buy the whole target. So at three moments — reconciler start (the web's start-trading button restarts it), the first good read after any failed read, and any change of the venue credentials in `.env` (compared as an in-memory hash, never stored) — the read must pass before anything trades that round: (a) previous actual (`manager/last_reconcile.json`) non-empty AND current target non-empty AND this read empty → HALT; (b) every crypto venue: the exchange account id differs from the one the bot's book was built on → that venue's book is reset first, then HALT (paper: the reset only — a paper rebind is always the user's own act); an id that cannot be read after a key change, with the bot's book open there → HALT and hold (see *Which account a book belongs to* under self_ledger). A trip is stored as `pending` in `state/venue_account.json` and the reconciler places nothing — reduce legs included — while HALT stands; clearing HALT resumes, and never brings an old account's book back. The reconciler never clears a HALT; only the user resumes.
+
+**「等新訊號」 (`resume_wait`, `state/signal_gate.json`):** a waiting strategy's key gets no catch-up order. The gate lifts for good when the signal changes direction (0 included). Until then only reduces go out, never an add or a flip, judged on the book the round diffs against: a gated strategy that shrank since the start — its signal at least 10% under the value recorded at the start (`WAIT_REDUCE_MIN_SHRINK`; compared with the start, not the last round), or its amount lowered below the amount at the start (`state/signal_gate_amounts.json`) — reduces the key toward the target and the gate stays; more exposure than at the start (signal or amount) waits and holds the key. The reduce is kept per waiting strategy (`state/signal_gate_books.json`): each one may release its own shrink since its start (start amount × recorded signal → amount × signal now), less what was already released for it; the key's cap is the sum. What filled is booked to the strategies with room left (this round's own fills at once; a later fall of the book too, a growth never), so a shrink released once never goes out again, whatever the book or the other members do. When a strategy's start is re-recorded (its amount at a new reconciler process or under HALT, its signal at another 啟動，等新訊號), its part held stays: only its shrink after that is released, and a shrink it had not released by then counts as used (Wei 12-06); the other strategies keep theirs. A release that fills late (async, a late fill) is still booked to its strategy even if that strategy is back within 10% or reads NaN by then. If several waiting strategies have a release still out, each counts a late fill as its own — sells less, never twice. Any fall of the book that is not this round's own fill (a late or async fill, a hand cut) is booked once in total to this round's room, whether or not its order went out; each strategy that still has an earlier release out also books the fall less what it already took through this round's room, up to that earlier release. Known limit: the snapshot written in the round that released does not yet count that round's own fill, so the save dialog opened before the next round may show that reduce again; the next round does not send it. Known limits, both only ever selling less: in account-read mode a cut the user makes by hand is booked as released to the waiting strategies that still had room this round (once in total, shared among them), and each strategy with an earlier release still out books it again for itself; and a release that fills late can be booked to another waiting strategy whose room was held this round, which then sells less until the key stops waiting. Known limit (account-read mode only, `self_ledger: false`): the book there is quantity × mark price, so a price drop is booked as released and never given back — a strategy may then release less than its shrink. If the file is unreadable it is kept as `signal_gate_books.json.corrupt-<time>` (each one kept) and every key waiting then releases nothing more until it stops waiting; if it cannot be read for a moment (locked) that round releases nothing and the record stays; a malformed entry does that to its own key only. To recover such a key now, press 啟動並補齊部位 (it stops waiting and trades to the target); the next 啟動，等新訊號 starts it clean: another strategy's own reduce on a waiting key is NOT released, and another waiting strategy's surplus (an amount lowered while stopped) is not chased; a key whose gated strategies have not shrunk holds as is, whatever the others do. The start amounts start over in a new reconciler process (啟動下單 restarts it) and under HALT, so an amount changed while stopped is never chased. Anything else holding the key holds it as is (a NaN signal, an unrouted member, a Type C gate, a first-signal wait). Log: `signal-gated (waiting for a new signal)` names held keys, `its signal shrank — reduces` the reducing ones. The snapshot's target row carries `wait_reduce: true`; a waiting contributor carries `wait_position` and `wait_amount` (its start).
+
+**A rejected order is not re-sent every round** (`lib/portfolio._RejectBackoff`, `state/execution/reject_backoff.json`). Keyed by exchange + symbol + leg (entry / reduce) + reason (digits ignored). An entry leg the venue refused waits 5 min, 15 min, 1 h, then 6 h each time; while it waits its `manager/order_errors.json` row carries `next_retry_at` (epoch seconds) and the log says `held — rejected for the same reason`. A reason without an `[order_reject:<kind>]` token is sent 3 rounds in a row before the wait starts. Reduce / close legs, `key_permission` and `market_closed` never wait. The wait ends at once when the user saves order settings, presses 啟動下單 (any round under HALT), binds a new key (`.env` rewritten) or switches exchange, when the target turns around or the leg is no longer wanted, and when the leg goes through; a new reason starts at step one. The user is told only once a key has failed 3 times in a row, once more 24 h after that (how long, how many times; both rows carry `since` and `count`, the second `reminder`), then not again until the reason changes or the leg goes through. An entry leg counts per reason; a reduce / close leg counts every failure whatever the reason and is told once per reason not told yet. At most 5 notices go out per 5 minutes (the file keeps 5 rows; silent rows are dropped first) — the rest are told at their next failure. Rows written before the notice carry `silent`. The count survives a restart; a key with no failure for 24 h is forgotten and counts from zero. An entry in the file with a value that cannot be (a retry time beyond 6 h, a time in the future) is dropped and the leg sent. When a user asks why an order is not being retried, read `next_retry_at` and the reason; if they want it sent now, saving the order settings does that.
 
 **Qty precision (most common cause of rejected orders):** before placing any order, the order library must know the symbol's qty step, min qty, and min notional — fetch them from the exchange and cache at startup:
 
@@ -172,8 +198,25 @@ the bind — the key's fingerprint is recorded instead, and a verified id is
 never replaced by a fingerprint-only record.
 `lib.portfolio.book_account_check` compares it at bind, at the reconciler's
 start, on every credentials change, and in close-all before it sells anything:
-- same id → the book is kept. A rotated key on the same account keeps it; a
-  full unbind keeps it too.
+- same id → the book is kept. A rotated key on the same account keeps it.
+- unbind → when the page sends `clear_book: true` (it told the user), that
+  venue's book is emptied the moment its keys leave `.env` (`credentials_remove`,
+  close-then-unbind; runtime → `lib.portfolio.reset_venue_book`); without the
+  flag (an older page) the book is kept. Binding another venue over it never
+  empties it, flag or not: seed `venue_reset`, its
+  `venue_account` and migration `pending` dropped, its parked unconfirmed
+  orders released, 統一/群益/永豐 `*_pending_sent.json` and its `.unsaved` side file deleted, and the last
+  snapshot (`manager/last_reconcile.json`) removed. Whatever stays on the
+  account is the user's — bound back, even to the same account, those
+  positions are manual and a strategy may open its own on top. Other venues'
+  rows and fills, `seeded_at` and `own_only_basis` are untouched; never
+  delete or rewrite `manager/ledger_seed.json` to do this by hand. Every
+  read-modify-write of the seed holds `state/ledger_seed.lock`
+  (`lib.portfolio._seed_lock`). Cleanup the reset could not finish (a locked
+  file, an unreadable park file) is owed in `state/venue_reset_todo.json` and
+  retried whenever that venue's book is read. A parked order or a late fill
+  sent before the venue's `venue_reset` is never booked, whether or not its
+  record was deleted.
 - another id → that venue's book restarts empty at once (seed `venue_reset`),
   before anything reads it — binding over the old account, or unbind → another
   venue → back with another account, alike. On a real venue the machine also
@@ -222,7 +265,7 @@ _net_position_mode`; unreadable → never), and two reads agree
 (`venue_wiring._netted_exit`). A book row with no recorded netted amount (the
 user closed the bot's position by hand and opened their own opposite one) takes
 the reduce-only path and, confirmed, the write-off — never an order that grows
-the user's position. Close-all restores a netted share the same way under HALT:
+the user's position. Close-all (it holds the HALT close pass) restores a netted share the same way under HALT:
 `lib.guard.netted_restore` opens a pass for that one order — this thread only,
 the named symbol and direction, at most the recorded quantity; each order lib's
 `place_market_order` arms it with its own order and the HALT gate spends it
@@ -285,6 +328,77 @@ unbind reset beside an older lib, an old hand-run seed) is not a baseline and
 the machine migrates. What was adopted is one `ledger_baseline` line in
 `state/audit.jsonl` — show it when the user asks what the bot considers its
 own. If the user says the split is wrong, reseed by hand (below).
+
+**A member without its first signal.** A funded, routed strategy in `amounts` with no
+`state.json` yet (it just joined — the runtime moved its old one to `state.json.prejoin` — or
+it has never computed) leaves what it replaces on the book until it writes one: swapping a
+strategy for a new version on the same coin no longer closes the position one round and buys
+it back the next. Each key it will trade is anchored on its first trusted round (even one
+another gate holds) from the previous round's snapshot: what is held is the shares there of the
+members that no longer contribute (taken out of `amounts`, set to 0, or waiting for their own
+first signal again), each bounded by what the book holds now beyond the others' share — a
+target that never reached the book (entry denied under HALT, a rejected order, a hand close) is
+not kept, and a signal-gated leaver keeps what the book has left. In account-read mode
+(`self_ledger` off) the book also moves by hand and with the mark, so each round what is held
+shrinks (never grows) to what the book has beyond the others' share as of the previous round — a
+neighbour's stop after a hand close or a mark drop sells what it would without the wait. Inside
+the window the key's target is the others' target now + what is held, clamped into [book now, the
+others' target now] and into [book now, the same round's target without the wait]: no round sends
+more than that round would without it, and never the other way. So a neighbour's reduction — a stop included, even one between the save and
+the first round — trades at once; a neighbour's add (a new entry, a bigger amount, a mark-driven
+top-up) is netted against what is held and goes out when the window closes. A member still
+funded that drops the key (a Type C weights dict without it) is its own exit, not a departure. A
+member that has had a share of the key is never a newcomer: if it is waiting again, its next
+signal trades as soon as it has one. Two or more newcomers on one key swap together: one that has
+computed stays out of the target until the last of them has (or timed out), as far as that bound
+allows. A newcomer routed to another exchange than the book's / the leavers' holds nothing — the
+old position is on an account its exits never reach, so it closes as without the wait. A baseline
+wait or a pending baseline holds the key as is on both sides and nothing is anchored — the same as
+without the wait. So if the key is pending in the save round, the wait does nothing for that
+save: the first round it no longer is anchors on the save round's snapshot, which no longer lists
+the leavers, and their part closes that round, as it would without the wait; another gate (signal
+gate, unrouted member) holds it as is on both sides while it lasts, anchored all the same. Its keys: `SYMBOL` (or `stats.json` `symbol`), else a literal `UNIVERSE = [...]`
+(comments ignored), else its `backtest_state.json` assets; none known = nothing frozen
+(`first_signal_wait_no_keys` audit line). The wait is at most one bar of its `INTERVAL` and
+never longer than `lib.portfolio.FIRST_SIGNAL_WAIT_MAX_S` (2 h), counted from the first round
+that saw it without a state (`state/first_signal_wait.json`; a re-save does not restart it, a
+start that is not a time at or before now counts from now). Past that it reconciles as before —
+no state, no contribution — so an exit is never parked behind a strategy that never computes
+(`first_signal_wait_expired`); a fault in this wait reconciles the round without it
+(`first_signal_wait_error`). The snapshot row carries `awaiting: {strategy: until_epoch}`,
+`frozen` (what is held, written even while another gate holds the key), and `cohort`
+(newcomers already computed, still held back); the audit lines `first_signal_wait` / `…_expired` answer "why didn't it move".
+Under HALT nothing is sent, inside or past the window — only a close the user asks for
+(全部平倉 / 平倉) goes out; once HALT is cleared, a key past its window reconciles as above.
+
+**A stale target's share can only shrink.** A funded Type A/C member is stale when its scheduled
+run keeps failing: `state/bar_wait/<name>.json` `last_attempt_failed_at` is newer than its
+`state.json` and at most `TARGET_STALE_RECENT_S` (45 min) old, and that `state.json` is older than
+`TARGET_STALE_BARS` bars of its `INTERVAL` (at least `TARGET_STALE_FLOOR_S`, plus
+`TARGET_STALE_WEEKEND_S` for daily and longer bars unless every fetcher it names is a crypto
+kline). One error at the start of a closed market or a late bar stops counting after the recency
+window; the one case left by design is a single error while the next bar is still missing on a
+target already past the age limit (after a long holiday), held for at most that window. Type B is
+not judged. In the round a key's member goes stale, its share is fixed at what the book holds
+beyond the other members' targets of the PREVIOUS round (`state/stale_share.json`, kept across
+restarts); after that the share only shrinks — toward the member's own target, and toward the
+whole key's book when that is smaller (a hand close, a partial fill, a mark drop) — and never
+grows back or opens the other side. When the stale set on a key changes (a second member goes
+stale, one recovers), the share is fixed again but never above the old share plus the joiners'
+previous-round targets minus the leavers', so a leftover on the book (a failed exit) is not
+handed to it. With no previous snapshot (the first round after install, an unreadable
+`manager/last_reconcile.json`) this round's other targets stand in, so a member changing its
+target in that same round moves the share by that change (never past the stale member's own
+target). An unreadable `state/stale_share.json` keeps the shares this
+reconciler last knew (none after a restart: fixed again as above). In account-read mode
+(`self_ledger: false`) a mark drop shrinks the share with the book and it is not bought back —
+accepted: the direction is less exposure. The other members on the key trade their targets as
+computed, so nobody is locked into a position. The record is cleared once no member on the key is stale. A
+contract rollover in progress is left as computed (holding the share on the new contract would
+close it). The snapshot row carries `stale_target: [strategy]` and `stale_held` (the share kept);
+audit lines `target_stale` / `target_fresh` / `stale_share_held` (when the share is fixed or
+shrinks); a `target_stale` event (P2) goes to the platform once when a member goes stale. It lifts by itself on the first successful run. Fix the failing run (its
+`strategy_failed` alert carries the error) — never hand-write a `state.json` to make it trade.
 
 **A spot row without a quantity** (a seed from before quantities, a fill with
 no `executed_qty`) is written off the first time the reconciler builds the
@@ -474,6 +588,41 @@ fill could silently go missing from the book now fail loud instead:
   silently re-buying fills the log never received;
 - a failed `manager/orders.jsonl` append under `self_ledger` trips HALT (the
   file IS the book there; in account-read mode it stays best-effort);
+- a 統一 / 群益 / 永豐 send whose park record (`state/*_pending_sent.json`) cannot be saved: the row
+  goes to the park file's side file (`<park file>.unsaved`) and HALT is tripped; a restart reads it
+  back, and the next save the park file takes merges it in and removes the side file. Until the
+  claim settles that row (its fill booked, or cleared as not filled), pressing Start Trading while
+  the park file still refuses it trips HALT again; once it is settled, trading goes on even if the
+  park file still refuses. Never delete either file by hand. If the side file is refused too (a full
+  disk), the row is kept in the reconciler process only and a restart forgets it.
+  **A side file that cannot be read has no way out in the app.** If a side file
+  (`state/*_pending_sent.json.unsaved`) exists but cannot be opened, does not parse as a JSON
+  object, or holds an entry that is not itself a JSON object (`null`, a number, a string), every
+  press of Start Trading is followed by HALT again in the next reconciler round — closes and stops
+  are not sent either — and doing what the pause reason says (check the position, press Start
+  trading) only repeats it. This is not something the user did wrong. Confirm it read-only before
+  saying so: `state/HALT` has `source` `reconciler` and the "no fill report, may not be booked"
+  reason — naming `TXF/MXF/TMF` when the file does not read at all, the bad entry's own key when one
+  entry is not an object; `state/audit.jsonl` shows `halt_tripped` again after each `halt_cleared`;
+  the side file is there and fails `json.load`, or loads with an entry that is not an object; the
+  reconciler log has a line naming the side file itself, `….unsaved does not parse (…) while … is
+  held outside the park file — HALT`. Do not go by the reason alone: a pause that was already on
+  keeps its own source and reason, so this one may only appear after the user has pressed Start
+  trading once, and with a bad entry it reads exactly like the ordinary case. The side file and the
+  log line are what settle it: the ordinary case (a side file that loads and holds only rows and
+  marks) logs `park file not saved … is held outside it — HALT` and ends when the claim settles the
+  row; a park file that does not read names the park file in that line, not `.unsaved`, and ends
+  when it reads again. A file another program holds for a moment clears by itself — look again after
+  a minute before concluding. Where that log is: on the desktop app, `state/reconciler.log` (`.1`
+  beside it is the one before); on a cloud Linux machine, the output of the
+  `blave-agent-reconciler.service` unit, or the `reconciler` tmux session on a machine without the
+  unit; a cloud Windows machine keeps no reconciler log (the `blaveclaw-reconciler` service has no
+  output file) — there, go by the side file and `state/audit.jsonl`. Then tell the user that while
+  this lasts Blave sends nothing on any venue — no entry, no close, no stop — so they must watch and
+  handle their positions in the broker's own app, and ask them to write to info@blave.org to have it
+  cleared. Never delete, edit or move the side file or the park file yourself (they may hold a send
+  that filled: removed, it goes out again), and never suggest unbinding the broker to get past it —
+  that empties the bot's book as well;
 - `manager/seed_ledger.py` REFUSES to seed while any execution is in flight
   (seeding mid-execution double-counts its fills);
 - `manager/flatten.py` waits up to 30s after tripping HALT for in-flight
@@ -488,6 +637,14 @@ fill could silently go missing from the book now fail loud instead:
   when `state/HALT` can't land; `reap_dead_inflight` exits the process
   outright when the halt can't persist, keeping its markers for the next boot
   to retry (halt/notify first, marker cleanup last).
+
+**Hang watch (desktop 0.1.58):** `manager/reconciler.py` writes `state/heartbeat/reconciler_progress`
+(its pid) at startup and touches it around every order leg, position read and per-symbol lookup.
+The runtime kills a reconciler whose stamp has not moved for 240 s and the supervisor starts the
+next one; the third kill within an hour first trips HALT (source `hang_watch`). Never delete the
+stamp, `state/execution/hang_kill.json` or `hang_kills.json`, and never restart the reconciler
+yourself because of them. A marker left by a killed leg pauses trading like any other
+`execution_interrupted`.
 
 **Capital (群益) / lot-based rows:** the book needs no case of its own there —
 a capital-routed leg's `signed_diff` and `executed_qty` are both LOTS (see
@@ -619,6 +776,19 @@ identical gap after a manual "Flatten Everything") — MultiCharts leaves the
 resync as a manual step the trader must remember to run; this is one call
 built into `flatten()` itself instead.
 
+## CTPro send path (Windows desktop, TW index futures)
+
+A user on the Windows desktop app can hand one TW broker's futures orders (群益 / 統一 / 永豐; TXF / MXF / TMF) to CTPro, a separate Windows order program the user runs. Blave still reads quotes, positions and equity from the broker; only the send leg changes. The setting lives in the app and in a file the runtime owns — you cannot see or change it, and it is off unless the user turned it on in the app.
+
+- **Who sets CTPro's target**: only `lib/ctpro_route.write_target`, called by the reconciler, `manager/flatten.py` (關閉部位) and `manager/close_symbol.py`. It writes one file per product (`Blave_TXF` / `Blave_MXF` / `Blave_TMF`) in the folder the user picked; CTPro sends whatever brings the account to that number. Every gate an order passes runs first (HALT, the restart stop, the account hold, the order lock); a refusal writes nothing.
+- **`RoutedToCTPro`**: while the route is on, `lib/order_capital`, `lib/order_president` and `lib/order_sinopac` raise it from `place_futures_market_order` / `close_position_partial` before any login — nothing reaches the broker. A Type B strategy or a script of yours gets it too: do not work around it, and never write a signal file or anything in that folder (the runtime refuses it). Tell the user their futures go through CTPro. A signal file changed any other way is put back by Blave and trading is paused.
+- **A write is not a fill.** Say 「已寫給 CTPro，帳上到位後才算成交」, never 「已下單」 or 「已成交」, until the account read shows the lots (`lib/account_<venue>.get_positions`, every contract month of the product added together). The 自動下單 page shows the target and what the account holds.
+- **Closing**: 關閉部位 and closing one symbol write 0 and count as done only once the account reads 0. Not there within the grace: the position is left open with a row giving two ways out — the user checks CTPro (running, trading switch on 「交易進行中」, 「模」 unticked, a group for that product with multiplier 1, the strategy not switched off on its 「策略」 page) and presses 重新檢查, or turns CTPro's trading switch off and lets Blave close directly. Closing one symbol here closes the whole product, the user's own lots in it included.
+- **Not every target lands at once.** CTPro switches a product off for good when its position changes 3 times inside 30 s, and then ignores every later target, closes included. So Blave lands at most 2 changes per product in 35 s, at least 3 s apart; a target past that waits (the latest one wins) and lands when its turn comes, at most about 35 s later — the reconciler runs a round for it, 關閉部位 waits for it. A flip lands 0 first and the other side about 35 s later, so the product sits flat in between. A waiting target is not lost and not a lag.
+- **CTPro switched a product off** (its 「連續下單」 guard or the user): Blave reads CTPro's `DB\UserStrategy` and today's log (read only) and raises a P1 row saying CTPro no longer follows that product. CTPro's own notice disappears on one click, and its on/off switch can still look on. Tell the user to check that strategy in CTPro's 策略 page and the product's position there; Blave cannot turn it back on. A close (關閉部位, closing the symbol) that does not land then says CTPro switched it off instead of listing the usual checks; how to turn it back on is not known yet — do not guess steps.
+- **The book in CTPro mode** (an exception to § self_ledger, this mode only): the book is kept per product, every contract month added (CTPro picks and rolls the month). Each round compares the account (all months) with the book and with what Blave wrote: lots between the book and the farthest target written since the account last matched are CTPro's fill and are booked (`ctpro_fill_adopted` in `state/audit.jsonl`); an account that has not moved is not cleared or resent — the file keeps the target and a lag row times it. While the file is ahead of the book, a new add on that product waits; a reduce still lands. The account past every target written, or moved the other way, read 3 times over at least 60 s: trading pauses (`ctpro_unexplained`). Short of the book with nothing in flight (the user closed by hand): written off after the same 3 reads over 60 s and the two-read confirmation. A roll (CTPro's own times, read from its `DB\UserSettlementNew`) is never judged — reads of 1 → 0 → 1 or two months at once are its close-then-open — and a short that starts in a roll stays a lag until the month settles; past settlement the book takes the account (`ctpro_book_rolled` / `ledger_settled`). For 5 minutes after 關閉部位 / closing the symbol writes 0, the claim judges nothing on that product — the close books its own 0, and anything else it sees (even the other side) shows only in the close's own result. The other side of 0 from the book is never written off: it pauses trading after the count, in flight or not. Written off as a manual close, the file comes down to the account too and a P2 row says so — tell the user not to press 補 in CTPro for it. Never fix the book or the file by hand in this mode, and never tell the user lots are lost because the account read 0 for a moment around a roll.
+- **Paused (HALT)**: Blave stops changing the files; CTPro keeps holding the last numbers and rolls them before expiry. To stop everything the user turns off CTPro's trading switch. Before closing by hand at the broker, CTPro's trading switch goes off first, or CTPro may open it again.
+
 ## Additional Rules
 
 **Before running `manager/manager.py` for weight optimisation:** strategy files always keep `END = None` (see strategy-code.md › END and WARMUP), so there is nothing to edit — but re-run any member whose backtest is stale first, or the optimiser fits on an outdated tail.
@@ -649,12 +819,12 @@ python3 manager/close_symbol.py --venue <id> --symbol <SYM> --side long|short \
 - `stop_strategy.py` removes every schedule line that runs `<name>` or an `--also` name (`run_strategy.sh <name>`, `wait_for_bar.py <name>`, and any line referencing `strategies/<name>/`, monitors included), waits up to ~90s for their python/bash processes to finish, kills survivors, optionally closes the position through `close_symbol`, then removes every name from `state/deployments.json` and verifies nothing is left. Pass `--also` for registry entries under another name (e.g. a daemon `xrp_v2_monitor` for strategy `xrp_5x_v2`) — look in `state/deployments.json` first, otherwise the healthcheck keeps alerting on the leftover. Strategy files and `state.json` are kept; the global HALT is not tripped, but scoped halts `state/HALT_<scope>` are — code that checks `lib.guard.halted_for` stays blocked. Scopes = the directory name + every literal slug the strategy's `.py` files pass to `halted_for` / `trip_halt_for` / `halt_info_for` / `clear_halt_for` or set as `STRATEGY_SLUG` + each `--halt-scope <slug>` (repeatable; use it when the code builds the slug at runtime). `--also` names get none. A scope whose file already exists is kept untouched (its reason/ts may be the strategy's own breaker); each scope is printed. If the crontab write fails, the halts stay written, nothing else is done, and the exit code is 1. To re-enable a stopped strategy (only on the user's explicit request): `ls state/HALT_*`, clear every halt belonging to that strategy with `clear_halt_for('<scope>', 'user')`, then re-deploy per `references/deployment.md`.
 - With `--flatten`, every check that can refuse — keys, conflicts, a read-only look at the exchange (hedge mode, key works) — runs BEFORE any schedule is touched. If the close itself then fails, the strategy stays stopped and unregistered and the exit code is 1: tell the user the position is still open. `--flatten` that finds no position still lists any open or conditional orders left on the symbol — tell the user.
 - A 下單設定 portfolio member (any type picked on the web, as `<name>` or `--also`) is refused: the user removes it on the web 自動下單 page. Windows machines are refused: remove the scheduled tasks by hand and tell the user.
-- `close_symbol.py` is perp only (`@spot` and non-crypto venues are refused; `-SWAP` suffixes are accepted). It waits briefly for in-flight executions on the symbol, prints the key name in use, demo on/off, equity, the position, open and conditional orders; cancels that symbol's orders, re-reads the position, closes it with a reduce-only order of that size, then re-reads and prints what is left. No position on that side → nothing is sent and orders are left alone (they are listed). Once orders are cancelled, any later failure prints `OPEN and UNPROTECTED` — tell the user immediately that the position has no stop left; if the position re-read fails, the pre-cancel size is closed reduce-only. A symbol that also holds an opposite-side position (hedge mode) is refused. Run `--dry-run` first when unsure which account holds the position.
+- `close_symbol.py` is for perps (`@spot` is refused; `-SWAP` suffixes are accepted). A TW broker is refused too — except one whose futures go through CTPro, where it closes the whole product (§ *CTPro send path*). It waits briefly for in-flight executions on the symbol, prints the key name in use, demo on/off, equity, the position, open and conditional orders; cancels that symbol's orders, re-reads the position, closes it with a reduce-only order of that size, then re-reads and prints what is left. No position on that side → nothing is sent and orders are left alone (they are listed). Once orders are cancelled, any later failure prints `OPEN and UNPROTECTED` — tell the user immediately that the position has no stop left; if the position re-read fails, the pre-cancel size is closed reduce-only. A symbol that also holds an opposite-side position (hedge mode) is refused. Run `--dry-run` first when unsure which account holds the position.
 - Keys: pass the `.env` NAMES the strategy trades on — read the strategy's own code to find them (e.g. `--key-name BINGX_API_KEY_XRP_V2 --secret-name BINGX_SECRET_KEY_XRP_V2`; the venue's plain `BINGX_API_KEY` / `BINGX_SECRET_KEY` for the main account). Only those names are used: a missing name refuses and lists the credential names in `.env` (never values), and nothing falls back to another key. The demo flag is also by name (`--demo-name`); without it the close goes to the LIVE endpoints.
 - Conflict check (heuristic): refused when another live strategy — a schedule line or a running python/bash process references it, or it is a portfolio member on this venue — has code or config files (`.py`, `.json` such as `params.json`, `.yaml`/`.yml`, `.toml`, `.txt`, `.env`/`.ini`/`.cfg`/`.conf` — not `.csv` or logs) that mention the symbol on the same key. Same key = the key name appears; for the venue's plain key, either the plain name appears, or no other key name of the venue appears but the files name the venue (`order_<venue>` or the venue word). The output lists every strategy it scanned. Tell the user which strategies conflict and stop them first if they agree.
 - Exit codes (same for both): 0 done and verified (sub-minimum dust may remain — printed); 1 a step failed or something is left — incl. a cancel/close failure, a venue lib that could not list/cancel its conditional orders, an unverifiable result, or (stop) leftover schedule lines/processes/registry entries; 2 refused or the exchange could not be read before anything changed; 3 (`stop_strategy.py` only) no schedule line, process or registry entry matched any name — nothing changed; if the user still wants the coin closed, run `close_symbol.py` instead; 4 no position on that side — nothing sent (for `stop_strategy.py`: stopped and verified, nothing to close).
 
-**Changing `account_value` (capital):** edit `portfolio_config.json["account_value"]` by hand — the ONLY way, and only when the user explicitly asks to change capital (never as a side effect of a weight update). Procedure: (1) the value is total account equity in the account currency (USD) — use the real figure, never a placeholder like 10000; (2) editing resizes every live position, so show the user the old → new value and get explicit confirmation BEFORE writing, same as `--apply`; (3) no restart needed — the reconciler re-reads the file on its next poll. `manager.py` never writes this field.
+**Changing `account_value` (capital):** only for a config that has never saved `amounts` (with `amounts`, capital is the user's 部位大小 on the page — see *Position sizing on the page*). Edit `portfolio_config.json["account_value"]` by hand — the ONLY way, and only when the user explicitly asks to change capital (never as a side effect of a weight update). Procedure: (1) the value is total account equity in the account currency (USD) — use the real figure, never a placeholder like 10000; (2) editing resizes every live position, so show the user the old → new value and get explicit confirmation BEFORE writing, same as `--apply`; (3) no restart needed — the reconciler re-reads the file on its next poll. `manager.py` never writes this field.
 
 **Order-qty UNITS pitfall (measured live 2026-08, sCode 51008):** the order libs'
 `place_market_order` / `close_position_partial` take **BASE-currency qty** (ETH, SOL…)
@@ -673,7 +843,7 @@ reduces go through `close_position_partial`, not `close_position` (full close, n
 
 **Always start the reconciler via the watchdog wrapper**, not `reconciler.py` directly and never with `nohup &`. A `nohup &` process is not killed when the turn ends — it keeps running unsupervised: no heartbeat-driven restart, nothing wakes you when it dies, and neither the Stop button nor quitting the app reaches it; and a second reconciler started next turn trades against the first.
 
-**If `state/reconciler_stopped.json` exists, do not start the reconciler at all** — not with `systemctl`, `nssm` or tmux — **and never delete that file yourself.** One exception: the restart after a workspace update (`references/updating.md` §2) still restarts a *running* reconciler, because the updated one reads the file and sends nothing — that restart is what replaces an old program that ignored it. The machine restarted and trading stays stopped until the user presses 啟動下單 (Start trading) on the Auto trading page; while the file exists the reconciler skips every round and every `lib/order_*` call refuses the order with `guard.Halted` (`lib.guard.check_restart_stop`) — entries, closes, SL/TP alike, from the reconciler, TWAP/chase slices, Type B strategies and your own scripts; only cancels, leverage changes and a paper `reset_account` pass. The one exception is the platform's `close_all` command (the page's 暫停並關閉部位, Pause and close positions): it closes positions through a one-time pass handed to `manager/flatten.py`, and the machine stays stopped afterwards — running `flatten.py` yourself closes nothing. The stopped page has no close button: if the user wants to be flat before resuming, tell them to close positions at the exchange (啟動下單 resumes trading, it does not close). Type B runs are skipped by `manager/run_strategy.sh` (logged, exit 0, heartbeat untouched) and the healthcheck treats their stale runs as the pause. Known behaviour: a stop-loss/take-profit is refused too, so if the record lands between an `open_position` entry fill and its SL/TP (a window of seconds right after boot), that position has no stop until 啟動下單 — stops already resting on the exchange are unaffected. Tell the user to press 啟動下單 instead; do not retry or work around the refusal.
+**If `state/reconciler_stopped.json` exists, do not start the reconciler at all** — not with `systemctl`, `nssm` or tmux — **and never delete that file yourself.** One exception: the restart after a workspace update (`references/updating.md` §2) still restarts a *running* reconciler, because the updated one reads the file and sends nothing — that restart is what replaces an old program that ignored it. The machine restarted and trading stays stopped until the user presses 啟動下單 (Start Trading) on the Auto trading page; while the file exists the reconciler skips every round and every `lib/order_*` call refuses the order with `guard.Halted` (`lib.guard.check_restart_stop`) — entries, closes, SL/TP alike, from the reconciler, TWAP/chase slices, Type B strategies and your own scripts; only cancels, leverage changes and a paper `reset_account` pass. The one exception is the platform's `close_all` command (the page's 暫停並關閉部位, Pause and Close Positions): it closes positions through a one-time pass handed to `manager/flatten.py`, and the machine stays stopped afterwards — running `flatten.py` yourself closes nothing. The stopped page has no close button: if the user wants to be flat before resuming, tell them to close positions at the exchange (啟動下單 resumes trading, it does not close). Type B runs are skipped by `manager/run_strategy.sh` (logged, exit 0, heartbeat untouched) and the healthcheck treats their stale runs as the pause. Known behaviour: a stop-loss/take-profit is refused too, so if the record lands between an `open_position` entry fill and its SL/TP (a window of seconds right after boot), that position has no stop until 啟動下單 — stops already resting on the exchange are unaffected. Tell the user to press 啟動下單 instead; do not retry or work around the refusal.
 
 **Linux — check for the systemd unit FIRST, tmux only as fallback:**
 ```
@@ -731,8 +901,14 @@ strategy routes to, so a 下單設定 emptied to close everything still reads th
   entirely for `futures_contracts` rows; this round-half-up is the only gate on capital) and calls
   `lib.order_capital.place_futures_market_order()` with the near-month alias
   (`TX00`/`MTX00`/`TM0000`)
+- receives a diff that is already whole lots: `lib.portfolio.aggregate_portfolio` rounds every
+  native-unit row's NETTED target half-up (all strategies on the key summed first, then
+  rounded once — two strategies at 0.3 lot are 1 lot, not 0 + 0), so a whole-lot position
+  diffs to a whole number. Rounding only the diff bought 1 lot on a 0.5 target, read -0.5
+  the next round and sold it back — a round trip every round. The diff rounding above is
+  then an identity, kept for hand-written `place_order_fn` callers
 - is scoped to `asset_specs[strategy]["type"] == "futures_contracts"` only — a capital strategy
-  configured as `"tw_stock"` (securities) raises loudly; that path is not wired yet
+  configured as `"tw_stock"` (securities) raises loudly; TW stocks are never auto-traded, so that path will not be wired
 
 Every other machine (crypto exchanges — the overwhelming majority of the fleet) falls straight
 through to the existing auto-wire (`auto_get_positions()` / `lib.execute.dispatch_order`),
@@ -780,6 +956,87 @@ market gets a native-unit type, never another notional path — the notional pat
 
 `strategy_amounts()` returns `portfolio_config.json["amounts"]` verbatim; the type above is what
 the number means.
+
+**Execution contract — `portfolio_config.json["contracts"]` (TXF / MXF / TMF).** The three index
+futures run on one series (`lib/data.fetch_twfutures_ohlcv` maps MXF/TMF to TXF bars), so a
+TXF-family strategy's `SYMBOL` only picks the contract it trades. `"contracts": {"txf_trend": "TMF"}`
+trades that strategy as TMF without touching the strategy: same signal, no new backtest, no new
+version. `lib/portfolio.execution_symbol(name, symbol, config)` is the one strategy→book-key mapping
+(aggregate, `_strategy_key`, `removed_asset_specs`); a non-family symbol or a value outside the
+three is ignored. Rules:
+- Written only by the 下單設定 save (runtime `_cmd_amounts`, together with `amounts` in one atomic
+  save — the lot count means nothing without its contract) and UI-authoritative like `amounts`:
+  `manager/amounts.ui.json` carries its own `contracts` and wins. **Never edit it by hand** — a
+  wrong contract is a 4×–20× exposure error. A mirror WITHOUT the key keeps the config's (an older
+  runtime's mirror); only entries that differ from `SYMBOL` are stored.
+- `amounts` stays lots of the contract traded (1 TXF = 4 MXF = 20 TMF in exposure). The page
+  converts when the user switches; the machine stores what it is sent.
+- Switching while holding = a rollover the reconciler does by itself: the old contract's net
+  target drops by this strategy's share (other strategies on it keep theirs — a close only when the
+  net target reaches 0), the new contract gets the strategy's lots. Reduces run before entries.
+  The save records the rollover in `state/contract_rollover.json` (`{strategy: {from, to, at}}`,
+  runtime-written; never edit it): **only that record's NEW contract gets no entry while its OLD
+  contract still has something to close** — more than its target, or any of it on the other side
+  (a flip) — judged off the book at the round's start BEFORE the signal-gate / pending filters, so
+  an old contract held as is (another strategy on it waits, a NaN signal) keeps the new one waiting
+  too. Every other contract and strategy trades as usual. A record is finished when this round's
+  config already trades the strategy where `to` says (a round that read the config before the save
+  never finishes it), the old contract has nothing left to close, it is not in the seed's
+  `pending`, and the book is not waiting on its baseline; the lib then writes the record's `id` to
+  `state/contract_rollover_done.json` (`contract_rollover_done` in `state/audit.jsonl`) — one writer
+  per file, the runtime never touches the done file and the lib never rewrites the records. While
+  it waits: `entry_held_rollover` lines, and `last_reconcile.json` carries `rollovers: [{strategy,
+  from, to, since, state: closing|waiting_gate|waiting_pending}]`. Record rules: a second switch
+  while open keeps `from` and moves `to`; switching back to `from` drops it; an unchanged save
+  leaves it; unpicking keeps it with `to: null` (nothing to open, still closing) — and unpicking a
+  strategy that traded an override records `{from: that contract, to: null}` — so re-picking and
+  switching starts from where the lots are; it survives restarts (state file, re-judged every
+  round). An unreadable record or done file: the lib holds every family entry while any family
+  contract has something to close, and the runtime refuses a save that would change a record
+  (`CONTRACT_RECORD_UNREADABLE`; an amount-0 save still goes through).
+- HALT and a rollover: HALT sends nothing, so neither contract trades while it is on — not the
+  rollover, not any strategy's exit. The snapshot counts each open rollover's strategy on its OLD
+  contract (its amount × position valued over cv_to / cv_from, at least 1 lot per strategy when
+  non-zero; each key summed, then whole lots, the old contract's target kept between its normal
+  target and its book), so the orders it lists are the ones 啟動下單 would send. `rollovers[].state`
+  reads `halted`; 啟動下單 lifts HALT and the rollover runs close-first. If the old contract expires
+  while halted it settles at the final settlement price (`settle_expired_months` still runs in a
+  halted round — only sends stop), and the new contract waits for 啟動下單. A start that keeps HALT (restart_reconciler,
+  boot) behaves the same. An unreadable record holds every family leg under HALT and shows
+  `state: record_unreadable`. An unpicked rollover (`to` null) is a plain close.
+- A switch on settlement day closes nothing at market for the expiring month: that row settles
+  at the final settlement price (`settle_expired_months`), and the new contract's entry waits
+  until the old book row is gone.
+- The close of the contract switched away from is valued with that contract's own
+  `contract_value` (`TXF_FAMILY_CONTRACT_VALUE`), not the strategy's new spec — paper refuses a
+  fill whose value differs from the held one. Paper prices TMF/MXF off the TXF 1m series.
+- A switch keeps the exposure: the new lots must be what some exposure behind the old lots
+  converts to (half-up, at least 1 lot) — else `CONTRACT_EXPOSURE_MISMATCH`. Switching and resizing
+  are two saves.
+- The save is refused (nothing written) with `CONTRACT_NEEDS_UPDATE` (any change needs a running
+  reconciler whose `last_reconcile.json` has `caps: ["contract_override"]`, or a reconciler PROVABLY
+  absent — `command_listener.reconciler_absent`: no `manager/reconciler.py` in the process list,
+  `state/reconciler.pid`'s lock free, no fresh `state/execution/hold`; desktop: the daemon's
+  supervisor idle — with the lib on disk carrying the marker; a stale heartbeat whose process may
+  still be there is refused, and every start the runtime makes refuses while a funded switch is in
+  force and the lib on disk lacks the marker; a funded switch already in force is refused only on positive
+  evidence of old code), `CONTRACT_EXPOSURE_MISMATCH`, `CONTRACT_HALTED` (HALT set and the code
+  that trades cannot freeze a rollover — an older lib), `CONTRACT_GATED` (a strategy on either contract waits for a new
+  signal), `CONTRACT_PARKED` (統一 / 群益 / 永豐 lots parked on either contract, or a park file unreadable) —
+  the last three whenever the new amount is above 0 —, `NOT_TXF_FAMILY`, `CONTRACT_TYPE`
+  (Type B/C), `BAD_CONTRACT`.
+  A `CONTRACT_PARKED` that waiting does not end: the park file's name says whose it is
+  (`state/president_pending_sent.json` 統一, `capital_…` 群益, `sinopac_…` 永豐, each with its
+  `.unsaved` side file). If that broker is not in the `ids` of `manager/credentials.ui.json`, the
+  file is left from a broker that is no longer connected (an older page's disconnect, or another
+  venue bound over it); the reconciler only settles the parked rows of the broker it reads, so this
+  one stays. Both ways out start with the user connecting that broker again (AGENTS.md § Broker
+  Onboarding; it replaces a broker connected now and pauses trading). Then either the reconciler
+  settles the row on its next account read — after a disconnect it stays stopped until the user
+  presses 啟動下單 — or the user disconnects that broker again on the 自動下單 page (desktop 0.1.48
+  or later, or the web), which deletes the file and empties the bot's book for that broker. The
+  second way is only for a broker that is not in `ids`: for one that is, never suggest unbinding
+  to get past a parked row. Never delete the file yourself.
 
 **Drift band (`notional` rows, `self_ledger` off).** Target is a fixed notional and `actual` is
 size × mark, so a held position reads as a gap every heartbeat and the reconciler trades the
@@ -840,6 +1097,6 @@ POC guidance about moving the cert to a different account store.
 {"reconciler": {"type": "daemon", "expect_every_minutes": 5,
                 "registered_at": "<UTC now, %Y-%m-%dT%H:%M:%S>"}}
 ```
-The reconciler touches `state/heartbeat/reconciler` on every poll loop; `manager/healthcheck.py` alerts the user if the heartbeat goes stale (see `references/deployment.md` › Deployment Healthcheck). Without this registration the healthcheck cannot see the daemon.
+The reconciler touches `state/heartbeat/reconciler` on every poll loop. `manager/healthcheck.py` is not installed (`references/deployment.md` › Deployment Healthcheck), so a stale heartbeat alerts no one — never tell the user it does.
 
-**Trace the full calculation chain before flagging an inconsistency.** If `state.json` shows a non-zero position but a field in `portfolio_config.json` (e.g. `weight=0`) seems contradictory, read `lib/portfolio.py` first. `contribution = account_value * leverage * weight * position` — a zero weight zeroes out the contribution by design. Do not report a bug until you have followed every variable through the aggregation logic.
+**Trace the full calculation chain before flagging an inconsistency.** If `state.json` shows a non-zero position but a field in `portfolio_config.json` (e.g. `weight=0`) seems contradictory, read `lib/portfolio.py` first. In a legacy config without `amounts`, `contribution = account_value * leverage * weight * position` — a zero weight zeroes out the contribution by design; with `amounts`, a strategy's size is its `amounts` entry. Do not report a bug until you have followed every variable through the aggregation logic.

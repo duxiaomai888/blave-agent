@@ -26,8 +26,9 @@ it is not a wall against a SYSTEM process set on bypassing it — SYSTEM can rea
 rdp_password.txt and run as Administrator.
 
 Known limit (audit C-1, recheck 2026-09-27): two child processes still get a password on
-their command line — `schtasks /create … /rp <Administrator password>` (_as_administrator,
-the same vehicle lib/capital_probe.ps1 has always used) and `certutil -user -p <export
+their command line — `schtasks /create … /rp <Administrator password>` (_as_administrator and
+its no-wait twin run_detached_as_administrator, the same vehicle lib/capital_probe.ps1 has
+always used) and `certutil -user -p <export
 password> -importpfx` (_certutil_import). Anything that can list process command lines
 sees them for the second or so the process lives, and a host with process-creation
 auditing that includes command lines (event 4688, off by default) writes them to the
@@ -112,6 +113,7 @@ def _paths():
         "probe_ps1": os.path.join(WORKSPACE, "lib", "capital_probe.ps1"),
         "setup_ps1": os.path.join(WORKSPACE, "lib", "capital_setup.ps1"),
         "snapshot": os.path.join(WORKSPACE, "state", "capital_account.json"),
+        "bars": os.path.join(WORKSPACE, "state", "capital_bars_TXF_1m.json"),  # = lib/capital_quote.snapshot_path
         "deployments": os.path.join(WORKSPACE, "state", "deployments.json"),
         "worker": os.path.join(WORKSPACE, "lib", "capital_worker.py"),
         # = lib/capital_vault.BLOCK: a login that answered 300/307, keyed on the
@@ -151,8 +153,7 @@ def _blank():
 def read_status():
     """The report's `capital_connect`; None = never started on this machine."""
     try:
-        with open(_paths()["status"], encoding="utf-8") as f:
-            st = json.load(f)
+        st = atomic_file.load_json(_paths()["status"], encoding="utf-8")
     except (OSError, ValueError):
         return None
     return st if isinstance(st, dict) else None
@@ -251,7 +252,7 @@ def _write_vault(login_id, password):
             # and to replace or drop it on a rebind/unbind, not to open it
             _icacls(tmp, "/setowner", ADMIN_ACCOUNT)
             _icacls(tmp, "/inheritance:r", "/grant:r", f"{ADMIN_ACCOUNT}:R", "*S-1-5-18:(D,RA)")
-        os.replace(tmp, p["vault"])
+        atomic_file.replace_retry(tmp, p["vault"])
     except BaseException:
         try:
             os.remove(tmp)  # SYSTEM keeps delete at every stage above
@@ -274,6 +275,7 @@ def divert_credentials(env, local=False):
     cap = {k: v for k, v in env.items() if k.casefold() in _ID_KEYS + (_PW_KEY,)}
     if not cap:
         return env
+    _set_aside_broken_block()
     login_id = next((v for k, v in cap.items() if k.casefold() in _ID_KEYS), None)
     password = next((v for k, v in cap.items() if k.casefold() == _PW_KEY), None)
     if local or not IS_WINDOWS or not login_id or not password or not lib_supports_vault():
@@ -310,12 +312,13 @@ def drop_vault(names):
     """credentials_remove hook: unbinding capital deletes the vault too."""
     if not any(n.casefold() in _ID_KEYS + (_PW_KEY,) for n in names):
         return
-    try:
-        os.remove(_paths()["vault"])
-    except FileNotFoundError:
-        pass
-    except OSError as e:
-        print(f"[capital_connect] vault not removed ({type(e).__name__})", file=sys.stderr)
+    for f in ("vault", "bars"):
+        try:
+            os.remove(_paths()[f])
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            print(f"[capital_connect] {f} not removed ({type(e).__name__})", file=sys.stderr)
     try:
         _update(create=False, vault=None)
     except OSError:
@@ -343,14 +346,38 @@ def _cred_fp():
     return vault_fingerprint(login_id, pw) if login_id and pw else None
 
 
+# = lib/capital_vault: a block file that is there but unreadable is a block. Shown as 300
+# (pw_wrong, 「重新輸入交易密碼」): re-entering the credentials sets a broken file aside.
+_UNREADABLE_BLOCK = {"code": 300, "unreadable": True}
+
+
 def _read_block():
     try:
-        with open(_paths()["block"], encoding="utf-8") as f:
-            block = json.load(f)
-    except (OSError, ValueError):
+        block = atomic_file.load_json(_paths()["block"], encoding="utf-8")
+    except FileNotFoundError:
         return None
+    except (OSError, ValueError):
+        return dict(_UNREADABLE_BLOCK)
+    if not isinstance(block, dict):
+        return dict(_UNREADABLE_BLOCK)
     fp = _cred_fp()
     return block if isinstance(block, dict) and fp and block.get("fp") == fp else None
+
+
+def _set_aside_broken_block():
+    """The user re-entered the credentials: a block file that does not parse (whose credentials
+    nobody can tell) goes to .corrupt, as a 300 block clears on re-entry. A still-locked one stays."""
+    path = _paths()["block"]
+    try:
+        doc = atomic_file.load_json(path, encoding="utf-8")
+    except FileNotFoundError:
+        return
+    except ValueError:
+        doc = None
+    except OSError:
+        return
+    if not isinstance(doc, dict):
+        atomic_file.replace_retry(path, path + ".corrupt")
 
 
 def _write_block(block):
@@ -373,6 +400,8 @@ def block_login(code):
     if not fp:
         return
     prev = _read_block() or {}
+    if prev.get("unreadable"):
+        prev = {"unlock_used": True}  # unknown whether the one post-unlock retry was spent: assume it was
     # the one post-unlock retry is spent for these credentials, whatever it answered
     _write_block({"fp": fp, "code": code, "at": int(time.time()),
                   "unlock_used": bool(prev.get("unlock_used"))})
@@ -460,10 +489,15 @@ def _b64(s, what):
         _refuse("ENVELOPE_INVALID", f"{what} is not base64")
 
 
-def check_pfx_args(args):
-    """Shape only (the api checks the same); runs before a Deferred is built."""
-    if not isinstance(args, dict) or set(args) != {"key_id", "envelope"}:
+def check_pfx_args(args, account_ok=False):
+    """Shape only (the api checks the same); runs before a Deferred is built. account_ok: an optional
+    `account` ("new" or an account id) — 永豐's connect flow on a machine with several accounts."""
+    keys = {"key_id", "envelope"} | ({"account"} if account_ok and isinstance(args, dict) and "account" in args else set())
+    if not isinstance(args, dict) or set(args) != keys:
         _refuse("BAD_ARGS", "needs key_id and envelope")
+    if "account" in keys and not (args["account"] == "new" or (
+            isinstance(args["account"], str) and re.fullmatch(r"[a-z0-9]{2,20}(__a[0-9]{1,3})?", args["account"]))):
+        _refuse("BAD_ARGS", "bad account")
     if not isinstance(args["key_id"], str) or not re.fullmatch(r"[0-9a-f]{32}", args["key_id"]):
         _refuse("BAD_ARGS", "bad key_id")
     env = args["envelope"]
@@ -592,11 +626,11 @@ def admin_password():
     _refuse("ADMIN_PASSWORD_MISSING", "the machine's Administrator password is not on file")
 
 
-def _run_quiet(argv, timeout, what):
+def _run_quiet(argv, timeout, what, env=None):
     """subprocess.run whose failures never carry argv: a TimeoutExpired's str()
     embeds the full command line, and several here hold a password."""
     try:
-        return subprocess.run(argv, capture_output=True, timeout=timeout, **_kw())
+        return subprocess.run(argv, capture_output=True, timeout=timeout, **_kw(**({"env": env} if env is not None else {})))
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"{what} timed out")
     except OSError as e:
@@ -626,6 +660,25 @@ def _as_administrator(command, admin_pw, done, timeout):
         _run_quiet(["cmd", "/c", f"schtasks /delete /tn {VEHICLE_TASK} /f >nul 2>nul"], 30, "schtasks delete")
 
 
+def run_detached_as_administrator(command, admin_pw, task):
+    """_as_administrator without the wait: create the one-shot task, start it, return. The
+    caller drops it (drop_task) once its program is done — whether deleting a task ends the
+    program it started is not known, so never while it may still run."""
+    drop_task(task)
+    r = _run_quiet(["schtasks", "/create", "/tn", task, "/tr", command, "/sc", "once",
+                    "/st", "00:00", "/ru", ADMIN_ACCOUNT, "/rp", admin_pw, "/rl", "HIGHEST", "/f"],
+                   30, "schtasks create")
+    if r.returncode != 0:
+        _refuse("ADMIN_TASK_FAILED", "could not schedule the Administrator task (password wrong?)")
+    if _run_quiet(["schtasks", "/run", "/tn", task], 30, "schtasks run").returncode != 0:
+        drop_task(task)
+        _refuse("ADMIN_TASK_FAILED", "could not start the Administrator task")
+
+
+def drop_task(task):
+    _run_quiet(["cmd", "/c", f"schtasks /delete /tn {task} /f >nul 2>nul"], 30, "schtasks delete")
+
+
 def import_via_vehicle(pfx, password, meta, admin_pw):
     p = _paths()
     stage = p["stage"]
@@ -647,8 +700,7 @@ def import_via_vehicle(pfx, password, meta, admin_pw):
 
         def done():
             try:
-                with open(result_path, encoding="utf-8") as f:
-                    res = json.load(f)
+                res = atomic_file.load_json(result_path, encoding="utf-8")
             except (OSError, ValueError):
                 return None
             return res if res.get("nonce") == nonce else None
@@ -912,12 +964,9 @@ def _nssm(step, timeout=30):
 def _register_worker_deployment():
     path = _paths()["deployments"]
     try:
-        with open(path, encoding="utf-8") as f:
-            deps = json.load(f)
-    except (OSError, ValueError):
-        deps = {}
-    if not isinstance(deps, dict):
-        deps = {}
+        deps = atomic_file.load_json_for_update(path, encoding="utf-8")
+    except OSError:  # still locked: skip the registration rather than wipe the others
+        return
     deps.setdefault("capital_worker", {"type": "daemon", "expect_every_minutes": 5,
                                        "registered_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())})
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -961,8 +1010,7 @@ def run_finish(push=None):
         while time.time() < deadline:
             time.sleep(3)
             try:
-                with open(p["snapshot"], encoding="utf-8") as f:
-                    s = json.load(f)
+                s = atomic_file.load_json(p["snapshot"], encoding="utf-8")
             except (OSError, ValueError):
                 continue
             if isinstance(s, dict) and (s.get("read_at") or 0) >= started:
@@ -971,8 +1019,11 @@ def run_finish(push=None):
         if snap is None:
             _refuse("SNAPSHOT_TIMEOUT", "the worker wrote no snapshot")
         if not snap.get("ok"):
-            m = re.search(r"code=(\d+)", str(snap.get("error") or ""))
-            code = int(m.group(1)) if m else None
+            code = snap.get("code")
+            if not isinstance(code, int) or isinstance(code, bool):
+                # "timeout" is no login code; a worker from before the field only has the text
+                m = re.search(r"code=(\d+)", str(snap.get("error") or ""))
+                code = int(m.group(1)) if m else None
             if CODE_STATES.get(code) in PW_BLOCK_STATES:
                 # an NSSM worker re-logs in on every restart: stop it before a
                 # wrong password becomes a locked account

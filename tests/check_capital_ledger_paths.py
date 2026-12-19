@@ -55,10 +55,22 @@ Scenarios (each in its own child process and scratch dir):
       13:30 the February contract still trades: kept, nothing re-entered; once it
       settles on 02-23 the book drops it and re-enters in March.
   H2  the same for 2023-01 (01-18 -> 01-30).
+  L1  群益 only: the entry fills but no fill report comes ('sent'). Right: parked, the next
+      read books the 2 lots, nothing sent again (before: the next round bought 2 more).
+  L2  群益 only: an IOC not taken (accepted, nothing fills). Right: 'sent' is 群益 taking it,
+      like 統一's 0000 — held QUEUED_HOLD_S (it may be queued to the open), nothing sent again
+      inside it; past it the read clears it and the entry goes once more.
+  L3  群益 only: a close sent in the pre-open sits queued to the open. Right: no second close
+      before the open (sNewClose=2 would open a short of 2), the open's read books it.
+  C1  全部平倉 after the close (HALT, the key deferred): nothing goes after the close nor in the
+      pre-open; at the open exactly one close, no entry while HALT holds, the deferral clears.
+  C2  the same, 啟動下單 pressed in the pre-open: nothing sent, the deferral is dropped and said
+      on the venue's row, the strategy's target rules.
 
 President (統一) runs the same scenarios when lib/order_president.py exists
 (another branch); on main they are skipped. Every contract-calendar "now" is
-frozen (freeze_clock); the 5 s sleeps are real (note_account_short's spacing).
+frozen (freeze_clock); the >=5 s between two reads (note_account_short's spacing)
+is time.time() moved ahead (let_time_pass), for every module of the child at once.
 
 A scenario that fails because of a real bug asserts the intended behaviour and is
 listed in KNOWN_BUGS: reported "xfail", and fails the run the day it passes
@@ -100,6 +112,7 @@ class World:
         self.stale = False
         self.lag = False  # True: the snapshot's read started before this round's sends
         self.fake = None  # rows the snapshot reports instead of the real ones (a wrong read)
+        self.nodata = False  # 統一: the worker's 查無資料 read (positions [] + positions_no_data), whatever is held
 
     def setup(self, lots):
         os.makedirs("manager", exist_ok=True)
@@ -120,11 +133,33 @@ class World:
         return sum(self.rows.values())
 
 
+def _pin_session():
+    """Entries go only in the TAIFEX regular session (lib/tw_clock): pinned open, so a
+    scenario does not depend on the hour it runs."""
+    try:
+        from lib import tw_clock
+    except ImportError:
+        return
+    tw_clock.in_session = lambda ts: True
+    try:
+        from lib import order_president
+    except ImportError:
+        return
+    order_president._in_trading_window = lambda: True  # 統一's login window, the wall clock's too
+    # a close reads that window on the corrected clock: the real window table, at a pinned Thursday 10:00
+    from datetime import datetime
+    from lib import president_vault
+    order_president._close_window_open = lambda: president_vault.session_window(
+        datetime(2026, 10, 8, 10, 0, tzinfo=president_vault.TAIPEI)) is not None
+
+
 def capital_world(tmp):
     w = World("capital", tmp)
-    from lib import account_capital as ac, order_capital as oc
+    _pin_session()
+    from lib import account_capital as ac, capital_vault, order_capital as oc
     ac._SNAPSHOT = os.path.join(tmp, "state", "capital_account.json")
     oc._REFRESH_FLAG = os.path.join(tmp, "state", "capital_refresh")
+    capital_vault.LAST_ORDER_PATH = os.path.join(tmp, "state", "capital_last_order_at")
 
     clk = types.SimpleNamespace(t=0.0)
     oc.time = types.SimpleNamespace(time=lambda: clk.t,
@@ -148,11 +183,18 @@ def capital_world(tmp):
                 side = "buy" if p.sBuySell == 0 else "sell"
                 w.sent[-1].update(alias=p.bstrStockNo, side=side, lots=p.nQty,
                                   sNewClose=p.sNewClose, month=w.near)
-                w.rows[w.near] = w.rows.get(w.near, 0) + (p.nQty if side == "buy" else -p.nQty)
-                w.rows = {k: v for k, v in w.rows.items() if v}
                 seq = f"{len(w.sent):013d}"
-                pending.append((seq, {"qty": float(p.nQty), "price": 23000.0, "symbol": w.near,
-                                      "fill_id": seq, "market": "TF"}))
+                signed = p.nQty if side == "buy" else -p.nQty
+                if w.mode == "queue":    # pre-open: accepted, filled at the open, no report now
+                    w.queued.append((w.near, signed))
+                    return seq, 0
+                if w.mode == "drop":     # an IOC not taken: accepted, nothing fills
+                    return seq, 0
+                w.rows[w.near] = w.rows.get(w.near, 0) + signed
+                w.rows = {k: v for k, v in w.rows.items() if v}
+                if w.mode != "silent":   # silent: filled, the report never comes
+                    pending.append((seq, {"qty": float(p.nQty), "price": 23000.0, "symbol": w.near,
+                                          "fill_id": seq, "market": "TF"}))
                 return seq, 0
 
     oc.pythoncom = Pump
@@ -174,11 +216,19 @@ def capital_world(tmp):
                   open(ac._SNAPSHOT, "w"))
     w.write_snapshot = write_snapshot
     w.near = "TX2610"
+    w.mode, w.queued = None, []
+
+    def open_market():
+        for month, signed in w.queued:
+            w.rows[month] = w.rows.get(month, 0) + signed
+        w.rows, w.queued = {k: v for k, v in w.rows.items() if v}, []
+    w.open_market = open_market
     return w
 
 
 def president_world(tmp):
     w = World("president", tmp)
+    _pin_session()
     from datetime import datetime
     ut, utu = types.ModuleType("unitrade"), types.ModuleType("unitrade.unitrade")
     utu.DOrderObject = type("DOrderObject", (), {})
@@ -207,9 +257,18 @@ def president_world(tmp):
             qty = int(o.orderqty)
             w.sent.append({"contract": o.productid, "side": "buy" if o.bs == "B" else "sell",
                            "lots": qty, "opencloseflag": o.opencloseflag})
+            seq = f"S{len(w.sent)}"
+            if getattr(w, "pmode", None) in ("silent_fill", "silent_nofill"):
+                # accepted (0000), no match row: the lib parks it as 'sent'. silent_fill: it did fill at the
+                # broker; silent_nofill: it did not
+                if w.pmode == "silent_fill":
+                    w.rows[o.productid] = w.rows.get(o.productid, 0) + (qty if o.bs == "B" else -qty)
+                    w.rows = {k: v for k, v in w.rows.items() if v}
+                self.dtrade.on_reply(R(seq=seq, orderno=f"O{len(w.sent)}", statuscode="0000",
+                                       orderstatus="", matchqty=0, nomatchqty=qty, productid=o.productid))
+                return R(issend=True, errorcode="", errormsg="", seq=seq)
             w.rows[o.productid] = w.rows.get(o.productid, 0) + (qty if o.bs == "B" else -qty)
             w.rows = {k: v for k, v in w.rows.items() if v}
-            seq = f"S{len(w.sent)}"
             self.dtrade.on_reply(R(seq=seq, orderno=f"O{len(w.sent)}", statuscode="0000",
                                    orderstatus="", matchqty=qty, nomatchqty=0, productid=o.productid))
             self.dtrade.on_match(R(orderno=f"O{len(w.sent)}", matchseq="1", matchqty=qty,
@@ -227,12 +286,22 @@ def president_world(tmp):
         json.dump({"ok": True, "read_at": now - 1000 if w.stale else now + 1,
                    "query_started_at": now - 1 if w.lag else now + 30, "account_fp": "fp1", "equity": 1e6,
                    "listed": w.listed,
-                   "positions": [{"root": k[:3], "productid": k, "net": v}
-                                 for k, v in (w.rows if w.fake is None else w.fake).items()]},
+                   "positions": [] if w.nodata else [{"root": k[:3], "productid": k, "net": v}
+                                                     for k, v in (w.rows if w.fake is None else w.fake).items()],
+                   "positions_no_data": w.nodata},
                   open(ap._SNAPSHOT, "w"))
     w.write_snapshot = write_snapshot
     w.listed = {"TXF": ["TXFJ6", "TXFK6", "TXFL6"]}
     return w
+
+
+def let_time_pass(seconds):
+    """What a real time.sleep(seconds) between two rounds looks like to the round. The whole child
+    shares this one clock, so the snapshot's read_at and portfolio's spacing cannot disagree."""
+    let_time_pass.skew += seconds
+
+
+let_time_pass.skew = 0.0
 
 
 def freeze_clock(w):
@@ -246,6 +315,8 @@ def freeze_clock(w):
 
 
 def child(venue, sid, tmp):
+    real_time = time.time
+    time.time = lambda: real_time() + let_time_pass.skew
     os.chdir(tmp)
     sys.path.insert(0, SRC)
     os.environ["BLAVE_AGENT_HOME"] = os.environ["BLAVECLAW_HOME"] = tmp
@@ -329,16 +400,121 @@ def child(venue, sid, tmp):
         months_listed((2023, 1), (2023, 2), (2023, 3))
     if sid in ("R1", "R2"):
         w.rows[code(2026, 11)] = -1 if sid == "R1" else 1  # the user's own, opened in the app
+    if sid[0] == "L":
+        from lib import tw_clock
+        w.session, w.open_at = True, None
+        tw_clock.in_session = lambda ts: w.session
+        tw_clock.next_open = lambda ts: w.open_at
+        tw_clock.close_hold = lambda now=None: None  # out of session here = the pre-open: closes go
+        w.mode = {"L1": "silent", "L2": "drop"}.get(sid)
+    if sid[0] == "C":
+        from lib import tw_clock
+        w.session, w.taking, w.open_at = True, True, None
+        tw_clock.in_session = lambda ts: w.session
+        tw_clock.next_open = lambda ts: w.open_at
+        tw_clock.close_hold = lambda now=None: (None if w.taking
+                                                else {"why": "session", "until": time.time() + 3600})
+        tw_clock.queued_until = lambda now=None: None if w.session else w.open_at
+    if sid == "N0":
+        w.signal(0)
+        w.nodata = True  # a first login on an account with no positions: 查無資料, nothing in the book
+    if sid == "P":
+        w.pmode = "silent_fill"  # the entry fills at the broker, the report never says so: parked
     round_("entry")
+    w.mode = None
+    if sid == "P":
+        w.pmode, w.nodata = None, True  # …and the next snapshots are 查無資料,
+        let_time_pass(17 * 60)          # read past reconciler.QUEUED_HOLD_S (a 0000 ack is held 16 min)
     round_("converged")
     ok, why = True, ""
 
-    if sid == "A":
+    if sid == "N":
+        # audit release-0157-merged F-M1: the bot holds +2, then 統一 answers 查無資料 for the positions
+        # (with margin 查無資料 too — the same back end) while the 2 lots are still there. Taken as flat,
+        # two reads >=5 s apart confirm a "manual close", the book goes to 0 and the entry buys 2 more.
+        w.nodata = True
+        r1 = round_("查無資料 read, signal unchanged")
+        let_time_pass(5.5)
+        r2 = round_("next round, >=5 s later: 查無資料 again")
+        r3 = round_("one more round")
+        sent_nd = [o for r in (r1, r2, r3) for o in r["sent"]]
+        w.nodata = False
+        last = round_("the real read is back")
+        ok = (not sent_nd and not last["sent"] and w.net() == 2 and ledger_txf(last) == 2
+              and all(r["outcome"].startswith("skipped") for r in (r1, r2, r3)) and last["outcome"] == "ok"
+              and not audits("ledger_writeoff"))
+        why = (f"查無資料 reads with 2 held: sent={sent_nd}, outcomes={[r['outcome'][:40] for r in (r1, r2, r3)]}; "
+               f"then real read: sent={last['sent']}, broker={w.rows}, book TXF={ledger_txf(last)}, "
+               f"writeoffs={len(audits('ledger_writeoff'))}")
+    elif sid == "N2":
+        # the same, but the signal is cut to 1 lot during the 查無資料 reads: taken as flat, the two short
+        # reads confirm a manual close, the book is rebased to 0 and the 1 lot target is BOUGHT on top of
+        # the 2 still held (3 held instead of 1)
+        w.nodata = True
+        w.signal(0.5)
+        r1 = round_("查無資料 read, signal cut to 1 lot")
+        let_time_pass(5.5)
+        r2 = round_("next round, >=5 s later: 查無資料 again")
+        r3 = round_("one more round")
+        sent_nd = [o for r in (r1, r2, r3) for o in r["sent"]]
+        held_nd = w.net()
+        w.nodata = False
+        last = round_("the real read is back")
+        conv = round_("converged")
+        ok = (not sent_nd and held_nd == 2 and w.net() == 1 and ledger_txf(conv) == 1
+              and [o["side"] for o in last["sent"] + conv["sent"]] == ["sell"] and not audits("ledger_writeoff"))
+        why = (f"查無資料 reads with 2 held, target 1: sent={sent_nd}, broker net then={held_nd}; then real read: "
+               f"sent={last['sent'] + conv['sent']}, broker={w.rows}, book TXF={ledger_txf(conv)}, "
+               f"writeoffs={len(audits('ledger_writeoff'))}")
+    elif sid == "P":
+        # audit F2-M1: a parked entry (filled at the broker, no match report) meets a 查無資料 read. Claimed
+        # against it, net 0 == expected 0 reads "not filled": the row is cleared and +2 is sent again (4 held).
+        r_nd = log[1:]
+        let_time_pass(5.5)
+        r_nd.append(round_("查無資料 again"))
+        sent_nd = [o for r in r_nd for o in r["sent"]]
+        held_nd = w.net()
+        w.nodata = False
+        last = round_("the real read is back: 2 held")
+        conv = round_("converged")
+        ok = (not sent_nd and held_nd == 2 and not last["sent"] and not conv["sent"] and w.net() == 2
+              and ledger_txf(conv) == 2 and not audits("unfilled_order_cleared"))
+        why = (f"parked entry + 查無資料: sent={sent_nd}, broker net then={held_nd}; real read: "
+               f"sent={last['sent'] + conv['sent']}, broker={w.rows}, book TXF={ledger_txf(conv)}, "
+               f"cleared-as-unfilled={len(audits('unfilled_order_cleared'))}")
+    elif sid == "P2":
+        # a parked close that did NOT fill meets a 查無資料 read: claimed against it, net 0 == expected + lots
+        # reads as a late fill and the book goes to 0 over the 2 lots still held
+        w.pmode = "silent_nofill"
+        w.signal(0)
+        r1 = round_("signal 0: the close is accepted, does not fill, no report: parked")
+        w.pmode, w.nodata = None, True
+        r2 = round_("查無資料 read")
+        let_time_pass(5.5)
+        r3 = round_("查無資料 again")
+        book_nd = ledger_txf(r3)
+        w.nodata = False
+        last = round_("the real read: 2 still held")
+        conv = round_("converged")
+        ok = (book_nd == 2 and w.net() == 0 and ledger_txf(conv) == 0 and not audits("late_fill_adopted")
+              and [o["side"] for r in (last, conv) for o in r["sent"]] == ["sell"])
+        why = (f"parked close (not filled) + 查無資料: book TXF while unreadable={book_nd}; real read: "
+               f"sent={last['sent'] + conv['sent']}, broker={w.rows}, book TXF={ledger_txf(conv)}, "
+               f"late fills booked={len(audits('late_fill_adopted'))}")
+    elif sid == "N0":
+        first = log[0]
+        w.signal(1)
+        r = round_("signal 1 on the 查無資料-flat account")
+        ok = (first["outcome"] == "ok" and not first["sent"] and [o["lots"] for o in r["sent"]] == [2]
+              and ledger_txf(r) == 2)
+        why = (f"first login, empty book, 查無資料 read: outcome={first['outcome'][:60]}; then signal 1 "
+               f"sent={r['sent']}, book TXF={ledger_txf(r)}")
+    elif sid == "A":
         w.rows = {}
         round_("user closed it in the app, signal unchanged")
         w.signal(0)
         round_("signal -> 0")
-        time.sleep(5.5)
+        let_time_pass(5.5)
         last = round_("next round, >=5 s later")
         sent_after = [o for r in log[2:] for o in r["sent"]]
         ok = not sent_after and w.net() == 0 and ledger_txf(last) == 0
@@ -347,7 +523,7 @@ def child(venue, sid, tmp):
         w.rows = {k: v - 1 for k, v in w.rows.items()}
         w.signal(0)
         round_("user closed 1 of 2, signal -> 0")
-        time.sleep(5.5)
+        let_time_pass(5.5)
         last = round_("next round, >=5 s later")
         sent_after = [o for r in log[2:] for o in r["sent"]]
         ok = [o["lots"] for o in sent_after] == [1] and w.net() == 0 and ledger_txf(last) == 0
@@ -356,7 +532,7 @@ def child(venue, sid, tmp):
         w.rows = {k: v - 1 for k, v in w.rows.items()}
         w.signal(0.5 if sid == "A4" else 1 / 3)
         round_("user closed 1 by hand, signal cut to 1 lot")
-        time.sleep(5.5)
+        let_time_pass(5.5)
         round_("next round, >=5 s later")
         mid = round_("converged")
         sent_mid = [o["lots"] for r in log[2:] for o in r["sent"]]
@@ -373,7 +549,7 @@ def child(venue, sid, tmp):
         w.fake = {code(2026, 11): 1}
         w.signal(1 / 3)
         round_("read shows the root only in November, signal cut to 1 lot")
-        time.sleep(5.5)
+        let_time_pass(5.5)
         r2 = round_("next round, >=5 s later: still only November")
         r3 = round_("one more round")
         held_mid, book_mid = w.net(), ledger_txf(r3)
@@ -394,7 +570,7 @@ def child(venue, sid, tmp):
         w.rows = {}
         w.signal(-1)
         r1 = round_("user closed it in the app, signal flips to -1")
-        time.sleep(5.5)
+        let_time_pass(5.5)
         round_("next round, >=5 s later")
         last = round_("converged")
         nets = [sum(r["broker"].values()) for r in log]
@@ -411,7 +587,7 @@ def child(venue, sid, tmp):
             w.lag = True
         round_("signal flips to -1")
         w.lag = False
-        time.sleep(5.5)
+        let_time_pass(5.5)
         round_("next round")
         last = round_("converged")
         nets = [sum(r["broker"].values()) for r in log]
@@ -441,7 +617,7 @@ def child(venue, sid, tmp):
         round_("converged")
         w.signal(0)
         round_("signal -> 0")
-        time.sleep(5.5)
+        let_time_pass(5.5)
         last = round_("next round")
         ok = w.rows.get(month) == -1 and ledger_txf(last) == 0
         why = f"after the bot's round trip beside the user's -1: broker={w.rows}, book TXF={ledger_txf(last)}"
@@ -452,7 +628,7 @@ def child(venue, sid, tmp):
         cfg["amounts"][STRAT] = 0
         json.dump(cfg, open("manager/portfolio_config.json", "w"))
         r1 = round_("amount -> 0 (unpicked)")
-        time.sleep(5.5)
+        let_time_pass(5.5)
         last = round_("next round, >=5 s later")
         sent_after = [o for r in log[2:] for o in r["sent"]]
         closes = [o for o in sent_after if o["side"] == "sell" and o["lots"] == 2
@@ -472,7 +648,7 @@ def child(venue, sid, tmp):
                f"resolved_symbol={contract!r}")
     elif sid == "R1":
         r1 = round_("signal unchanged")
-        time.sleep(5.5)
+        let_time_pass(5.5)
         r2 = round_("next round, >=5 s later")
         w.signal(0)
         last = round_("signal -> 0")
@@ -486,7 +662,7 @@ def child(venue, sid, tmp):
             w.rows.pop(code(2026, 10), None)
         months_listed((2026, 11), (2026, 12), (2027, 1))
         round_("October settled; the user's November is now the front month")
-        time.sleep(5.5)
+        let_time_pass(5.5)
         round_("next round")
         round_("converged")
         w.signal(0)
@@ -495,12 +671,90 @@ def child(venue, sid, tmp):
         ok = nov == 1 and ledger_txf(last) == 0 and not last["halt"]
         why = (f"after settlement beside the user's November: November={nov}, broker={w.rows}, "
                f"book TXF={ledger_txf(last)}")
+    elif sid in ("L1", "L2"):
+        held_sends = None
+        if sid == "L2":
+            let_time_pass(60)
+            round_("a minute on, inside the hold")
+            held_sends = sum(len(r["sent"]) for r in log)
+            from manager.reconciler import QUEUED_HOLD_S
+            let_time_pass(QUEUED_HOLD_S)
+            round_("past the hold: cleared")
+        last = round_("one more")
+        sent = [o for r in log for o in r["sent"]]
+        want = 1 if sid == "L1" else 2
+        adopted, cleared = audits("late_fill_adopted"), audits("unfilled_order_cleared")
+        ok = (len(sent) == want and w.net() == 2 and ledger_txf(last) == 2 and not last["halt"]
+              and held_sends in (None, 1)
+              and len(adopted) == (sid == "L1") and len(cleared) == (sid == "L2")
+              and (not os.path.exists("state/capital_pending_sent.json")
+                   or json.load(open("state/capital_pending_sent.json")) == {}))
+        why = (f"{'no fill report' if sid == 'L1' else 'IOC not taken'}: sends={len(sent)}, broker={w.rows}, "
+               f"book TXF={ledger_txf(last)}, adopted={len(adopted)}, cleared={len(cleared)}, "
+               f"sends inside the hold={held_sends}")
+    elif sid == "L3":
+        w.session, w.open_at, w.mode = False, time.time() + 120, "queue"
+        w.signal(0)
+        r1 = round_("pre-open: signal -> 0, the close is queued")
+        let_time_pass(30)
+        r2 = round_("pre-open, next round")
+        let_time_pass(30)
+        r3 = round_("pre-open, one more")
+        held = (len(r1["sent"]) == 1 and not r2["sent"] and not r3["sent"] and w.net() == 2
+                and ledger_txf(r3) == 2)
+        w.session, w.mode = True, None
+        w.open_market()
+        let_time_pass(120)
+        r4 = round_("the open")
+        last = round_("converged")
+        closes = [o for r in log[2:] for o in r["sent"]]
+        ok = (held and len(closes) == 1 and w.net() == 0 and ledger_txf(last) == 0 and not last["halt"]
+              and len(audits("late_fill_adopted")) == 1)
+        why = (f"pre-open close: held before the open={held}, closes sent={len(closes)}, broker={w.rows}, "
+               f"book TXF={ledger_txf(last)}, halt={last['halt_reason']!r}")
+    elif sid in ("C1", "C2"):
+        # a 0.1.53 全部平倉 after the close left TXF in state/paper_tw_close.json for the open; this lib
+        # never sends it (Wei 11-15). C1: HALT still on — dropped at the first round with one failure row
+        # on the venue, nothing sent at the open. C2: resumed before this lib's first round — the old
+        # cancel row, the strategies' targets rule
+        from lib import portfolio as pf
+        w.session, w.taking, w.open_at = False, False, time.time() + 7200
+        os.makedirs(os.path.dirname(pf._PAPER_TW_CLOSE_PATH), exist_ok=True)
+        with open(pf._PAPER_TW_CLOSE_PATH, "w") as f:
+            json.dump({"keys": ["TXF"], "ts": int(time.time())}, f)
+        if sid == "C1":
+            guard.trip_halt("close-all (test)", "user")
+            r1 = round_("13:50: HALT, a 0.1.53 deferral on disk")
+            dropped = [e for e in errors() if "更新後取消等開盤的平倉" in str(e.get("error", ""))]
+            let_time_pass(5.5)
+            w.taking = True
+            r2 = round_("14:51: the pre-open")
+            w.session = True
+            let_time_pass(5.5)
+            r3 = round_("the open")
+            let_time_pass(30)
+            last = round_("next round, still halted")
+            sent = [o for r in (r1, r2, r3, last) for o in r["sent"]]
+            ok = (not sent and w.net() == 2 and ledger_txf(last) == 2 and last["halt"]
+                  and len(dropped) == 1 and dropped[0].get("exchange") == venue and "部位還在、沒有停損" in dropped[0]["error"]
+                  and not dropped[0].get("kind") and not os.path.exists(pf._PAPER_TW_CLOSE_PATH)
+                  and len([e for e in errors() if "更新後取消等開盤的平倉" in str(e.get("error", ""))]) == 1)
+            why = (f"0.1.53 deferral under HALT: sent={sent}, broker={w.rows}, book TXF={ledger_txf(last)}, "
+                   f"halt={last['halt']}, failure rows={dropped}, file left={os.path.exists(pf._PAPER_TW_CLOSE_PATH)}")
+        else:
+            w.taking = True
+            last = round_("啟動下單 already pressed: the first round of this lib")
+            said = [e for e in errors() if "台指期平倉取消" in str(e.get("error", ""))]
+            ok = (not last["sent"] and w.net() == 2 and ledger_txf(last) == 2
+                  and said and said[-1].get("exchange") == venue and not os.path.exists(pf._PAPER_TW_CLOSE_PATH))
+            why = (f"resumed before the upgrade: sent={last['sent']}, broker={w.rows}, "
+                   f"book TXF={ledger_txf(last)}, cancel row={said[-1:]}")
     elif sid in ("H1", "H2"):
         y, m, d_late = (2026, 2, 23) if sid == "H1" else (2023, 1, 30)
         d_third = 18
         at(y, m, d_third, 13, 31)  # the calendar's settlement time: postponed, still trading
         r1 = round_("past the third Wednesday 13:30, still listed / held")
-        time.sleep(5.5)
+        let_time_pass(5.5)
         r2 = round_("next round")
         held_ok = (not r1["sent"] and not r2["sent"] and ledger_txf(r2) == 1 and not r2["halt"])
         at(y, m, d_late, 13, 31)  # the postponed settlement
@@ -508,7 +762,7 @@ def child(venue, sid, tmp):
             w.rows.pop(code(y, m), None)
         months_listed((y, m + 1), (y, m + 2), (y, m + 3))
         round_("postponed settlement passed")
-        time.sleep(5.5)
+        let_time_pass(5.5)
         last = round_("next round")
         nxt = w.rows.get(code(y, m + 1))
         ok = held_ok and nxt == 1 and ledger_txf(last) == 1 and not last["halt"]
@@ -523,7 +777,7 @@ def child(venue, sid, tmp):
             w.listed = {"TXF": ["TXFK6", "TXFL6", "TXFA7"]}
         if sid == "B1":
             round_("settled, signal unchanged")
-            time.sleep(5.5)
+            let_time_pass(5.5)
             last = round_("next round")
             ok = (w.rows.get("TX2611" if venue == "capital" else "TXFK6") == 1 and not last["halt"]
                   and ledger_txf(last) == 1 and audits("ledger_settled")
@@ -542,7 +796,7 @@ def child(venue, sid, tmp):
                 round_("contract list unread past 13:30 (ListUnknown)")
                 w.rows, w.listed = {"TXFJ6": 1}, {"TXF": ["TXFK6", "TXFL6", "TXFA7"]}
             first = round_("next good read: settled")
-            time.sleep(5.5)
+            let_time_pass(5.5)
             last = round_("next round")
             ok = not first["halt"] and not last["halt"] and ledger_txf(last) == 1 and last["sent"]
             why = (f"halt={first['halt'] or last['halt']} reason={first['halt_reason']!r} "
@@ -550,7 +804,7 @@ def child(venue, sid, tmp):
         elif sid == "B2R":
             boot()  # fresh reconciler module: what a restart / reboot loads
             first = round_("first round after restart, settled")
-            time.sleep(5.5)
+            let_time_pass(5.5)
             last = round_("next round")
             ok = not first["halt"] and not last["halt"] and ledger_txf(last) == 1 and last["sent"]
             why = (f"halt={first['halt'] or last['halt']} reason={first['halt_reason']!r} "
@@ -559,7 +813,7 @@ def child(venue, sid, tmp):
             round_("settled, signal unchanged")
             w.signal(0)
             round_("signal -> 0")
-            time.sleep(5.5)
+            let_time_pass(5.5)
             last = round_("next round")
             sent_after = [o for r in log[2:] for o in r["sent"]]
             ok = not sent_after
@@ -577,7 +831,12 @@ def main():
     verbose = "-v" in sys.argv
     failed, xfail = [], []
     for venue in venues:
-        for sid in ("A", "A2", "A3", "A4", "A5", "A6", "F", "M", "M2", "Z", "R1", "R2", "B1", "B2", "B2R", "B3", "H1", "H2"):
+        for sid in ("A", "A2", "A3", "A4", "A5", "A6", "F", "M", "M2", "Z", "R1", "R2", "B1", "B2", "B2R", "B3", "H1", "H2",
+                    "L1", "L2", "L3", "C1", "C2", "N", "N2", "N0", "P", "P2"):
+            if sid[0] in "NP" and venue != "president":
+                continue  # the 查無資料 read is 統一's (lib/president_worker.read_account)
+            if sid[0] == "L" and venue != "capital":
+                continue  # 統一's park: tests/check_president_lib.py and check_tw_entry_gate.py
             cid = f"{venue}:{sid}"
             tmp = tempfile.mkdtemp(prefix=f"ledgerpaths-{venue}-{sid}-")
             try:

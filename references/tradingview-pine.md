@@ -33,7 +33,7 @@ This machine cannot compile Pine. Every export is a template adaptation plus a s
   - `overlay = true` for price-pane plots (MAs, breakout levels); `false` for oscillators (RSI).
   - `initial_capital = 10000`, `default_qty_type = strategy.percent_of_equity`, `default_qty_value = 100` ⇒ Blave's "full position" (`signal = 1.0`). A fractional constant signal (`0.6`) ⇒ `default_qty_value = 60`. Alternatives: `strategy.fixed` (contracts), `strategy.cash` (currency amount).
   - `commission_type = strategy.commission.percent`, `commission_value = 0.05` ⇒ Blave `FEE = 0.0005` per side (percent, not fraction). Other types: `strategy.commission.cash_per_contract`, `strategy.commission.cash_per_order`.
-  - `slippage = N` in **ticks** per fill (default 0). Blave models no slippage; keep 0 unless the user asks.
+  - `slippage = N` in **ticks** per fill (default 0). Blave folds slippage into `FEE` (its defaults already include it, `references/trading-costs.md`); keep 0 unless the user asks.
   - `pyramiding = 1` (default): at most one open entry per position; repeated `strategy.entry` in the same direction is ignored — this is what makes Blave's state-style signals (`1.0` every bar while long) safe. Raise only when the Python really adds to a position.
   - `process_orders_on_close = false` (default): orders created at bar close fill at the **next bar's open** = Blave's default `signal[t] → Open[t+1]`. `true` fills at the same bar's close = Blave `exec_at_close`; prefer `strategy.close(..., immediately = true)` for a single close-on-this-bar exit instead of flipping the global setting.
   - `calc_on_every_tick = false` (default): one execution per bar close. Leave it; `true` recalculates on every realtime tick, repaints, and cannot be reproduced on history.
@@ -92,7 +92,7 @@ Symbol, exchange and timeframe (chart header); history depth (plan-dependent —
 
 ## Data and cost differences vs Blave
 
-Blave backtests a fixed dataset (Binance USDT-M / TAIFEX / TWSE via `lib/data.py`), fills at next-bar open with a per-side fraction fee and no slippage, and marks PnL from `lib/analysis.py`. TradingView uses the chart feed of whichever exchange/symbol the user opened (spot vs perp, continuous-contract stitching, volume definitions all differ), fills with its broker emulator's intrabar OHLC path assumption, applies commission/slippage from the properties tab, and computes its own stats. Stop/limit fills on historical bars assume no intrabar gaps. Expect different trade counts and PnL; matching them is not a goal. If the user wants closer agreement: same exchange symbol, same timeframe, `slippage = 0`, `commission_value` = Blave `FEE × 100`, and compare the trade list dates, not the equity curve.
+Blave backtests a fixed dataset (Binance USDT-M / TAIFEX / TWSE via `lib/data.py`), fills at next-bar open with a per-side fraction fee (slippage folded in), and marks PnL from `lib/analysis.py`. TradingView uses the chart feed of whichever exchange/symbol the user opened (spot vs perp, continuous-contract stitching, volume definitions all differ), fills with its broker emulator's intrabar OHLC path assumption, applies commission/slippage from the properties tab, and computes its own stats. Stop/limit fills on historical bars assume no intrabar gaps. Expect different trade counts and PnL; matching them is not a goal. If the user wants closer agreement: same exchange symbol, same timeframe, `slippage = 0`, `commission_value` = Blave `FEE × 100`, and compare the trade list dates, not the equity curve.
 
 ## Cross-checking the backtest on TradingView (built-in browser, desktop only)
 
@@ -101,7 +101,7 @@ Applies when the user wants to see the exported script running in TradingView's 
 Flow, verified live:
 
 1. `browser_open(url="https://www.tradingview.com/chart/")`, `browser_wait`. The anonymous chart works.
-2. `browser_snapshot(interactive_only=true)` → click the **"Pine"** button (right-edge panel toolbar). The editor opens with TradingView's default script.
+2. `browser_snapshot(interactive_only=true)` → click the **"Pine Editor"** button (right-edge panel toolbar; zh UI 「Pine編輯器」/「Pine编辑器」, older UI just "Pine"). The editor opens with TradingView's default script, as an overlay covering the chart. If the snapshot then has **"Move overlay to split-view"** (zh 「將覆蓋層移動到分割視圖」/「移动叠加层到分割视图」; only on wide pages, about 1280 px+), click it so chart and editor sit side by side — otherwise the user cannot see the strategy or the Strategy Tester after adding it. Never click the reverse "Move split-view to overlay".
 3. Snapshot again → the editor is the `textbox "Editor content…"` ref. `browser_fill(ref=…, text=<the whole pine.pine>)` — one call: it clears the editor (real select-all) and delivers the script as a paste, so Pine's indentation survives exactly. Never type it line by line and never retype fragments to "fix" indentation; if content looks wrong, clear and fill again.
 4. Verify before adding: the snapshot's textbox `value` and `browser_get(what="text")` show the editor content — check line 1 is `//@version=6` and the last line matches the file.
 5. Click **"Add to chart"**. **Anonymous boundary:** TradingView asks to sign in at this point. Signing in is the user's action (`needs_user` rules): tell them the script is in the editor and ready, and wait. Never fill credentials.

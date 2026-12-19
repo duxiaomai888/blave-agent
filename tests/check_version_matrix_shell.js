@@ -28,21 +28,22 @@ const lineOf = (src, re) => { const m = re.exec(src); return m ? src.slice(0, m.
   const OLD_IN = { can_run: true, data_included: true }, OLD_OUT = { can_run: true, data_included: false };
   const NEW = (a, x) => Object.assign({ can_run: true, data_access: a, data_included: a === "included", data_hourly: 2 }, x || {});
   const cases = [[OLD_IN, "included"], [OLD_OUT, null], [NEW("included"), "included"], [NEW("billed"), "billed"],
-    [NEW("none"), "none"], [{ data_access: "later", data_included: true }, "included"], [{ data_access: 1, data_included: "true" }, null], [null, null]];
+    [NEW("none"), "none"], [NEW("plan_required"), "plan_required"], [NEW("payment_failed"), "payment_failed"], [NEW("plan_required", { data_included: true }), "plan_required"], [{ data_access: "later", data_included: true }, "included"], [{ data_access: 1, data_included: "true" }, null], [null, null]];
   ok("V5-01", "main.js 與 renderer 的 dataAccessOf 對每個樣本(舊/新/怪)給同一個答案", cases.every(([s, want]) => mainDA(s) === want && appDA(s) === want));
   ok("V5-01", "舊 api 不含資料(data_included:false)→ 當作沒有:不把資料 key 寫進 .env(main.js hasBlaveData 的條件)", !hasData(OLD_OUT) && hasData(OLD_IN));
   ok("V5-01", "新 api billed 算拿得到、none 不算", hasData(NEW("billed")) && !hasData(NEW("none")));
   ok("V5-01", "費用那一則已拿掉:新舊 api 的 data_hour_paid 外殼都不再讀(回合結束不出那一行)", !/data_hour_paid|dataFeeNote/.test(app));
-  // pvK:舊 api 用 .old 那一版句子(那時沒有主機的人真的拿不到資料);每一個 pvK key 兩語都要有兩版
-  var acct = null;
+  // pvK:切換前一律本名(.old 那一版已刪:現行 api 一律帶 data_access);每一個 pvK key 兩語都要有兩版
+  var acct = null, planMo = () => false;   // 切換前(方案制的 .m 版另由 check_shell_settings 測)
   const pvK = eval("(" + /const pvK = (\(k\) => [^;]+);/.exec(app)[1] + ")");
   acct = OLD_IN; const a1 = pvK("pv.e.sub"); acct = NEW("billed"); const a2 = pvK("pv.e.sub"); acct = null; const a3 = pvK("pv.e.sub");
-  ok("V5-01", "pvK:舊 api / 查不到 → .old 句;新 api → 新句", a1 === "pv.e.sub.old" && a2 === "pv.e.sub" && a3 === "pv.e.sub.old");
+  ok("V5-01", "pvK:舊 api、新 api、未登入都是本名(沒有 .old)", a1 === "pv.e.sub" && a2 === "pv.e.sub" && a3 === "pv.e.sub");
   // 只算真的拿去 t() 翻的那些(pvK("pv.h.billed") === "pv.h.billed" 只是拿來判新舊,不查字串)
   const keys = [...new Set((app.match(/t\(pvK\("([^"]+)"\)/g) || []).map((m) => /"([^"]+)"/.exec(m)[1]))];
   const langs = (strings.match(/^  ([a-z]{2}): \{$/gm) || []).length;
-  const miss = keys.filter((k) => [k, k + ".old"].some((kk) => (strings.split(`"${kk}":`).length - 1) < langs));
-  ok("V5-01", `pvK 的 ${keys.length} 個 key 在 ${langs} 個語言都有新舊兩版(缺:${miss.join(", ") || "無"})`, keys.length > 0 && miss.length === 0);
+  const miss = keys.filter((k) => [k, k + ".m"].some((kk) => (strings.split(`"${kk}":`).length - 1) < langs));
+  const olds = keys.filter((k) => strings.includes(`"${k}.old":`));
+  ok("V5-01", `pvK 的 ${keys.length} 個 key 在 ${langs} 個語言都有兩版(本名 / 方案制 .m)、沒有 .old(缺:${miss.join(", ") || "無"};多:${olds.join(", ") || "無"})`, keys.length > 0 && miss.length === 0 && olds.length === 0);
 }
 
 /* ── V5-02 雲端回報:舊 runtime/舊 lib(沒有 self_ledger / can_trade_portfolio / weights)與新 ── */
@@ -51,13 +52,15 @@ const lineOf = (src, re) => { const m = re.exec(src); return m ? src.slice(0, m.
   const pure = trade.slice(trade.indexOf("/* ── 純邏輯("), trade.indexOf("/* ── 純邏輯到此"));
   eval(pure.replace(/^const /gm, "var ").replace(/^let /gm, "var "));
   const trReport = () => TR.st.report;
-  const lockM = /const locked = (!!x\.portfolio && !\(stored\[n\] > 0\) && !\(\(trReport\(\) \|\| \{\}\)\.can_trade_portfolio === true\));/.exec(trade);
-  ok("V5-02", "撥款鎖的原文找得到(trade.js:" + lineOf(trade, /const locked = !!x\.portfolio/) + ")", !!lockM);
-  const locked = (report, stored) => { TR.st.report = report; const x = { portfolio: true }, n = "basket"; return eval(lockM[1]); };
+  // 0.1.60 R3-9:前面多一道 usLock(存了必被 US_SYMBOL 拒的美股訊號列),投資組合那一道原文照鎖
+  const lockM = /const locked = (usLock \|\| \(!!x\.portfolio && !\(stored\[n\] > 0\) && !\(\(trReport\(\) \|\| \{\}\)\.can_trade_portfolio === true\)\));/.exec(trade);
+  ok("V5-02", "撥款鎖的原文找得到(trade.js:" + lineOf(trade, /const locked = usLock \|\| \(!!x\.portfolio/) + ")", !!lockM);
+  const locked = (report, stored, usLock = false) => { TR.st.report = report; const x = { portfolio: true }, n = "basket"; return eval(lockM ? lockM[1] : "undefined"); };
   ok("V5-02", "舊回報(沒有 can_trade_portfolio):投資組合的撥款鎖著", locked({}, {}) === true);
   ok("V5-02", "can_trade_portfolio 是字串 \"true\" / 1:照樣鎖(只認 true)", locked({ can_trade_portfolio: "true" }, {}) && locked({ can_trade_portfolio: 1 }, {}));
   ok("V5-02", "新回報 can_trade_portfolio:true → 解鎖", locked({ can_trade_portfolio: true }, {}) === false);
   ok("V5-02", "舊回報但已經撥過款(stored > 0)→ 不鎖(改金額 / 歸零要能做)", locked({}, { basket: 500 }) === false);
+  ok("V5-02", "美股訊號列(usLock)不論 can_trade_portfolio 都鎖", locked({ can_trade_portfolio: true }, {}, true) === true);
   // 目標:舊 lib 的 Type C 狀態沒有 weights、沒有 symbol → 不算任何目標(不猜);新狀態 → 每個資產
   const T0 = trClientTargets({ basket: 1000 }, { basket: { position: 0, market: "swap", updated_at: 1 } });
   ok("V5-02", "舊 Type C 狀態(沒有 weights):沒有目標列", JSON.stringify(T0) === "{}");
@@ -69,17 +72,22 @@ const lineOf = (src, re) => { const m = re.exec(src); return m ? src.slice(0, m.
   const startOwnLine = /own: r\.self_ledger === true, book: trBookBaseline\(r\),/.test(trade) && /if \(o\.own && o\.real\) \{\n    \/\/ 統一[^\n]*\n    keep\.push\(t\(o\.pres \? "tr\.keep\.pres" : o\.book === "none" \? "tr\.keep\.ownFirst"/.test(trade);
   ok("V5-02", "啟動框「只碰 Blave 自己的部位」那句只在 self_ledger === true 時出現(原文)", startOwnLine);
   const V = { binance: { credentials: true, pair: true, order: true, account: true } };
-  const X = (self_ledger) => ({ venues: V, self_ledger, portfolio_configured: true,
-    reconciler: { stopped: { reason: "machine_restart", gated: true } }, last_reconcile: { actual: { BTCUSDT: { side: "long", size: 50 } } } });
-  ok("V5-02", "解除暫停框:舊回報(沒有 self_ledger)→ x1(帳上的部位會被平,照舊警告)", trReleaseKind(X(undefined)).kind === "x1" && trReleaseKind(X(1)).kind === "x1" && trReleaseKind(X("true")).kind === "x1");
-  ok("V5-02", "解除暫停框:新回報 self_ledger:true → x2(只講機器人的部位)", trReleaseKind(X(true)).kind === "x2");
+  // 解除暫停框(trReleaseKind)隨頁首〔解除暫停〕退場(Wei 12-15 裁示 8);同一條 self_ledger 判準留在解除綁定框(trUbPositions)
+  const trUbPositions = eval("(" + fnSrc(trade, "trUbPositions") + ")");
+  const X = (self_ledger) => ({ venues: V, self_ledger, last_reconcile: { ts: 1, ledger: { BTCUSDT: { side: "long", size: 10 } } },
+    account: { read_at: Date.now() / 1000, venues: { binance: { ok: true, positions: { BTCUSDT: { side: "long", size: 50 } } } } } });
+  ok("V5-02", "解除綁定框:舊回報(沒有 self_ledger)、1、\"true\" → 列帳上讀到的部位(會被平,照舊警告)", [undefined, 1, "true"].every((v) => trUbPositions(X(v), "binance").rows[0].v === 50));
+  ok("V5-02", "解除綁定框:新回報 self_ledger:true → 只列機器人帳本上的部位", trUbPositions(X(true), "binance").rows[0].v === 10);
   note("V5-02", "部位分頁的舊 lib 畫法(整個帳戶畫成要平)由 tests/check_shell_own_positions.js §4 釘住,這裡不重複");
 }
 
 /* ── V5-03 雲端舊 runtime(1.1.89)不在「啟動下單」時起對帳器 ── */
 {
-  const m = /const trRunStart = \(cmd\) => trRun\("running", cloud \? \[\(S\) => trSend\(S, cmd, \{\}\)\] : \[/.exec(trade);
-  ok("V5-03", "電腦版的雲端啟動只送 resume / resume_wait 一個指令(trade.js:" + lineOf(trade, /const trRunStart = /) + ")", !!m);
+  // 0.1.75 頁首簡化起啟動走 trSaveStart(框裡等 ack):雲端那步只送所選指令,restart_reconciler 只在 !cloud 那一行
+  const m = /res = cloud \? await trSend\(S, o\.cmd, \{\}\) : await trSend\(S, o\.cmd, \{\}, o\.how\);\n\s*if \(!cloud && res && res\.ok && !trHeldVenue\(res\) && S\.pending === mine && !trRecRunning\(S\.st\)\) res = await trSend\(S, "restart_reconciler", \{\}\);/.exec(trade);
+  const ss = trade.slice(trade.indexOf("async function trSaveStart("), trade.indexOf("\n}\n", trade.indexOf("async function trSaveStart(")));
+  ok("V5-03", "電腦版的雲端啟動只送 resume / resume_wait 一個指令(trade.js:" + lineOf(trade, /res = cloud \? await trSend\(S, o\.cmd/) + ");restart_reconciler 在 trSaveStart 只出現在 !cloud 那一行",
+    !!m && (ss.match(/"restart_reconciler"/g) || []).length === 1 && /go = \(cmd, how\) => \{ TR\.startAt = Date\.now\(\); return trSaveStart\(TR,/.test(trade));
   const shipped = /const CLOUD_SHIPPED = \[([^\]]+)\]/.exec(main);
   ok("V5-03", "主行程也不放行 restart_reconciler 上雲端(CLOUD_SHIPPED)", !!shipped && !/restart_reconciler/.test(shipped[1]));
   var TR = { st: { alive: true, report: null } };

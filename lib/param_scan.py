@@ -2,11 +2,12 @@
 Utilities for 2D parameter scanning and plateau detection.
 
 Usage:
-    from lib.param_scan import nice_grid, percentile_thresholds, scan_grid, find_plateau, on_edge, extend_axis, write_scan, plot_heatmap
+    from lib.param_scan import nice_grid, percentile_thresholds, scan_until_interior, write_scan, plot_heatmap
 
 Canonical scan flow: nice_grid / percentile_thresholds (axes anchored on the current
-constants) → scan_grid → find_plateau → (on_edge → extend_axis → scan_grid → find_plateau,
-once) → write_scan → plot_heatmap
+constants) → scan_until_interior (scan_grid → find_plateau, then on_edge → extend_axis →
+rescan until the plateau is interior or a stop is hit) → write_scan → plot_heatmap.
+scan_grid / find_plateau / on_edge / extend_axis stay public for hand-built loops.
 
 Grid size: every axis targets ~15 cells (GRID_N; ≈ 11–21 after nice-step rounding), i.e.
 100–400 combos — ≤ 10 s with a vectorized compute_signals (scan time is linear in
@@ -16,13 +17,16 @@ neighbourhood mean degenerates into a single cell when neighbours differ by nois
 """
 
 import json
+import math
 import os
 import time
 
 import numpy as np
-import matplotlib.pyplot as plt
-import matplotlib.ticker as mticker
-from matplotlib.patches import Rectangle
+
+try:
+    from lib.winreplace import atomic_replace
+except ImportError:  # half-updated workspace (lib/winreplace.py not landed): plain replace
+    atomic_replace = os.replace
 
 
 # api-side cap on each scan.json axis (api/openclaw/agent_strategies.py ingest) — a longer
@@ -35,8 +39,15 @@ SCAN_MAX_AXIS = 40
 # and turn the plateau's neighbourhood mean into a single-cell pick. 40 stays the hard cap.
 GRID_N = 15
 
-# Cells added on the edge side when the plateau lands on a grid border (one extension only).
+# Cells added on the edge side per extension when the plateau lands on a grid border.
 EDGE_EXTEND = 5
+
+# scan_until_interior stops extending after this many rounds (Wei 11-23: extend until interior).
+# 6 × 5 cells takes a 15-cell axis past the 40 cap, so the coarsened step has had its turn too.
+EDGE_MAX_EXTENSIONS = 6
+
+# Whole-scan time budget, first pass included: AGENTS.md › Iteration Brakes skips a scan over ~5 minutes.
+SCAN_BUDGET_S = 300
 
 
 def _nice_candidates(integer=False):
@@ -177,7 +188,7 @@ def percentile_thresholds(series, n_parts=17, current=None):
 
 def scan_grid(data, compute_signals_fn, row_vals, col_vals,
               row_param='entry_th', col_param='exit_th',
-              fee=0.0005, valid_fn=None, warmup=0, **_):
+              fee=None, valid_fn=None, warmup=0, skip=None, **_):
     """
     Run a 2D parameter scan and return a Sharpe grid.
     Supports both Type A (single-symbol) and Type C (portfolio) strategies —
@@ -196,12 +207,16 @@ def scan_grid(data, compute_signals_fn, row_vals, col_vals,
     col_vals          : iterable of col parameter values
     row_param         : kwarg name for row values (default 'entry_th')
     col_param         : kwarg name for col values (default 'exit_th')
-    fee               : per-side (one-way) fee rate, charged on every |Δw| (default 0.0005)
+    fee               : per-side (one-way) fee rate, charged on every |Δw| — required: fee=lib.costs.fee_of(s)
     valid_fn          : (row_val, col_val) → bool; skips invalid combos.
                         Type A threshold default: row > col (entry > exit).
                         Type C default: all combos valid (lambda r, c: True).
                         Pass explicitly to override.
-    warmup            : leading bars to skip from PnL (= longest rolling window)
+    warmup            : leading bars to skip from PnL (= the longest rolling window in the
+                        grid): int, or callable(row_vals, col_vals) → int when a window is
+                        an axis — same in scan_until_interior and run_walk_forward
+    skip              : set of _cell_key(row, col) left NaN without running them
+                        (scan_until_interior's already-scanned cells)
 
     Returns
     -------
@@ -209,6 +224,9 @@ def scan_grid(data, compute_signals_fn, row_vals, col_vals,
            combos that never traded — a do-nothing cell's Sharpe 0.0 would otherwise
            beat every losing cell and win the plateau in a bear period)
     """
+    if fee is None:
+        raise ValueError("fee is required: pass fee=lib.costs.fee_of(s) — the strategy's FEE, "
+                         "else its market default (references/trading-costs.md)")
     import warnings
     warnings.filterwarnings('ignore', category=FutureWarning)
     import pandas as pd
@@ -222,6 +240,7 @@ def scan_grid(data, compute_signals_fn, row_vals, col_vals,
 
     row_vals = list(row_vals)
     col_vals = list(col_vals)
+    warmup   = _warmup_bars(warmup, row_vals, col_vals)
     grid     = np.full((len(row_vals), len(col_vals)), np.nan)
 
     # an explicit valid_fn is checked BEFORE compute_signals — an invalid combo
@@ -230,10 +249,12 @@ def scan_grid(data, compute_signals_fn, row_vals, col_vals,
     # type (Type A: row > col; Type C: all valid). Cells are listed up front (valid_fn
     # called once per cell) so the progress total matches the cells actually run.
     cells    = [(i, rv, j, cv) for i, rv in enumerate(row_vals) for j, cv in enumerate(col_vals)
-                if valid_fn is None or valid_fn(rv, cv)]
+                if (valid_fn is None or valid_fn(rv, cv)) and not (skip and _cell_key(rv, cv) in skip)]
     # Progress lines (stdout, every 10 % of the cells) so a long scan shows an ETA in
     # its log and a call cut short by its timeout still shows where it got to.
     progress = Progress('scan', len(cells), 'cells')
+    if cells:
+        _check_kwargs(compute_signals_fn, row_param, col_param, ('row_param', 'col_param'), 'scan_grid')
 
     for i, rv, j, cv in cells:
         result = compute_signals_fn(data, **{row_param: rv, col_param: cv})
@@ -349,7 +370,8 @@ def on_edge(best_idx, shape):
     """
     Which grid borders the plateau cell sits on — a plateau on a border was only
     measured on a truncated neighbourhood and the real optimum may lie outside the
-    scanned range, so the axis is extended on that side and scanned once more.
+    scanned range, so the axis is extended on that side and scanned again
+    (scan_until_interior repeats this until the plateau is interior).
 
     Parameters
     ----------
@@ -380,13 +402,12 @@ def on_edge(best_idx, shape):
     return edges
 
 
-def extend_axis(vals, side, k=EDGE_EXTEND, floor=None, max_axis=SCAN_MAX_AXIS):
+def extend_axis(vals, side, k=EDGE_EXTEND, floor=None, max_axis=SCAN_MAX_AXIS, ceil=None):
     """
     Add k cells beyond one end of a nice_grid axis, at the axis's own step, so the
-    lattice (and the current cell on it) stays intact. Used ONCE after find_plateau
-    when on_edge says the plateau is on that border; the extended axis then goes
-    through scan_grid → find_plateau → write_scan again. Never extend twice — the
-    rescan counts as the same iteration under AGENTS.md › Iteration Brakes.
+    lattice (and the current cell on it) stays intact. One extension step of
+    scan_until_interior, which repeats it until the plateau is interior; the rescans
+    stay inside the same scan step under AGENTS.md › Iteration Brakes.
 
     Parameters
     ----------
@@ -398,6 +419,7 @@ def extend_axis(vals, side, k=EDGE_EXTEND, floor=None, max_axis=SCAN_MAX_AXIS):
     floor    : optional lower bound; cells below it are dropped (bar counts: floor=1,
                so a 'lo' extension never asks for a negative window)
     max_axis : api cap on the axis length
+    ceil     : optional upper bound; cells above it are dropped (a percentile 100, an RSI 100)
 
     Returns
     -------
@@ -421,7 +443,172 @@ def extend_axis(vals, side, k=EDGE_EXTEND, floor=None, max_axis=SCAN_MAX_AXIS):
     new = [int(round(v)) for v in new] if integer else [round(float(v), 10) for v in new]
     if floor is not None:
         new = [v for v in new if v >= floor]
+    if ceil is not None:
+        new = [v for v in new if v <= ceil]
     return new + vals if side == 'lo' else vals + new
+
+
+def _cell_key(row, col):
+    return (round(float(row), 10), round(float(col), 10))
+
+
+def _is_int_axis(vals):
+    return all(isinstance(v, (int, np.integer)) and not isinstance(v, (bool, np.bool_)) for v in vals)
+
+
+def _grow(vals, side, anchor, floor, ceil, k=EDGE_EXTEND, max_axis=SCAN_MAX_AXIS):
+    """One extension of one side. Room for k more cells → k cells at that end's step. No room
+    (40 cap) → the next nice step, anchored on `anchor` and k of the new steps past that end,
+    the way nice_grid coarsens rather than truncates. When the step would jump past floor /
+    ceil, the bound itself becomes the last cell, so a plateau is only called 'bound' once the
+    bound was scanned. Returns the old list when the side cannot grow."""
+    vals = list(vals)
+    integer = _is_int_axis(vals)
+    if (side == 'lo' and floor is not None and vals[0] <= floor) or \
+       (side == 'hi' and ceil is not None and vals[-1] >= ceil):
+        return vals
+    # the far end's own step: the other end may hold a bound cell off the lattice
+    step = vals[1] - vals[0] if side == 'lo' else vals[-1] - vals[-2]
+    if len(vals) + k <= max_axis:
+        new = [vals[0] - m * step for m in range(k, 0, -1)] if side == 'lo' else \
+              [vals[-1] + m * step for m in range(1, k + 1)]
+        new = [int(round(v)) for v in new] if integer else [round(float(v), 10) for v in new]
+        out = new + vals if side == 'lo' else vals + new
+    else:
+        step = _coarser(float(step), integer)
+        lo, hi = (vals[0] - k * step, vals[-1]) if side == 'lo' else (vals[0], vals[-1] + k * step)
+        out = nice_grid(lo, hi, current=anchor, integer=integer, step=step, max_axis=max_axis)
+    out = [v for v in out if (floor is None or v >= floor) and (ceil is None or v <= ceil)]
+    if len(out) < 2:
+        return vals
+    if side == 'lo' and floor is not None and out[0] > floor and len(out) < max_axis:
+        out = [int(math.ceil(floor)) if integer else round(float(floor), 10)] + out
+    if side == 'hi' and ceil is not None and out[-1] < ceil and len(out) < max_axis:
+        out = out + [int(math.floor(ceil)) if integer else round(float(ceil), 10)]
+    grew = out[0] < vals[0] if side == 'lo' else out[-1] > vals[-1]
+    return out if grew else vals
+
+
+def _budget_s(max_seconds, started):
+    """max_seconds, cut to the agent turn's iteration deadline when lib/iterate has one."""
+    try:
+        from lib.iterate import turn
+        t = turn() or {}
+    except Exception:
+        t = {}
+    if t.get("deadline"):
+        return min(max_seconds, max(t["deadline"] - started, 0))
+    return max_seconds
+
+
+def scan_until_interior(data, compute_signals_fn, row_vals, col_vals, current=None,
+                        row_floor=None, row_ceil=None, col_floor=None, col_ceil=None,
+                        max_extensions=EDGE_MAX_EXTENSIONS, max_seconds=SCAN_BUDGET_S,
+                        window=1, warmup=0, **scan_kw):
+    """
+    The scan step in one call: scan_grid → find_plateau, and while the plateau sits on a
+    grid border, extend that side (EDGE_EXTEND cells, same step; an axis at the 40 cap is
+    coarsened to the next nice step instead), rescan and find the plateau again. Cells
+    already scanned are not run again. All of it is one scan step under AGENTS.md ›
+    Iteration Brakes.
+
+    Stops (the first that holds):
+      'interior'   the plateau is off every border → adopt it
+      'bound'      every border it sits on is row_/col_floor or ceil itself, already scanned
+                   (bar count 1, a percentile 100); a step that would jump past the bound
+                   adds the bound as the last cell first
+      'extensions' max_extensions (EDGE_MAX_EXTENSIONS = 6) extensions done
+      'time'       the next rescan's estimate (seconds per cell so far × new cells) would end
+                   past max_seconds (SCAN_BUDGET_S = 300, first pass included; cut to the
+                   turn's iteration deadline when there is one)
+    Anything but 'interior' leaves the plateau on a border: do not adopt it on your own.
+
+    Parameters
+    ----------
+    data, compute_signals_fn, row_vals, col_vals : as scan_grid (start axes from
+               nice_grid / percentile_thresholds)
+    current  : (row, col) the strategy file holds — anchors a coarsened axis so the
+               current cell stays on it; None → the plateau's value on that axis
+    row_floor, row_ceil, col_floor, col_ceil : physical bounds per axis (bar counts:
+               floor=1; a window that must exceed 1: floor=2; a percentile: 0 / 100)
+    max_extensions, max_seconds : the stops above
+    window   : find_plateau neighbourhood radius
+    warmup   : int, or callable(row_vals, col_vals) → int when it follows the axes (the
+               longest window grows with the axis); a changed warmup rescans every cell
+    **scan_kw: row_param, col_param, fee (required), valid_fn → scan_grid
+
+    Returns
+    -------
+    dict: grid, row_vals, col_vals, nbr_mean, best_idx, best_row, best_col, best_sharpe
+          (the last full grid — write_scan it), edges (on_edge of the last plateau; [] when
+          interior), interior, stop, extensions, evaluated (combos with a Sharpe across every
+          pass — pass it to write_scan(evaluated=…)), seconds, path (per pass: best_row,
+          best_col, best_sharpe, edges, shape)
+    """
+    started = time.time()
+    budget = _budget_s(max_seconds, started)
+    rows, cols = list(row_vals), list(col_vals)
+    bounds = {0: (row_floor, row_ceil), 1: (col_floor, col_ceil)}
+    valid_fn = scan_kw.get('valid_fn')
+    cache, seen = {}, set()
+    cache_warmup = None
+    scan_s, cells_run = 0.0, 0
+    extensions, path = 0, []
+    while True:
+        w = _warmup_bars(warmup, rows, cols)
+        if w != cache_warmup:
+            cache, cache_warmup = {}, w
+        todo = [(r, c) for r in rows for c in cols
+                if _cell_key(r, c) not in cache and (valid_fn is None or valid_fn(r, c))]
+        t1 = time.time()
+        part = scan_grid(data, compute_signals_fn, rows, cols, warmup=w, skip=set(cache), **scan_kw)
+        scan_s += time.time() - t1
+        cells_run += len(todo)
+        grid = np.full((len(rows), len(cols)), np.nan)
+        for i, r in enumerate(rows):
+            for j, c in enumerate(cols):
+                key = _cell_key(r, c)
+                if key not in cache:
+                    cache[key] = part[i, j]
+                grid[i, j] = cache[key]
+                if np.isfinite(grid[i, j]):
+                    seen.add(key)
+        best_idx, nbr_mean, best_row, best_col, best_sharpe = find_plateau(grid, rows, cols, window)
+        edges = on_edge(best_idx, grid.shape)
+        path.append({'best_row': best_row, 'best_col': best_col, 'best_sharpe': round(best_sharpe, 4),
+                     'edges': edges, 'shape': grid.shape})
+        if not edges:
+            stop = 'interior'
+            break
+        if extensions >= max_extensions:
+            stop = 'extensions'
+            break
+        new = {0: rows, 1: cols}
+        for axis, side in edges:
+            anchor = current[axis] if current is not None else (best_row, best_col)[axis]
+            new[axis] = _grow(new[axis], side, anchor, *bounds[axis])
+        if new[0] == rows and new[1] == cols:
+            stop = 'bound'
+            break
+        w_next = _warmup_bars(warmup, new[0], new[1]) if callable(warmup) else w
+        pending = sum(1 for r in new[0] for c in new[1]
+                      if (w_next != w or _cell_key(r, c) not in cache) and (valid_fn is None or valid_fn(r, c)))
+        if time.time() - started + scan_s / max(cells_run, 1) * pending > budget:
+            stop = 'time'
+            break
+        rows, cols = new[0], new[1]
+        extensions += 1
+    out = {'grid': grid, 'row_vals': rows, 'col_vals': cols, 'nbr_mean': nbr_mean, 'best_idx': best_idx,
+           'best_row': best_row, 'best_col': best_col, 'best_sharpe': best_sharpe, 'edges': edges,
+           'interior': not edges, 'stop': stop, 'extensions': extensions, 'evaluated': len(seen),
+           'seconds': round(time.time() - started, 1), 'path': path}
+    names = (scan_kw.get('row_param', 'entry_th'), scan_kw.get('col_param', 'exit_th'))
+    where = "interior" if not edges else "still on the " + ", ".join(
+        f"{names[a]} {s} border" for a, s in edges) + f" (stop: {stop})"
+    print(f"Scan: {extensions} extension(s), plateau {names[0]}={best_row}, {names[1]}={best_col} "
+          f"nbr Sharpe={best_sharpe:.2f}, {where}; grid {len(rows)}×{len(cols)}; "
+          f"parameter sets evaluated in this scan: {len(seen)}; {out['seconds']}s")
+    return out
 
 
 def _grid_json(a):
@@ -448,8 +635,95 @@ def _finite_numbers(x, what):
         raise ValueError(f"write_scan: {what} must be finite numbers, got {items}")
 
 
+def _check_kwargs(fn, row_kw, col_kw, names, who):
+    """Raise ValueError before the first cell when fn cannot take row_kw= / col_kw= — Python's own
+    TypeError ("unexpected keyword argument") never says which argument of `who` set the name.
+    `names` are that function's arguments holding them ('row_param', 'col_param' for scan_grid).
+    A signature inspect cannot read, or a **kwargs, passes."""
+    import inspect
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return
+    ps = sig.parameters.values()
+    if any(p.kind is p.VAR_KEYWORD for p in ps):
+        return
+    takes = {p.name for p in ps if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
+    missing = [k for k in (row_kw, col_kw) if k not in takes]
+    if not missing:
+        return
+    raise ValueError(
+        f"{who}: compute_signals_fn{sig} has no argument {', '.join(map(repr, missing))} — each cell is "
+        f"called as compute_signals_fn(data, {row_kw}=<row value>, {col_kw}=<col value>), the names "
+        f"coming from {names[0]} / {names[1]}. Either set {names[0]} / {names[1]} to the function's own "
+        f"argument names, or wrap it so those names reach the strategy, e.g. "
+        f"lambda df, {row_kw}, {col_kw}: s.compute_signals(df, <its name>={row_kw}, <its name>={col_kw})")
+
+
+def _warmup_bars(warmup, row_vals, col_vals):
+    """warmup (int, or callable(row_vals, col_vals) → int) → bars to skip, the same for
+    scan_grid, scan_until_interior and run_walk_forward. warmup=None → 0 (as lib/runner);
+    a fractional bar count rounds up; a negative, bool or non-number raises, as does a
+    function returning None (a missing return) — a negative slice would price only the
+    last few bars and still look like a result."""
+    if warmup is None:
+        return 0
+    got = warmup(row_vals, col_vals) if callable(warmup) else warmup
+    if (not isinstance(got, (bool, np.bool_)) and isinstance(got, (int, float, np.integer, np.floating))
+            and np.isfinite(got) and got >= 0):
+        return int(math.ceil(got))
+    shown = f"{warmup!r} returned {got!r}" if callable(warmup) else repr(got)
+    raise ValueError(f"warmup must be a bar count ≥ 0 (int) or a function (row_vals, col_vals) → "
+                     f"that count; got {shown}")
+
+
+_IMPORTED_AT = time.time()  # stand-in for "when this run started": scan scripts import this first
+_TMP_STALE_S = 3600
+
+
+def _strategy_code_hash(output_dir):
+    """code_hash of <output_dir>/strategy.py, or None when there is no such file."""
+    from lib.strategy import code_hash
+    try:
+        with open(os.path.join(str(output_dir), 'strategy.py'), 'rb') as f:
+            return code_hash(f.read())
+    except OSError:
+        return None
+
+
+def _scan_code_hash(output_dir):
+    """The hash scan.json carries. strategy.py changing after this process started means the
+    grid came from older code, so nothing is written: another turn may have edited or restored
+    the file, and a late scan.json would read as the conclusion for the new code."""
+    try:
+        changed = os.path.getmtime(os.path.join(str(output_dir), 'strategy.py')) > _IMPORTED_AT
+    except OSError:
+        return None
+    if changed:
+        raise SystemExit(f"❌ Scan discarded: {output_dir}/strategy.py changed while it ran; "
+                         "nothing was written. Re-run it.")
+    return _strategy_code_hash(output_dir)
+
+
+def _clear_stale_tmp(path):
+    """A process killed mid-write (Stop kills after 5s) leaves <path>.<pid>.tmp behind for good."""
+    folder, base = os.path.split(path)
+    try:
+        names = os.listdir(folder or '.')
+    except OSError:
+        return
+    for n in names:
+        if n.startswith(base + '.') and n.endswith('.tmp'):
+            p = os.path.join(folder, n)
+            try:
+                if time.time() - os.path.getmtime(p) > _TMP_STALE_S:
+                    os.remove(p)
+            except OSError:
+                pass
+
+
 def write_scan(grid, row_vals, col_vals, nbr_mean, best_idx, output_dir,
-               row_param, col_param, fee, start, end, current=None, window=1):
+               row_param, col_param, fee, start, end, current=None, window=1, evaluated=None):
     """
     Write the scan result to `strategies/<name>/scan.json` — the web workspace's
     穩健參數 (robust parameters) tab reads this file. **Call it after every
@@ -469,7 +743,7 @@ def write_scan(grid, row_vals, col_vals, nbr_mean, best_idx, output_dir,
                  (the web builds "把 ENTRY_TH 改成 …" prompts from it — use the
                  module constant name, not the compute_signals kwarg)
     col_param  : the strategy constant name swept along cols, e.g. 'EXIT_TH'
-    fee        : per-side (one-way) fee rate used for the scan (s.FEE)
+    fee        : per-side (one-way) fee rate used for the scan (fee_of(s))
     start, end : scan data range as 'YYYY-MM-DD' strings (end = df.index[-1] date;
                  pass None if unknown)
     current    : (row_val, col_val) — the constants the strategy file holds RIGHT
@@ -477,6 +751,8 @@ def write_scan(grid, row_vals, col_vals, nbr_mean, best_idx, output_dir,
                  np.isclose; off-grid values keep their vals with i/j = null.
                  None → written as null.
     window     : neighbourhood radius passed to find_plateau (default 1)
+    evaluated  : scan_until_interior's `evaluated` — combos scanned across every extension,
+                 counted toward params_evaluated instead of this grid's cells (never fewer)
 
     Returns
     -------
@@ -535,6 +811,9 @@ def write_scan(grid, row_vals, col_vals, nbr_mean, best_idx, output_dir,
         'fee': float(fee), 'start': start, 'end': end, 'window': int(window),
         'generated_at': int(time.time()),
     }
+    code_hash = _scan_code_hash(output_dir)
+    if code_hash:
+        doc['code_hash'] = code_hash
     if current is not None:
         rv, cv = current  # exactly two values — (row_val, col_val); vals is always length 2
         i, j = _locate(rv, row_list), _locate(cv, col_list)
@@ -547,11 +826,13 @@ def write_scan(grid, row_vals, col_vals, nbr_mean, best_idx, output_dir,
     # Atomic (same pattern as lib/report.py): the uploader may read mid-write, and a
     # half-written scan.json would break the web tab until the next scan. allow_nan=False
     # so a NaN that slipped past _grid_json fails here with a stack trace, not in the api.
-    tmp = path + '.tmp'
+    # Per-process tmp: two turns can write the same strategy's result at once.
+    _clear_stale_tmp(path)
+    tmp = f'{path}.{os.getpid()}.tmp'
     try:
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(doc, f, ensure_ascii=False, allow_nan=False)
-        os.replace(tmp, path)
+        atomic_replace(tmp, path)
     except Exception:
         try:
             os.remove(tmp)
@@ -561,6 +842,13 @@ def write_scan(grid, row_vals, col_vals, nbr_mean, best_idx, output_dir,
     print(f"Scan written: {path}  (peak {row_param}={row_list[pi]}, {col_param}={col_list[pj]} "
           f"Sharpe={grid[pi, pj]:.2f}; plateau {row_param}={row_list[bi]}, {col_param}={col_list[bj]} "
           f"nbr Sharpe={nbr_mean[bi, bj]:.2f})")
+    try:   # parameter sets evaluated, cumulative per strategy (auto-iterate ruling S3); old workspace: none
+        from lib.iterate import note_params
+        cells = int(np.count_nonzero(~np.isnan(grid)))
+        note_params(os.path.basename(os.path.normpath(str(output_dir))),
+                    max(cells, int(evaluated)) if isinstance(evaluated, (int, np.integer)) else cells)
+    except ImportError:
+        pass
     return path
 
 
@@ -596,6 +884,8 @@ def plot_heatmap(
     -------
     output_path
     """
+    plt = _pyplot()
+    from matplotlib.patches import Rectangle
     if output_path is None:
         raise ValueError(
             "plot_heatmap() requires output_path — "
@@ -603,8 +893,12 @@ def plot_heatmap(
         )
     n_rows, n_cols = len(row_vals), len(col_vals)
     bi, bj         = best_idx
+    # One-cell second axis ('_' + [0], references/lib.md › Parameter scan workflow): the column
+    # is a placeholder, so no x ticks / xlabel, the title names only the real parameter and the
+    # figure stays one-column narrow (the 參數掃描 tab draws the same single column).
+    single = n_cols == 1 and col_label == "_"
 
-    fig, ax = plt.subplots(figsize=(max(8, n_cols * 1.2), max(6, n_rows * 1.0)))
+    fig, ax = plt.subplots(figsize=(4 if single else max(8, n_cols * 1.2), max(6, n_rows * 1.0)))
 
     from matplotlib.colors import TwoSlopeNorm
     masked = np.ma.masked_invalid(grid)
@@ -616,9 +910,12 @@ def plot_heatmap(
                        origin="upper", norm=norm)
     plt.colorbar(im, ax=ax, label="Sharpe")
 
-    ax.set_xticks(range(n_cols)); ax.set_xticklabels([str(v) for v in col_vals], fontsize=8)
+    if single:
+        ax.set_xticks([])
+    else:
+        ax.set_xticks(range(n_cols)); ax.set_xticklabels([str(v) for v in col_vals], fontsize=8)
+        ax.set_xlabel(col_label, fontsize=9)
     ax.set_yticks(range(n_rows)); ax.set_yticklabels([str(v) for v in row_vals], fontsize=8)
-    ax.set_xlabel(col_label, fontsize=9)
     ax.set_ylabel(row_label, fontsize=9)
 
     for i in range(n_rows):
@@ -630,8 +927,9 @@ def plot_heatmap(
     ax.add_patch(Rectangle((bj - 0.5, bi - 0.5), 1, 1,
                             linewidth=2.5, edgecolor="white", facecolor="none"))
     ax.set_title(
-        f"{title} — plateau: {row_label}={row_vals[bi]}, {col_label}={col_vals[bj]} "
-        f"(Sharpe={grid[bi, bj]:.2f})",
+        f"{title} — plateau: {row_label}={row_vals[bi]}"
+        + ("" if single else f", {col_label}={col_vals[bj]}")
+        + f" (Sharpe={grid[bi, bj]:.2f})",
         fontsize=10,
     )
 
@@ -653,3 +951,19 @@ def plot_heatmap(
             print(f"Error: heatmap saved but Telegram send failed: {e}")
 
     return output_path
+
+
+def _pyplot():
+    try:
+        from lib.analysis import _plt
+    except ImportError:  # half-updated workspace: the old lib/analysis.py set Agg + fonts on import
+        import matplotlib.pyplot as plt
+        return plt
+    return _plt()
+
+
+def __getattr__(name):
+    # `from lib.param_scan import plt` (a module attribute until the import went lazy) keeps working
+    if name == 'plt':
+        return _pyplot()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

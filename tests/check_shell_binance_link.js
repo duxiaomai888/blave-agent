@@ -26,15 +26,16 @@ function world(init) {
   t("IPv6 → 不採用(Binance 白名單只收 IPv4)", BL.pickIp({ status: 200, body: { ip: "2001:db8::1", family: 6 } }) === null);
   t("family 說 4 但字串不是 IPv4、或 family 缺席 → 不採用", BL.pickIp({ status: 200, body: { ip: "2001:db8::1", family: 4 } }) === null && BL.pickIp({ status: 200, body: { ip: "203.0.113.7" } }) === null
     && BL.pickIp({ status: 200, body: { ip: "999.1.1.1", family: 4 } }) === null && BL.pickIp({ status: 200, body: { ip: "1.2.3.4<script>", family: 4 } }) === null);
-  t("401 / 503 / 連不上 / 沒登入(null) → null,不丟例外", BL.pickIp({ status: 401, body: {} }) === null && BL.pickIp({ status: 503, body: { error_code: "IP_UNAVAILABLE" } }) === null && BL.pickIp(null) === null);
+  t("401 / 503 / 連不上 / 空回應(null) → null,不丟例外", BL.pickIp({ status: 401, body: {} }) === null && BL.pickIp({ status: 503, body: { error_code: "IP_UNAVAILABLE" } }) === null && BL.pickIp(null) === null);
   { const w = world({ ipRes: { status: 200, body: { ip: "2001:db8::1", family: 6 } } }); t("link.ip():只有 IPv6 → null", (await w.link.ip()) === null);
-    w.ipRes = "throw"; t("link.ip():連不上 → null", (await w.link.ip()) === null); }
+    w.ipRes = "throw"; t("link.ip():連不上 → null", (await w.link.ip()) === null);
+    w.ipRes = { status: 401, body: { error: "unauthorized", error_code: "INVALID_CREDENTIALS" } }; t("link.ip():舊版 api 沒 token 回 401 → null(畫面照查不到)", (await w.link.ip()) === null); }
 
   // ── 連接:查過才存 ──
   { const w = world({ http: perm({ enableWithdrawals: true }) }); const r = await w.link.connect(K, S);
-    t("提領權限開著 → WITHDRAW_ENABLED,不存(Wei 2026-09-25 拍板):沒交給 daemon、沒寫 state", r.ok === false && r.code === "WITHDRAW_ENABLED" && w.sent.length === 0 && w.saved === null); }
+    t("提領權限開著照樣存(Wei 2026-10-15):一整對交給 daemon、state 記下好的結果", r.ok === true && r.code === "OK" && w.sent.length === 1 && w.saved && w.saved.prev.ok === true); }
   for (const [name, http, code] of [["交易權限沒開", perm({ enableSpotAndMarginTrading: false, enableFutures: false, ipRestrict: false }), "TRADING_DISABLED"],
-    ["提領開著且交易沒開", perm({ enableWithdrawals: true, enableSpotAndMarginTrading: false, enableFutures: false }), "WITHDRAW_ENABLED"],
+    ["提領開著且交易沒開", perm({ enableWithdrawals: true, enableSpotAndMarginTrading: false, enableFutures: false }), "TRADING_DISABLED"],
     ["-2015", { status: 401, body: { code: -2015 } }, "IP_OR_KEY"], ["-1022", { status: 400, body: { code: -1022 } }, "BAD_SECRET"], ["-1021", { status: 400, body: { code: -1021 } }, "CLOCK"],
     ["200 但看不懂", { status: 200, body: {} }, "UNKNOWN"], ["連不上", "throw", "NETWORK"]]) {
     const w = world({ http }); const r = await w.link.connect(K, S);
@@ -73,7 +74,7 @@ function world(init) {
     w.http = perm(); await w.link.recheck();
     t("用戶修好了(白名單改成新 IP)→ verdict 清掉、基準 IP 換成新的", w.link.state().verdict === null && w.saved.ipThen === "198.51.100.9");
     w.http = perm({ enableWithdrawals: true }); await w.link.recheck(); w.now += BL.CONFIRM_MS; await w.link.recheck();
-    t("重查時提領開著 → 無 verdict、無通知、畫面狀態照舊是好的(只在連接當下擋;Wei:已綁的不管)", w.notes.length === 1 && w.link.state().verdict === null && w.link.state().last.ok === true && w.saved.verdict === null && w.saved.prev.ok === true); }
+    t("重查時提領開著 → 無 verdict、無通知、畫面狀態照舊是好的(提領不檢查)", w.notes.length === 1 && w.link.state().verdict === null && w.link.state().last.ok === true && w.saved.verdict === null && w.saved.prev.ok === true); }
   { const w = world(); await w.link.connect(K, S); w.http = perm({ enableSpotAndMarginTrading: false, enableFutures: false });
     await w.link.recheck(); w.now += BL.CONFIRM_MS; await w.link.recheck();
     t("交易權限沒了 → TRADING_LOST(P2)", w.notes.length === 1 && w.notes[0].reason === "TRADING_LOST" && w.notes[0].level === "P2");
@@ -135,12 +136,23 @@ function world(init) {
   t("我方頁面:參數不是物件 → 拒絕", (await handlers["binance-connect"]({}, "x")).code === "NOT_ALLOWED" && (await handlers["binance-connect"]({}, [K, S])).code === "NOT_ALLOWED" && calls.length === 0);
   await handlers["binance-connect"]({}, { apiKey: K, secret: S, trusted: true }); await handlers["binance-recheck"]({});
   t("我方頁面:connect 只把兩個字串交下去;用戶按的重查是 manual", calls[0].length === 3 && calls[0][1] === K && calls[0][2] === S && calls[1][1] === true);
-  t("main.js:Binance 金鑰只經 trusted 那條路送;renderer 的 trade-send 不帶第三個參數", /send\("credentials", \{ env \}, \{ trusted: true \}\)/.test(mainSrc) && (mainSrc.match(/trusted: true/g) || []).length === 2
+  t("main.js:Binance 金鑰只經 trusted 那條路送;renderer 的 trade-send 不帶第三個參數", /send\("credentials", \{ env \}, \{ trusted: true \}\)/.test(mainSrc) && (mainSrc.match(/trusted: true/g) || []).length === 3
+    // 第三處是拉回這台電腦(shell/transfer.js down):指令寫死 strategy_import,帶不了金鑰
+    && /daemonSend: \(args\) => tradeHost\(\)\.send\("strategy_import", args, \{ trusted: true, timeoutMs: 60000 \}\)/.test(mainSrc)
     // 另一處是設定 › Agent 規則(agentrules.js):只送得出 preferences_set / reply_lang_set,帶不了金鑰
     && /writeLocal: \(cmd, args\) => \(RULES_CMDS\.has\(cmd\) \? tradeHost\(\)\.send\(cmd, args, \{ trusted: true \}\) :/.test(mainSrc)
     && /const RULES_CMDS = new Set\(\["preferences_set", "reply_lang_set"\]\);/.test(mainSrc)
     && /const out = tradeHost\(\)\.send\(cmd, args && typeof args === "object" \? args : \{\}\);/.test(mainSrc));
-  t("main.js:my_ip 強制走 IPv4", /my_ip`, \{ token: tok \}, \{ family: 4 \}\)/.test(mainSrc));
+  { const src = /myIp: (\(\) => [^\n]*),\n/.exec(mainSrc)[1], posted = [];
+    const fakePost = (url, body, extra) => { posted.push({ url, body, extra }); return Promise.resolve({ status: 200, body: { ip: "203.0.113.7", family: 4 } }); };
+    const myIp = (tok) => new Function("loadToken", "postJSON", "API_BASE", `return ${src}`)(() => tok, fakePost, "https://api.test")();
+    const res = await myIp(null);
+    t("main.js:沒登入 Blave 也打 my_ip,不帶 token 欄位,強制走 IPv4", posted.length === 1 && posted[0].url === "https://api.test/oauth/desktop/my_ip" && JSON.stringify(posted[0].body) === "{}" && posted[0].extra.family === 4 && BL.pickIp(res) === "203.0.113.7");
+    await myIp("acct-revoked");
+    t("main.js:Keychain 留著 token(可能已失效)也不帶,免得 401 被說成連線問題", posted.length === 2 && JSON.stringify(posted[1].body) === "{}" && posted[1].extra.family === 4); }
+  { const STR = new Function(fs.readFileSync(path.join(__dirname, "..", "shell", "renderer", "strings.js"), "utf8") + "\nreturn STRINGS;")(), zh = STR.zh["cx.ip.fail"], en = STR.en["cx.ip.fail"];
+    t("查不到 IP 的說明不再提登入,留 IPv6 與連線兩個原因", !/登入/.test(zh) && !/sign/i.test(en) && /IPv6/.test(zh) && /IPv6/.test(en) && /連線/.test(zh) && /connection/i.test(en));
+    t("查不到 IP 的說明每句 ≤25 字", zh.split(/[。！？]/).every((s) => s.length <= 25)); }
   t("main.js:通知真的交給系統才回 true;字沒到 / 不支援 → false;重查的通知全是 P2,不亮 Dock 紅點", /isSupported\(\)\) return false;/.test(mainSrc) && !/v\.level === "P1"/.test(mainSrc) && /n\.show\(\);\n[^\n]*\n  return true;/.test(mainSrc));
   // 列舉:VERDICT_LEVEL 的每個 reason 都對得到一組字(標題 + 內文)、字的 key 在 tmLabels 預設表上、renderer 交字那段也交了——
   // 對不到的 reason binanceNotify 回 false,binance_link 會每 5 分鐘重試到永遠
@@ -156,8 +168,8 @@ function world(init) {
   t("打包清單有 binance_link.js 與 binance_check.js(稽核 R11:缺檔 = 發佈版連不了,或檢查靜默不跑)", /"binance_link\.js"/.test(filesLine) && /"binance_check\.js"/.test(filesLine));
   t("binance_link 載入檢查模組沒有 try/catch 退路(缺檔要整個炸掉,不能變成不檢查)", /^const BC = require\("\.\/binance_check"\);$/m.test(fs.readFileSync(path.join(__dirname, "..", "shell", "binance_link.js"), "utf8")));
   const daemonPy = fs.readFileSync(path.join(__dirname, "..", "runtime", "local_daemon.py"), "utf8"), clPy = fs.readFileSync(path.join(__dirname, "..", "runtime", "command_listener.py"), "utf8");
-  t("runtime:真實交易所(Binance + OKX / BingX / Gate.io / Bybit + 統一,統一另有 cert 步那道閘)只在 daemon 行程裡打開;聊天綁定那條路(command_listener 的預設)仍然只有模擬交易",
-    /cl\.LOCAL_OPEN_VENUES = frozenset\(cl\.LOCAL_OPEN_VENUES\s*\|\s*\{"BINANCE", "OKX", "BINGX", "GATEIO", "BYBIT", "PRESIDENT"\}\)/.test(daemonPy) && /^LOCAL_OPEN_VENUES = frozenset\(\{"PAPER"\}\)$/m.test(clPy));
+  t("runtime:真實交易所(Binance + OKX / BingX / Gate.io / Bybit / StockCoin + 統一 + 群益,統一另有 cert 步、群益另有 bind 步那道閘;Bitget 另看 venue_traits 閘門、永豐看 futures 閘門)只在 daemon 行程裡打開;聊天綁定那條路(command_listener 的預設)仍然只有模擬交易",
+    /cl\.LOCAL_OPEN_VENUES = frozenset\(cl\.LOCAL_OPEN_VENUES\s*\|\s*\{"BINANCE", "OKX", "BINGX", "GATEIO", "BYBIT", "STOCKCOIN", "PRESIDENT", "CAPITAL"\}\s*\|\s*\(\{"BITGET"\} if cl\.venue_traits\.verified_modes\("bitget"\) else set\(\)\)\n[^\n]*\n\s*\|\s*\(\{"SINOPAC"\} if "futures" in cl\.venue_traits\.verified_modes\(cl\.venue_traits\.SINOPAC\)\n\s*else set\(\)\)\)/.test(daemonPy) && /^LOCAL_OPEN_VENUES = frozenset\(\{"PAPER"\}\)$/m.test(clPy));
 
   console.log(red ? `\n${red} 個失敗` : "\n全部通過"); process.exit(red ? 1 : 0);
 })();

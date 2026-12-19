@@ -74,9 +74,10 @@ t("#36 下載檔用 mv 不用 cp;流程結束 tmp/ 不留下載檔",
 # 10-04 Windows 測試機:Codex 看到 #101 檔頭「RSI + Bollinger Bands」與 rsi_bb_reversal,判定跟「BTC 通道動能共振」不符而拒裝
 names = [l for l in mk.splitlines() if l.startswith("**Listing name vs code.**")]
 desktop = section(mk, "## Desktop-downloaded picks")
-t("#101 名稱不符:DISPLAY_NAME/SYMBOL/INTERVAL/方向一致就照裝、檔頭與 STRATEGY_NAME 不同不停、回覆提一句;標的/週期/方向不符照樣問",
-  len(names) == 1 and "`DISPLAY_NAME`, `SYMBOL`, `INTERVAL` and long/short side match" in names[0]
-  and "is not a reason to stop" in names[0] and "one sentence in the reply" in names[0]
+t("#101 名稱不符:SYMBOL/INTERVAL/方向一致就照裝、檔頭／STRATEGY_NAME／DISPLAY_NAME(含換語言)不同不停也不改名、回覆提一句;標的/週期/方向不符照樣問",
+  len(names) == 1 and "`SYMBOL`, `INTERVAL` and long/short side match" in names[0]
+  and "a name in another language or worded differently from the pick title is not a mismatch, and you do not rename it" in names[0]
+  and "`STRATEGY_NAME` or `DISPLAY_NAME` is not a reason to stop" in names[0] and "one sentence in the reply" in names[0]
   and "does not match, stop before moving it into `strategies/` (step 7) and ask the user" in names[0])
 t("#101 名稱不符:電腦版下載那一節明確套用這條", "*Listing name vs code* above applies." in desktop)
 
@@ -92,7 +93,7 @@ t("#67 #68 Type B 的檔頭", len(type_b) == 1 and "`# Type:     B (…)` as its
 
 live = section(read("references", "strategy-code.md"), "## Editing a live strategy")
 t("#99 另建的策略:不用版本字命名、用差異命名,例子在;從版本分岔的 {name}_v{n} 是唯一例外",
-  "never with a version word" in live and "`_v2`" in live and "`supertrend_sol_atr5`" in live
+  "never with a version word" in live and "`_v2`" in live and "`btc_sma_cross_fast20`" in live
   and "`{name}_v{n}` says which version the code came from" in live)
 
 tpl = [l for l in agents.splitlines() if l.startswith("- **A request that names a template")]
@@ -112,22 +113,24 @@ t("研究腳本留在 tmp/research/、做成報告時沿用不重做",
   and """`python3 -c "import glob,os; fs=sorted(glob.glob('tmp/research/*.py'), key=os.path.getmtime, reverse=True); [os.remove(f) for f in fs[20:]]"`""" in section(read("references", "reports.md"), "### Research scripts"))
 
 # 第五批
-t("#133 台股免費路徑的估時:AGENTS.md 是一句獨立的指示(先估、先講、超過 25 分鐘先提短期間),範例策略的檔頭也寫了(agent 抄的就是範例)",
-  "**Desktop Taiwan backtest: say the wait first**" in agents and "`fetch_twstock_price[_adj]` costs ~36 s per uncached listed stock-year, `*_batch` minutes" in agents
+t("#133 台股免費路徑的估時:AGENTS.md 是一句獨立的指示(CDN 優先只要幾秒、退到交易所路徑才 ~36 秒／檔年,超過 25 分鐘先提短期間),範例策略的檔頭也寫了(agent 抄的就是範例)",
+  "**Desktop Taiwan backtest: say a long wait first**" in agents and "from the Blave CDN (the default) a cold stock takes seconds" in agents
+  and "only when a ⚠️ line says the exchange path served it does `fetch_twstock_price[_adj]` cost ~36 s per uncached listed stock-year" in agents
   and all("# Data wait:" in read("examples", n, "strategy.py").split("import sys")[0] and "tell the user before running" in read("examples", n, "strategy.py")
           for n in ("twstock_momentum", "tw100_foreign_zscore"))
-  and "~36 s per stock-year of the per-stock free fetchers" in read("examples", "tw100_foreign_zscore", "strategy.py"))
-t("I 改參數時,DESCRIPTION 與檔頭裡寫到的同一個數字一起改(策略頁的副標是 DESCRIPTION)",
-  "Changing a parameter also changes every place the file states that number: `DESCRIPTION` and the header comment" in agents
+  and "~36 s per stock-year of the exchange-path fallback" in read("examples", "tw100_foreign_zscore", "strategy.py")
+  and "Blave CDN first — over 40 ids it reads the whole-market year files" in read("examples", "twstock_momentum", "strategy.py"))
+t("I 改參數時,DESCRIPTION、LOGIC 與檔頭裡寫到的同一個數字一起改(策略頁的副標是 DESCRIPTION、展開的策略邏輯是 LOGIC)",
+  "Changing a parameter also changes every place the file states that number: `DESCRIPTION`, `LOGIC` and the header comment" in agents
   and "**Keep the words true to the code.**" in read("references", "strategy-code.md"))
 t("C 內建瀏覽器關著 = 不上網:AGENTS.md 不再叫 agent 退回引擎自己的搜尋", "else the engine's own web search" not in agents and "browser switched off = no web" in agents)
 t("B 資料費時價 2 TWD(不是 3);月價不拿它乘 720", "**2 TWD per UTC clock hour" in read("references", "billing.md") and "Never multiply the 2 TWD data fee" in read("references", "billing.md")
   and not re.search(r"(?<!\()3 TWD(?! at the time)", read("references", "billing.md")))
 
 dep = read("references", "deployment.md")
-t("L 只做被要求的那一件:確認的問題要列出會裝的每一樣(含健康檢查);發現缺什麼只講不做;從電腦版操作雲端主機也要先確認",
+t("L 只做被要求的那一件:確認的問題要列出會裝的每一樣;健康檢查不裝(Wei 12-08 裁丙,spec blave-vs-general-fixes §9);發現缺什麼只講不做;從電腦版操作雲端主機也要先確認",
   "**The question names everything the deployment puts on the machine**" in dep and "**Do the one thing that was asked.**" in dep
-  and "**Every route onto the machine asks the same question.**" in dep and "as part of what the user confirmed" in dep)
+  and "**Every route onto the machine asks the same question.**" in dep and "Never install `manager/healthcheck.py`" in dep)
 t("N 收尾不進回覆:不當開頭也不當結尾,連線關閉、刪暫存都算;runtime 每輪的規則也講了", "not as its first line, not as its last" in style and "closing a connection" in style
   and "never mention that folder, the connection or the cleanup in the reply" in read("runtime", "agent_turn.py"))
 # 0.1.8 開發版:規則 N 上線後回覆仍以「cloud-handoff 資料夾已刪除、連線已關閉。」開頭。規則不引用要禁的成品句(模型會照抄),改講回覆第一句該是什麼
@@ -136,8 +139,8 @@ t("N 規則不引用要禁的句子,改講正面的:回覆第一句講用戶要�
   and "what the user asked for.\\n" in read("runtime", "agent_turn.py"))
 t("被 runtime 拒絕的動作不換寫法重試;雲端主機的排程另有規則(AGENTS.md › Desktop app)", "**What the runtime refused stays refused:**" in read("AGENTS.md")
   and "never reword the command, wrap it in a script or switch tools" in read("AGENTS.md") and "*A schedule on the cloud machine*" in read("AGENTS.md"))
-t("從電腦版操作雲端主機:只裝被要求的那一條,不順帶裝健康檢查", "never the health check beside it" in dep and "「做好就排程上線」" in dep)
-t("O 回覆用用戶的話:檔名、旗標、結束碼、環境變數、cron 語法、內部狀態名不進回覆", "**Say it in the user's words, not the machine's:**" in style and "cron syntax" in style and "「每小時整點跑一次」「已暫停」「還沒設定金額」" in style)
+t("從電腦版操作雲端主機:只裝被要求的那一條,旁邊什麼都不加", "only the one schedule the user asked for — nothing beside it" in dep and "「做好就排程上線」" in dep)
+t("O 回覆用用戶的話:檔名、旗標、結束碼、環境變數、cron 語法、內部狀態名不進回覆", "- Say it in the user's words, not the machine's." in style and "cron syntax" in style and "「每小時整點跑一次」「已暫停」「還沒設定金額」" in style)
 
 # 第七批
 flow = section(br, "## Standard flow")
@@ -168,8 +171,9 @@ t("#5B quickstart():順序寫死(先搜尋、同時可以抓 Blave 資料 → �
   and "Blave data may be fetched in the same step" in qs
   and all(f"  {name}{sig(fn, ('b',))} : " in qs for name, fn in RB.BRICKS.items()) and len(RB.BRICKS) >= 20
   and all(f"{f.__name__}{sig(f)}" in qs for f in (RT.research_pack, RT.build, RT.publish)) and ", ".join(RT.RESEARCH_TOPICS) in qs and '"bricks": [["price_chart"' in qs)
-t("#5B quickstart() 夠短(一個畫面讀得完:60 行、6,000 字以內),講明不先讀 reports.md / lib 原始碼、不 grep 簽名;沒有積木的數字去哪裡找",
-  len(qs.splitlines()) <= 60 and len(qs) <= 6000 and "Not first: references/reports.md, lib source, a grep for a signature" in qs and "Look once in references/lib.md" in qs and "not in lib source" in qs)
+# Wei 核准 75 行／7,500 字（報告好讀度第一段）;spec .claude/output/specs/research-report-readability-2026-11-10.md
+t("#5B quickstart() 夠短(75 行、7,500 字以內),講明不先讀 reports.md / lib 原始碼、不 grep 簽名;沒有積木的數字去哪裡找",
+  len(qs.splitlines()) <= 75 and len(qs) <= 7500 and "Not first: references/reports.md, lib source, a grep for a signature" in qs and "Look once in references/lib.md" in qs and "not in lib source" in qs)
 rep = read("references", "reports.md")
 top = rep.split("\n## ")[0]
 custom = [l for l in agents.splitlines() if l.startswith("- **A request that names a template")]
@@ -180,13 +184,14 @@ t("#5B 規則:AGENTS › Reports 的自訂報告那一句改成從 quickstart() 
   and "**Start from `quickstart()`, not from this file.**" in section(rep, "### Custom recipes"))
 
 t("#143 #167 時間:回覆、表格、報告裡的時間一律換成用戶的時區並標明;不寫其實是 UTC 的「今天 21:34」,不出「時間(UTC)」欄(AGENTS › Response Style,一句)",
-  len([l for l in style.splitlines() if l.startswith("- **Clock times are the user's, and say whose:**")]) == 1 and "converted to the user's timezone" in style and "named once" in style
+  len([l for l in style.splitlines() if l.startswith("- Clock times are the user's, and say whose.")]) == 1 and "converted to the user's timezone" in style and "named once" in style
   and "never a bare 「今天 21:34」 that is really UTC" in style and "no 「時間(UTC)」 column unless the user asked for UTC" in style)
 # 0.1.17 e2e:歡迎頁點列送出的討論句,回合 1 以三個問題收尾(方向／標的／週期),跟畫面上的建議句各講各的。
 # runtime 的結尾規則只管「提議下一步的問句」,問用戶偏好的問句不在它的範圍內
-discuss = [l for l in style.splitlines() if l.startswith("- **Asked to discuss how to build a strategy from some data")]
-t("0.1.17 討論型開場:編號提案收尾、標一個預設、回編號就開始做;缺的細節用預設並寫明、不逐項問、最多一個問題;建議句出自同一組提案(AGENTS › Response Style,一句)",
-  len(discuss) == 1 and "end on your numbered proposals with one marked as the recommended default" in discuss[0] and "replying with a number starts the build" in discuss[0]
+discuss = [l for l in style.splitlines() if l.startswith("- When asked to discuss how to build a strategy from some data")]
+t("0.1.17 討論型開場(0.1.59 Wei 改裁:不編號、建議那一個預選):提案收尾、標一個預設、有答案鈕照鈕的規則、沒鈕回「好」就做建議那一個;缺的細節用預設並寫明、不逐項問、最多一個問題;建議句出自同一組提案(AGENTS › Response Style,一句)",
+  len(discuss) == 1 and "end on your proposals, never numbered, with the recommended one marked as the default" in discuss[0]
+  and "answer buttons" in discuss[0] and "replying 「好」 starts the recommended one" in discuss[0] and "number" not in discuss[0].replace("never numbered", "")
   and "(symbol, interval, contract, capital)" in discuss[0] and "not asked one by one" in discuss[0] and "at most one clarifying question" in discuss[0] and "picked from those same proposals" in discuss[0])
 # 0.1.17 e2e:歡迎頁寫「1998 年起」,agent 寫出的台指期日線策略 START 卻是 2011-01-03(讀了 twfutures.md 裡 Blave 序列的起點就拿來用)
 _dp = read("lib", "data.py")
@@ -230,7 +235,7 @@ t("第九批 #3 建議規則的最後一段:沒有要提議 → 正文寫完就�
   "沒有要提議時，正文最後一句寫完就結束，後面什麼都不加" in last and "不說明為什麼沒有 <suggest>" in last
   and "檢查的結果不寫進回覆" in last and "不評論、不更正自己前面寫的句子" in last)
 t("第九批 #3 這一段在每輪都會帶的規則最尾端(web 與電腦版共用的 WEB_FORMATTING_RULE)",
-  re.search(r"^WEB_FORMATTING_RULE = \(.*?\+ _SUGGEST_RULE\n\)", turn_src, re.M | re.S) is not None and rule.rstrip().endswith(last))
+  re.search(r"^WEB_FORMATTING_RULE = \(.*?\+ _SUGGEST_RULE\n    \+ _AWAIT_RULE\n\)", turn_src, re.M | re.S) is not None and rule.rstrip().endswith(last))
 t("第九批 #3 規則裡沒有叫模型「說明沒有建議」的句子", not re.search(r"(說明|註明|寫出|回報)[^。\n]{0,12}沒有(建議|提議)", rule))
 
 # 研究題直接出報告(Wei 核准):29026 實測對話回合只讀 AGENTS.md,觸發與資料檢查必須在 AGENTS › Reports
@@ -260,7 +265,7 @@ t("研究題 reports.md §1b:資料檢查在搜尋與腳本之前、8–12 分�
                         "also when the user asked for a report outright (the 新增報告 box included)",
                         "never publish the changed one before the user accepts it",
                         "Offer the report **on the changed question**", "「用前 10% 門檻做成報告」",
-                        "Web / desktop: a `<suggest>` line", "Telegram has no `<suggest>`: one plain sentence",
+                        "Web / desktop: a `<suggest>` line — an answered research question not yet made a report is one of the suggestion milestones", "Telegram has no `<suggest>`: one plain sentence",
                         "**Taking the offer is the user's consent to the change:**", "answer it — not the original",
                         "**Never publish a report on a substitution the user did not accept.**",
                         "A template brief (台股收盤報告 …), a backtest report or a change to an existing report is not this rule",
@@ -271,6 +276,19 @@ t("研究題 reports.md:Research scripts 的「做成報告」是留在對話那
   "this flow is for an answer that stayed in chat" in flat
   and "A research question runs its data check before step 1 (§1b › *Research questions*)" in flat
   and "**Search first**, before any code but the data check" in flat)
+
+# 聊天長網址(spec designer/chat-long-url-2026-10-30 §4):web 與電腦版共用的格式規則要 agent 用 [來源標題](網址),Telegram 吃的 _STYLE_RULES 不帶
+web_rule = re.search(r"^WEB_FORMATTING_RULE = \((.*?)\n    \+ _STYLE_RULES", turn_src, re.M | re.S)
+style = re.search(r"^_STYLE_RULES = \((.*?)^\)", turn_src, re.M | re.S)
+URL_RULE = "附網址一律寫成 `[來源標題](網址)`，不要貼裸網址；標題用頁面標題或網站名。"
+t("長網址:WEB_FORMATTING_RULE 自己那段帶「附網址寫成 [來源標題](網址)」(LOCAL 由它衍生),_STYLE_RULES 不帶",
+  web_rule is not None and style is not None and URL_RULE in ast.literal_eval("(" + web_rule.group(1) + ")")
+  and "LOCAL_FORMATTING_RULE = WEB_FORMATTING_RULE.replace(" in turn_src and "裸網址" not in style.group(1))
+
+# 回覆提到策略寫顯示名稱、交易所寫名稱(runtime 1.1.155;細項在 tests/check_strategy_display_names.py)
+t("_STYLE_RULES 帶「策略寫 DISPLAY_NAME、沒有就 # Strategy: 或慣稱、都沒有才代號」與「交易所不寫 id」兩條,_SUGGEST_RULE 同一個退路順序",
+  style is not None and "DISPLAY_NAME;沒有就用 # Strategy: 或用戶慣稱;都沒有才用代號" in style.group(1) and "_VENUE_NAMES.items()" in style.group(1)
+  and "策略寫 DISPLAY_NAME；沒有就用 # Strategy: 或用戶慣稱；都沒有才用代號" in rule)
 
 if fails:
     sys.exit(f"{len(fails)} failed")

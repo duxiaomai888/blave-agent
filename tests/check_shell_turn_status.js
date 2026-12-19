@@ -6,6 +6,7 @@
 //   5. 時長 47s / 4m 57s / 1h 02m;步數字串拿掉;act.* 兩語齊、每個 runtime kind 都有字
 //   7. 展開的步驟清單(Wei 0928 第 2b 點):做完的步驟用完成式 step.*(缺 key 退回 act.*、出錯的不換)、正在跑的那一步有自己的秒數、
 //      位置記號只在一輪跨兩邊時才畫、思考文字每一輪都先收著、chevron 7px、熱區整列 × 32、記號欄固定 8 寬
+//   8. 階段清單:runtime 每個 kind 都在 PHASE_OF / PHASE_NONE 之一(列舉)、phasesFrom 併列 / 讀取步 / 回放無時長、接線與 CSS
 //   6. 瀏覽卡:進行中一行(圖示疊只放讀到內容的頁＋已讀 d/n＋「看網頁」,不給展開);搜尋結果頁不進清單;中繼頁不算已讀;沒讀到的排最下面
 // 跑法:node tests/check_shell_turn_status.js
 const fs = require("fs"), path = require("path"), cp = require("child_process");
@@ -24,6 +25,7 @@ const STRINGS = { en: {} };
 for (const m of cut(strings, "\n  en: {", "\n  zh: {").matchAll(/"((?:act|step)\.[a-z_]+)": "([^"]*)"/g)) STRINGS.en[m[1]] = m[2];
 const t = (k, v) => (STRINGS.en[k] || k).replace(/\{(\w+)\}/g, (m, n) => (v && v[n] != null ? v[n] : m));
 const M = new Function("t", "STRINGS", "env", `
+  const tabBound = (f) => f;   // 對話分頁:單分頁
   const Date = { now: () => env.now };
   const setTimeout = (f, ms) => { env.timers.push({ at: env.now + ms, f }); return env.timers.length; };
   const clearTimeout = () => { env.timers.length = 0; };
@@ -35,7 +37,7 @@ const M = new Function("t", "STRINGS", "env", `
   function busySet(label, obj, kind) { env.shown.push([label, obj || "", kind]); }
   ${block.replace(/^const ACT = /m, "var ACT = ")}
   ${dur}
-  return { ACT, actKindOf, actWant, actToolStart, actToolDone, actApply, actReset, actToolPrep, fmtDur, stepLabel };`)(t, STRINGS, env);
+  return { ACT, actKindOf, actWant, actToolStart, actToolDone, actApply, actReset, actToolPrep, fmtDur, stepLabel, PHASE_OF, PHASE_NONE, phasesFrom };`)(t, STRINGS, env);
 const tick = (ms) => { env.now += ms; const due = env.timers.filter((x) => x.at <= env.now); env.timers = env.timers.filter((x) => x.at > env.now); due.forEach((x) => x.f()); };
 const last = () => env.shown[env.shown.length - 1];
 M.actReset(); M.actApply(true);
@@ -92,7 +94,8 @@ ok("步驟清單:對不到 → 中性的「正在處理」、不帶 kind 的受�
   && SL({ tool: "mcp__x__y", kind: "brand_new_kind", kind_obj: "leak" }).obj === "" && SL({ tool: "ToolSearch", kind: "silent" }) === null && SL({ tool: "ToolSearch" }) === null);
 ok("步驟清單:重開畫回的收據只有工具名,照名稱分類", SL({ tool: "mcp__blave_browser__browser_read", summary: "" }).verb === "Reading" && SL({ tool: "Bash", summary: "lib/runner.py" }).verb === "Working"
   && SL({ tool: "Bash", summary: "lib/runner.py" }).obj === "lib/runner.py");
-ok("接線:即時那列與重開畫回那列都走 stepLabel,不再畫 c.tool / st.tool", /verb\.textContent = lab\.verb;/.test(src) && /v\.textContent = lab\.verb;/.test(src)
+ok("接線:子列(當下動作、最後幾步;即時與重開畫回共用 subRow)走 stepLabel,不再畫 c.tool / st.tool", /v\.textContent = lab\.verb;/.test(cut(src, "function subRow(", "/* 出錯／中斷的回合要列哪幾步"))
+  && /subRow\(b\.sub\.children\[0\], rec\.c, stepLabel\(rec\.c\)\);/.test(src) && /subRow\(document\.createElement\("li"\), r\.c, stepLabel\(r\.c, true, !!r\.error\)/.test(src)
   && !/textContent = c\.tool/.test(src) && !/textContent = st\.tool/.test(src));
 // 做完的步驟用完成式;正在跑的照舊
 ok("步驟清單:做完的步驟換完成式(step.*),正在跑的照舊(act.*);讀多頁的數字照樣在字裡、受詞不變", SL({ kind: "web_read", summary: "coindesk.com" }).verb === "Reading"
@@ -127,11 +130,11 @@ ok("版面:摘要 inline-flex、受詞可截、字級 12", /\.think-sum \{ displ
   && /\.think-obj \{ min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px;/.test(css) && /\.think-verb \{ flex: none; font-size: 12px;/.test(css));
 
 // ── 展開的步驟清單與狀態列的樣子(Wei 0928 第 2b 點)──
-{ const stepSrc = cut(src, "function busyStepTick(", "/* `done` 只是回頭補"), doneSrc = cut(src, "function busyStepDone(", "/* 思考文字累積");
-  ok("正在跑的那一步每秒更新自己的秒數、清單跟到最新一列(游標在清單上不搶);每秒的 interval 有叫它", /busyStepTick\(\); actApply\(\); \}, 1000\);/.test(src)
-    && /querySelectorAll\("\.think-step\.is-run"\)\.forEach\(\(li\) => \{ li\.querySelector\("\.think-step-time"\)\.textContent = fmtDur\(\(now - li\.__t0\) \/ 1000\); \}\);/.test(stepSrc)
-    && /if \(!ul\.matches\(":hover"\)\) ul\.scrollTop = ul\.scrollHeight;/.test(stepSrc) && /li\.__t0 = Date\.now\(\); li\.__c = c;/.test(stepSrc));
-  ok("做完換完成式;出錯的那一步換成失敗的說法(#165:不留「正在抓資料」;也不用完成式——英文過去式配失敗的步驟會被讀成做成了)", /if \(c\.error\) li\.classList\.add\("is-err"\);\s*li\.querySelector\("\.think-step-verb"\)\.textContent = stepLabel\(li\.__c, true, !!c\.error\)\.verb;/.test(doneSrc));
+{ const stepSrc = cut(src, "function busyStep(", "/* 當下動作(spec-turn-phases-one-layer"), doneSrc = cut(src, "function busyStepDone(", "/* 當下動作(spec-turn-phases-one-layer");
+  ok("逐步清單拿掉(spec-turn-phases-one-layer §4):不再建 .think-steps、沒有逐步秒數與自動捲動;步驟留在記憶體(recs / stepRows)", !/think-steps|stepsEl|busyStepTick|scrollTop = ul\.scrollHeight/.test(src)
+    && /busy\.recs\.push\(rec\);/.test(stepSrc) && /if \(c\.id\) busy\.stepRows\[c\.id\] = rec;/.test(stepSrc) && /phasesSync\(busy\); actApply\(\); \}\), 1000\);/.test(src));
+  ok("做完只補那一步的耗時 / 錯誤態;出錯的那一步在最後幾步裡換成失敗的說法(#165:不留「正在抓資料」;也不用完成式——英文過去式配失敗的步驟會被讀成做成了)", /rec\.error = !!c\.error;\s*rec\.ms = Number\(c\.ms\) \|\| 0;/.test(doneSrc)
+    && /stepLabel\(r\.c, true, !!r\.error\)/.test(cut(src, "function faultPaint(", "/* 受詞截頭保尾")));
   const ZH_ALL = new Function(fs.readFileSync(path.join(__dirname, "..", "shell", "renderer", "strings.js"), "utf8") + "; return STRINGS;")().zh;
   { const f = M.stepLabel({ kind: "data", summary: "fetch_kline BTCUSDT" }, true, true), o = M.stepLabel({ kind: "order" }, true, true), ZH = new Function(fs.readFileSync(path.join(__dirname, "..", "shell", "renderer", "strings.js"), "utf8") + "; return STRINGS;")().zh, zh = (k, v) => ZH[k].replace(/\{(\w+)\}/g, (m, n) => v[n]);
     ok("失敗的步驟:英文「Failed: fetching data」(接進行式,不是 Fetched / Placed),受詞照留;中文「沒成功：抓資料」(沒有「正在」)", f.verb === "Failed: fetching data" && f.obj === "fetch_kline BTCUSDT" && o.verb === "Failed: running an order command"
@@ -151,20 +154,22 @@ ok("版面:摘要 inline-flex、受詞可截、字級 12", /\.think-sum \{ displ
   ok("#166 查說明文件 / 找檔案(agent 讀自己的文件與原始碼):受詞是指令內容,不上畫面——步驟清單與狀態列都只留動詞", M.stepLabel({ kind: "docs", summary: "def fetch_funding_rate" }, true).obj === "" && M.stepLabel({ kind: "docs", summary: "def fetch_funding_rate" }, true).verb === "Checked the docs"
     && M.stepLabel({ kind: "files", summary: "grep references/lib.md" }).obj === "" && M.stepLabel({ tool: "Grep", summary: "fetch_funding" }).obj === "" && M.stepLabel({ tool: "Read", summary: "references/lib.md" }).obj === ""
     && M.stepLabel({ kind: "file_read", summary: "strategy.py" }).obj === "strategy.py" && /busySet\(actLabel\(w\), STEP_NO_OBJ\.includes\(w\.kind\) \? "" : w\.obj, w\.kind\);/.test(src));
-  ok("重開畫回的收據:步驟都是做完的 → 完成式", /const lab = stepLabel\(st, true\);/.test(cut(src, "function receiptFold(", "function addHistoryAi(")));
-  ok("位置記號只在這一輪兩邊都做過事時才畫:即時與重開畫回都算,靠 .has-both 開關", /busy\.sides\.add\(stepWhere\(c\)\); busy\.el\.classList\.toggle\("has-both", busy\.sides\.size > 1\);/.test(stepSrc)
+  ok("重開畫回的收據:步驟都是做完的 → 完成式(最後幾步走 faultPaint 的 stepLabel(…, true, …))", /if \(!stepLabel\(c, true\)\) return;/.test(cut(src, "function receiptFold(", "function addHistoryAi("))
+    && /stepLabel\(r\.c, true, !!r\.error\)/.test(cut(src, "function faultPaint(", "/* 受詞截頭保尾")));
+  ok("位置記號只在這一輪兩邊都做過事時才畫:即時與重開畫回都算,靠 .has-both 開關;逐步清單拿掉後掛在子列上", /busy\.sides\.add\(stepWhere\(c\)\); busy\.el\.classList\.toggle\("has-both", busy\.sides\.size > 1\);/.test(stepSrc)
     && /sides\.add\(stepWhere\(\{ tool: st\.tool \}\)\);/.test(src) && /el\.classList\.toggle\("has-both", sides\.size > 1\);/.test(src)
-    && css.includes(".think-step .wtag { flex: none; display: none; }") && css.includes(".think-indicator.has-both .think-step .wtag { display: inline-flex; }"));
+    && /li\.append\(whereTag\(stepWhere\(c\)\), v\);/.test(src)
+    && css.includes(".think-sub-row .wtag { flex: none; display: none; }") && css.includes(".think-indicator.has-both .think-sub-row .wtag { display: inline-flex; }"));
   ok("思考文字每一輪都先收著:第一段字來就掛「顯示思考內容」,一輪只掛一次;出錯回合照舊自己攤開收據", /busyHasFold\(\); busyHoldReason\(busy\);/.test(src)
     && /function busyHoldReason\(b\) \{\n  if \(b\.held \|\| !b\.reason\.textContent\.trim\(\)\) return;\n  b\.held = true; b\.el\.classList\.add\("reason-held"\);/.test(src)
     && /function busyOpenReceipts\(b\) \{\n  b\.el\.classList\.add\("is-open"\); b\.head\.setAttribute\("aria-expanded", "true"\);\n  busyHoldReason\(b\);\n\}/.test(src));
   ok("chevron 是 .cv7(7px 盒、1.6px),即時與重開畫回同一顆;還沒有步驟時隱藏", (src.match(/className = "think-chev cv7"/g) || []).length === 2 && css.includes(".think-chev { color: var(--ink-3); visibility: hidden; }")
     && css.includes(".think-head.has-reason .think-chev { visibility: visible; }") && !/\.think-chev \{[^}]*width: 5px/.test(css));
-  ok("熱區:整列寬 × 32(錨在 .think-indicator),沒東西可展開就沒有;hover 字與 chevron 提亮到 --ink", /\.think-indicator \{\n  position: relative;/.test(css)
-    && css.includes('.think-head.has-reason::before { content: ""; position: absolute; left: calc(-1 * var(--space-8)); right: calc(-1 * var(--space-8)); top: -3px; height: 32px; }')
+  ok("熱區:整列寬 × 44(上下各擴 9;錨在 .think-indicator),沒東西可展開就沒有;hover 字與 chevron 提亮到 --ink", /\.think-indicator \{\n  position: relative;/.test(css)
+    && css.includes('.think-head.has-reason::before { content: ""; position: absolute; left: calc(-1 * var(--space-8)); right: calc(-1 * var(--space-8)); top: -9px; height: 44px; }')
     && css.includes(".think-head.has-reason:hover .think-verb, .think-head.has-reason:hover .think-chev { color: var(--ink); }") && !/\.think-head \{[^}]*position:/.test(css));
-  ok("記號欄固定 8 寬:正在跑那一列記號 4＋右邊補 4;那一列用主墨", css.includes(".think-step.is-run .think-step-mark { width: 4px; margin-right: var(--space-4); background: var(--ink); }")
-    && css.includes(".think-step.is-run .think-step-verb, .think-step.is-run .think-step-time { color: var(--ink); }")); }
+  ok("記號欄固定 8 寬:進行中那一階段記號 4＋右邊補 4;那一列用主墨", css.includes(".think-phase.is-run .think-step-mark { width: 4px; margin-right: var(--space-4); background: var(--ink); }")
+    && css.includes(".think-phase.is-run .think-phase-verb, .think-phase.is-run .think-phase-time { color: var(--ink); }")); }
 
 // ── 瀏覽卡 ──
 ok("卡頭不放狀態字:進行中的卡走 brLine(圖示疊＋已讀 d/n),不走 brStat", /\n  h\.append\(brLine\(b\)\);/.test(brSrc) && !/br\.browsing|br\.compiling/.test(cut(brSrc, "function brLine(", "function brOrder(")));
@@ -193,7 +198,7 @@ ok("進行中的卡沒有開合:不放 chevron、卡頭不掛 click、沒有 b.o
 ok("摘要列的 chevron 是 CSS 那一顆(.cv7:7px 盒、1.6px),不是 14px 圖示;整列(40 高)都是熱區", /const chev = brEl\("span", "cv7"\); chev\.setAttribute\("aria-hidden", "true"\);/.test(cut(brSrc, "function brPaintSum(", "function brObserve("))
   && !/brIcon\("chev"\)|chev: '<svg/.test(brSrc) && /\.cv7 \{\s*flex: none; display: inline-block; width: 7px; height: 7px;\s*border-right: 1\.6px solid currentColor; border-bottom: 1\.6px solid currentColor;/.test(css)
   && /\.bblk\.sum summary \.cv7 \{ margin-left: auto;/.test(brCss) && /\.bblk\.sum summary \{[^}]*min-height: 40px/.test(brCss));
-ok("重開 app 畫回的歷史走同一條:brRestore → brFinish → 摘要列(沒有另一套畫法)", /brTakeSources\(b, r\.tabs, srcs\);\n\s*\$\("chat-scroll"\)\.appendChild\(b\.el\);\n\s*brFinish\(b\);/.test(brSrc)
+ok("重開 app 畫回的歷史走同一條:brRestore → brFinish → 摘要列(沒有另一套畫法)", /brTakeSources\(b, r\.tabs, srcs\);\n\s*chatEl\(\)\.appendChild\(b\.el\);\n\s*brFinish\(b\);/.test(brSrc)
   && /b\.el\.replaceWith\(d\); b\.el = d; b\.sum = s; brPaintHead\(b\);/.test(cut(brSrc, "function brFinish(", "function brPaintSum(")));
 // 「看網頁」(Wei 0928 第 1 點 A 案):安靜鈕——圖示＋字、無底線;視覺高 28、熱區 32(上下各外擴 2),卡高不變
 { const rule = (brCss.match(/\.br-open \{[^}]*\}/) || [""])[0];
@@ -218,7 +223,45 @@ ok("中欄即時頁:背景分頁固定 1280×800、bounds() 不再改 parkSize;�
     // 操作中的視口版(!full,防閃爍那批):從頭到尾不碰 viewport——沒有 beyond-viewport、也沒東西要清
     const m2 = mk(() => Promise.resolve({ data: "AA==" })); await run(m2.v);
     ok("視口版擷取不動 viewport(無 getLayoutMetrics、無 clearDeviceMetricsOverride)", m2.sent.join() === "Page.captureScreenshot", m2.sent);
-    console.log(red ? `\n${red} FAILED` : "\nALL PASS"); process.exit(red ? 1 : 0);
+    // ── 8. 階段清單(canon › 回合狀態列 9;spec-design-uplift-2026-10-08 F5)──
+{
+  const PO = M.PHASE_OF, PN = M.PHASE_NONE, pf = M.phasesFrom, ALL = new Function(strings + "; return STRINGS;")();
+  // 列舉:runtime 會送的每個 kind(分類器的 return + backtest / live_tick 由 mode 決定)+ 外殼自己會生的 thinking / reply / code_prep,
+  // 每個都在兩表之一、只在一邊;表裡沒有 runtime 送不出來的 kind。need_user 不是工具步驟(瀏覽器等人,actWant 才生),不進表
+  const allKinds = [...new Set(kinds.concat(["backtest", "live_tick", "thinking", "reply", "code_prep"]))];
+  const both = allKinds.filter((k) => PO[k] && PN.has(k)), neither = allKinds.filter((k) => !PO[k] && !PN.has(k));
+  const extra = Object.keys(PO).concat([...PN]).filter((k) => !allKinds.includes(k));
+  ok("階段表列舉:每個 kind 都在 PHASE_OF 或 PHASE_NONE、只在一邊;表裡沒有 runtime 送不出來的 kind(拿掉任一個就紅)", allKinds.length > 25 && !both.length && !neither.length && !extra.length, { both, neither, extra });
+  ok("live_tick 是自己的階段「跑策略」(run),不併進 backtest", PO.live_tick === "run" && PO.backtest === "backtest" && !PN.has("live_tick"));
+  const phases = [...new Set(Object.values(PO))];
+  ok("每個階段兩語都有 phase.* 字(含 run);中文是完成式、不帶「正在」", phases.length >= 9 && phases.every((p) => ALL.en["phase." + p] && ALL.zh["phase." + p] && ALL.zh["phase." + p].indexOf("正在") < 0) && ALL.zh["phase.run"] === "跑策略", phases.filter((p) => !ALL.en["phase." + p] || !ALL.zh["phase." + p]));
+  const S = (kind, start, obj) => ({ kind, obj: obj || "", start });
+  const r1 = pf([S("docs", 0), S("file_read", 500), S("data", 1000, "BTCUSDT"), S("file_read", 1500), S("data", 2000, "ETHUSDT"), S("strategy_write", 3000, "btc_ma"), S("backtest", 4000, "btc_ma"), S("live_tick", 5000, "btc_ma")], 9000);
+  ok("併列:開頭的讀取步不開列;同階段併成一列、受詞取最後非空;讀取步的時間算進當下階段(end = 下一階段第一步的 start);最後一列 end = 收起時間",
+    r1.map((r) => r.phase).join() === "data,write,backtest,run" && r1[0].obj === "ETHUSDT" && r1[0].start === 1000 && r1[0].end === 3000 && r1[2].end === 5000 && r1[3].end === 9000, r1);
+  ok("web_read_many 的數字不當受詞、也不蓋掉前一個受詞", (() => { const r = pf([S("web_read", 0, "coindesk.com"), S("web_read_many", 10, "3")], null); return r.length === 1 && r[0].obj === "coindesk.com" && r[0].kind === "web_read"; })());
+  ok("短回合(只讀檔)零列;只有一種階段一列(phasesSync 一列就畫);回合還在跑最後一列 end = null", pf([S("docs", 0), S("file_read", 1)], 5).length === 0 && pf([S("data", 0), S("data", 1)], null).length === 1 && pf([S("data", 0), S("backtest", 1)], null)[1].end === null);
+  ok("重開畫回(start 全 null):列照出、start / end 都 null → 不畫時長、不推算", (() => { const r = pf([S("data", null), S("backtest", null)], null); return r.length === 2 && r.every((x) => x.start === null && x.end === null); })());
+  const startSrc = cut(src, "function busyStart(", "/* 階段清單:一個階段就畫"), stepSrc = cut(src, "function busyStep(", "/* `done` 只是回頭補"), tickSrc = cut(src, "function phasesSync(", "// 每一步落在第幾列階段"),
+    endSrc = cut(src, "function busyEnd(", "/* 思考文字每一輪"), foldSrc = cut(src, "function receiptFold(", "function addHistoryAi("), paintSrc = cut(src, "function phasesPaint(", "function busyHasFold(");
+  const pushAt = stepSrc.indexOf("phaseSteps.push");
+  ok("接線:busyStart 把 <ol class=think-phases hidden> 放進 .think-fold、排在思考文字前(一塊展開區,不掛 aria-hidden),head 包在 role=status 那層、展開區在外面,head 的 aria-controls 指向那塊;busyStep push {kind, obj = kind_obj, start}(不拿 summary);每秒的 timer 叫 phasesSync;busyEnd 記 phaseEnd 再 phasesSync;receiptFold 走同一支 phasesFrom、start 全 null",
+    /fold\.append\(phases, reason\);/.test(startSrc) && /live\.appendChild\(head\);\s*el\.append\(live, wrap\);/.test(startSrc) && /phases\.className = "think-phases"; phases\.hidden = true;/.test(startSrc) && !/aria-hidden", "true"\); phases/.test(startSrc + foldSrc)
+    && /wrap\.id = "think-fold-" \+ \(\+\+thinkFoldSeq\); head\.setAttribute\("aria-controls", wrap\.id\);/.test(startSrc) && /wrap\.id = "think-fold-" \+ \(\+\+thinkFoldSeq\); head\.setAttribute\("aria-controls", wrap\.id\);/.test(foldSrc) && /phaseSteps: \[\], phaseEnd: 0/.test(startSrc)
+    && /busy\.phaseSteps\.push\(\{ kind: k\.kind, obj: k\.obj \|\| actTabHost\(k\.tab\), start: Date\.now\(\) \}\)/.test(stepSrc) && pushAt > 0 && !/summary/.test(stepSrc.slice(pushAt, pushAt + 100))
+    && /phasesPaint\(b\.phasesEl, rows, Date\.now\(\), !b\.phaseEnd\);/.test(tickSrc) && /phasesSync\(busy\); actApply\(\); \}\), 1000\);/.test(src) && /b\.phaseEnd = Date\.now\(\); const rows = phasesSync\(b\);/.test(endSrc)
+    && /kind: actKindOf\(\{ tool: st\.tool \}\)\.kind/.test(foldSrc) && /phasesFrom\(recs\.map\(\(r\) => \(\{ kind: r\.kind, obj: "", start: null \}\)\), null\)/.test(foldSrc) && /fold\.append\(phases\); wrap\.appendChild\(fold\); el\.append\(head, wrap\);/.test(foldSrc));
+  ok("畫列:記號沿用 .think-step-mark、動詞 phase.*(data-i18n 給切語言掃)、受詞 mono(搜尋字除外)、時長 fmtDur、進行中那列 is-run;不埋點",
+    /mark\.className = "think-step-mark"/.test(paintSrc) && /const key = "phase\." \+ r\.phase; verb\.dataset\.i18n = key; verb\.textContent = t\(key\);/.test(paintSrc) && /r\.kind === "search" \? "" : " mono"/.test(paintSrc)
+    && /fmtDur\(\(stop - r\.start\) \/ 1000\)/.test(paintSrc) && /running && i === rows\.length - 1 \? " is-run" : ""/.test(paintSrc) && !/trackFeature|feature_used/.test(paintSrc + tickSrc));
+  ok("CSS:清單左縮 15、列 grid(記號 8、動詞、受詞、時長;12px、上下 3)、沒有另外的顯示規則(跟著 .think-fold 開合)、chevron 翻轉只綁 aria-expanded、進行中記號半截主墨",
+    /\.think-phases \{[^}]*margin: 0 0 var\(--space-4\) 15px;/.test(css) && !/\.think-phases[^{]*\{[^}]*display: none/.test(css)
+    && css.includes('.think-head[aria-expanded="true"] .think-chev { transform: translateY(2px) rotate(-135deg); }') && !/\.is-open \.think-chev/.test(css)
+    && /\.think-phase \{ display: grid; grid-template-columns: 8px auto minmax\(0, 1fr\) auto; column-gap: var\(--space-8\);[^}]*padding: 3px 0; font-size: 12px;/.test(css) && /\.think-phase\.is-run \.think-step-mark \{ width: 4px; margin-right: var\(--space-4\); background: var\(--ink\); \}/.test(css)
+    && /\.think-phase-time \{[^}]*tabular-nums/.test(css));
+}
+
+console.log(red ? `\n${red} FAILED` : "\nALL PASS"); process.exit(red ? 1 : 0);
   });
 }
 ok("中欄狀態句講這一頁(不再重複已讀 d/n)", /if \(x\) \{ const n = brStatusNode\(x\);[^\n]*brFoot\(x\)/.test(brSrc));
@@ -237,9 +280,9 @@ ok("擋廣告攔截的擋牆頁不算已讀(稽核 B1);正文長的文章提到 
   taWaitShow(true); const on = el.textContent === "<ws.waitTurn>" && el.dataset.i18n === "ws.waitTurn";
   taWaitShow(false);
   ok("Enter 提示行:出現時帶字與 data-i18n(換語言跟著換),收掉時兩個都清", on && el.textContent === "" && !("i18n" in el.dataset));
-  ok("接線:回合中且草稿非空才出、不送;沒在跑照舊送;回合結束(sendBtnSync)收掉", /e\.preventDefault\(\);\n\s*if \(running && \$\("ta"\)\.value\.trim\(\)\) \{ taWaitShow\(true\); return; \}[^\n]*\n\s*sendDraft\(\);/.test(src)
-    && /if \(!running\) taWaitShow\(false\);/.test(cut(src, "function sendBtnSync(", "async function stopTurn(")));
+  ok("接線:回合中且草稿非空才出、不送(busySendTell = taWaitShow(true) + 記 lock_send);沒在跑照舊送;回合結束(sendBtnSync)收掉", /e\.preventDefault\(\);\n\s*if \(running && \$\("ta"\)\.value\.trim\(\)\) \{ busySendTell\(\); return; \}[^\n]*\n\s*sendDraft\("input"\);/.test(src)
+    && /if \(!running\) taWaitShow\(false\);/.test(cut(src, "function sendBtnSync(", "async function stopTurn(")) && /function busySendTell\(\) \{\n[^\n]*paneToggle\("chat", false\);[^\n]*\n\s*taWaitShow\(true\); busyHit\("send"\);\n\}/.test(fs.readFileSync(path.join(R, "busy.js"), "utf8")));
   const html = fs.readFileSync(path.join(R, "index.html"), "utf8");
-  ok("那一行在輸入框上方(中間只隔待送附件 chip,0.1.17 設計稽核把它貼到輸入框)、role=status;12px --ink-2、空的時候不佔位", /<p class="ta-wait" id="ta-wait" role="status"><\/p>\s*(<!--[\s\S]*?-->\s*)?<div class="attach-chip" id="attach-chip" hidden>[\s\S]*?<\/div>\s*<div class="chat-input">/.test(html)
+  ok("那一行在輸入框上方(中間只隔待送附件 chip,0.1.17 設計稽核把它貼到輸入框)、role=status;12px --ink-2、空的時候不佔位", /<p class="ta-wait" id="ta-wait" role="status"><\/p>\s*(<!--[\s\S]*?-->\s*)?<div class="attach-chips" id="attach-chips" hidden>[\s\S]*?<\/div>\s*<div class="chat-input">/.test(html)
     && /\.ta-wait \{ margin: 0 0 var\(--space-6\); font-size: 12px; line-height: 1\.5; color: var\(--ink-2\); \}\n\.ta-wait:empty \{ display: none; \}/.test(css)); }
 // (結果在上面的非同步檢查裡印)

@@ -47,13 +47,22 @@ report never appeared or you suspect it was refused:
     status("mcpt-2317-20260901")   # 'pending' | 'sent' | 'failed: <reason>' | 'unknown'
 """
 
+import ast
 import json
 import os
 import re
 import shutil
 import time
 import unicodedata
+import urllib.error
+import urllib.request
 from zoneinfo import ZoneInfo
+try:
+    from lib.winreplace import load_json
+except ImportError:  # half-updated workspace (lib/winreplace.py without load_json): no read retry
+    def load_json(path, **open_kw):
+        with open(path, **open_kw) as f:
+            return json.load(f)
 
 # The uploader scans $BLAVE_AGENT_WORKSPACE/reports, so that env var wins when it
 # is set. It is often absent though: scheduled strategy subprocesses are started
@@ -81,6 +90,25 @@ RESEARCH_LEAD_FIRST_WIDTH = 80
 # A delta that opens with one of these is a baseline, not a move; the renderers colour the
 # delta by the cell's tone, so a pos/neg tone paints the baseline as a gain/loss (§7b A4).
 BASELINE_DELTA_RE = re.compile(r"^\s*(?:平常|一般|同期|基準|baseline)", re.I)
+# How a research sentence's numbers are counted (7b A2): a bare integer that is a window length,
+# a segment number or a year is not one. publish()'s lead check (report_templates) shares these.
+NOT_A_NUMBER_AFTER_RE = re.compile(r"\s*(?:個)?(?:交易)?(?:日|天|週|周|月|年|段)")
+YEAR_RE = re.compile(r"(?:19|20)\d\d")
+# In body prose a figure often touches a CJK character (「是60%」), so only a Latin letter, a digit
+# or a dot before it makes it part of something else (MA20, v1.2).
+BODY_NUM_RE = re.compile(r"(?<![A-Za-z0-9_.,])[+\-−]?(\d[\d,]*(?:\.\d+)?)")
+# Dates, clock times and a bracketed stock code are not numbers either (A2): 2020-12-01, 9/23,
+# 09:30, 台積電(2330).
+NOT_A_NUMBER_RE = re.compile(r"(?<![\d.])(?:19|20)\d\d[-/]\d{1,2}(?:[-/]\d{1,2})?(?![\d.])"
+                             r"|(?<![\d./])\d{1,2}/\d{1,2}(?![\d./])|(?<![\d.])\d{1,2}:\d{2}(?![\d.])|[（(]\d{4,6}[）)]")
+# 7b A12: a body sentence carries at most two numbers, its baseline counted.
+SENTENCE_NUMBERS = 2
+# 7b A13: a table in the body is at most 4 columns by 8 rows; a larger one goes to 附表.
+BODY_TABLE_COLS, BODY_TABLE_ROWS = 4, 8
+APPENDIX_HEADING_RE = re.compile(r"^\s*##\s+(?:附表|Appendix)", re.I)
+# A section with one of these under it is an argument section (7b A7) and closes on a bold sentence.
+_EVIDENCE_TYPES = ("candlestick", "line_chart", "bar_chart", "table", "metric_table", "heatmap",
+                   "histogram", "scatter", "box", "image")
 # Cited web images (an `image` block with `source`, references/reports.md › Citing an image
 # from the web). The api sets no cap on purpose: a 400 files the whole report as failed, and a
 # third citation is not a broken document — so the cap lives here, where the agent can fix it.
@@ -308,6 +336,78 @@ def _research_warnings(title, blocks):
                 out.append(f"kpi_row [{b}] item {n} has a baseline in its delta but tone "
                            f"{item.get('tone')!r}; the delta renders in that colour, so a baseline "
                            "cell is neutral (references/reports.md 7b A4)")
+    return out + _body_warnings(blocks)
+
+
+def body_numbers(sentence):
+    """The numbers a body sentence carries, counted as 7b A2 counts them."""
+    plain = NOT_A_NUMBER_RE.sub(" ", MD_RE.sub("", sentence))
+    out = []
+    for m in BODY_NUM_RE.finditer(plain):
+        v = m.group(1)
+        if v.isdigit() and (YEAR_RE.fullmatch(v) or NOT_A_NUMBER_AFTER_RE.match(plain, m.end())):
+            continue
+        out.append(m.group(0))
+    return out
+
+
+def _sentences(markdown):
+    for line in str(markdown).splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        line = re.sub(r"^\s*(?:[-+*]|\d+\.)\s+", "", line)
+        yield from (s for s in re.split(r"(?<=[。！？!?])|(?<=\.)\s+", line) if s.strip())
+
+
+_BOLD_END_RE = re.compile(r"\*\*[^*\n]+\*\*[。．.!！?？]?$")
+
+
+def _ends_bold(markdown):
+    lines = [l for l in str(markdown).splitlines() if l.strip() and not l.lstrip().startswith("#")]
+    if not lines:
+        return False
+    last = re.sub(r"(?:\[\^[\w-]+\])+\s*$", "", lines[-1].rstrip())
+    m = _BOLD_END_RE.search(last)
+    return bool(m) and re.fullmatch(r"\s*(?:[-+*]\s+|\d+\.\s+)?|.*[。．！？!?.]\s*", last[:m.start()]) is not None
+
+
+def _body_warnings(blocks):
+    """7b A7, A12, A13: two numbers a sentence, small tables in the body, an argument section
+    closing on a bold sentence. Sections are cut at each `## ` text block; the lead is A2's.
+    A report from publish() (it closes on a `summary` text) gets the sentence count only: its data
+    blocks come from bricks the agent may not change, and its sections are fixed slots."""
+    packed = any(isinstance(b, dict) and b.get("variant") == "summary" for b in blocks)
+    out, sections, cur = [], [], None
+    for b, block in enumerate(blocks):
+        if not isinstance(block, dict) or block.get("type") == "meta" or block.get("variant") == "lead":
+            continue
+        md = str(block.get("markdown") or "") if block.get("type") == "text" else ""
+        if md.lstrip().startswith("## "):
+            cur = {"at": b, "appendix": bool(APPENDIX_HEADING_RE.match(md.lstrip())), "blocks": []}
+            sections.append(cur)
+        if cur is not None:
+            cur["blocks"].append((b, block))
+        if md:
+            for n, s in enumerate(_sentences(md)):
+                nums = body_numbers(s)
+                if len(nums) > SENTENCE_NUMBERS:
+                    out.append(f"text [{b}] sentence {n + 1} carries {len(nums)} numbers, over {SENTENCE_NUMBERS} "
+                               "(its baseline counted); move the spread or the sample size to the next sentence, "
+                               "the caption or a table (references/reports.md 7b A12)")
+        if block.get("type") == "table" and not packed and not (cur and cur["appendix"]):
+            cols, rows = len(block.get("columns") or []), len(block.get("rows") or [])
+            if cols > BODY_TABLE_COLS or rows > BODY_TABLE_ROWS:
+                out.append(f"table [{b}] is {cols} columns by {rows} rows, over {BODY_TABLE_COLS} by {BODY_TABLE_ROWS} "
+                           "in the body; move the full table to an appendix section ('## Appendix', or the Chinese heading "
+                           "in references/reports.md 7b A13) and cite its conclusion")
+    for s in sections:
+        if packed or s["appendix"] or not any(bl.get("type") in _EVIDENCE_TYPES for _, bl in s["blocks"]):
+            continue
+        texts = [(b, bl) for b, bl in s["blocks"] if bl.get("type") == "text"]
+        b, last = texts[-1]
+        if not _ends_bold(last.get("markdown")):
+            out.append(f"section at [{s['at']}]: its last text block [{b}] does not end on a whole bold sentence; "
+                       "close the section on its conclusion in bold, not in a caption (references/reports.md 7b A7)")
     return out
 
 
@@ -408,6 +508,66 @@ def _write_bytes(path, data):
         raise
 
 
+# The platform's own validator, run before the file is written (api POST <report url>/<id>/validate,
+# the same check the upload's PUT makes). Same env override as runtime/report_uploader.py.
+REPORT_URL = os.environ.get("BLAVE_REPORT_URL", "https://api.blave.org/openclaw/agent/report")
+# The agent waits on this inside its turn, and the check is CPU-only on the api (well under a second
+# plus the round trip from a cloud machine), so a few seconds is plenty; past that the report is
+# written unchecked rather than holding the reply (the uploader's 20 s is for a background timer).
+VALIDATE_TIMEOUT_S = 5
+_REFUSED = (400, 413)   # = report_uploader._PERMANENT_STATUS: the same bytes will never pass
+
+
+class ReportRefused(ValueError):
+    """A report refused on purpose with what to fix; the agent fixes it and sends again in the same
+    turn, so lib/error_report.py does not offer it to the user as a bug."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # urllib turns a POST answered 301/302/303 into a GET to the Location — any host, plain http —
+    # and keeps x-api-key on it. A 3xx here is an HTTPError instead: no verdict, written unchecked.
+    def redirect_request(self, *a, **k):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _platform_check(doc):
+    """Raise ValueError with the api's message when the platform would refuse `doc`. Every other
+    outcome writes the report as before: no machine token (desktop, a scheduled strategy
+    subprocess), offline, timeout, 401/404 (an api without this endpoint yet), 429, 5xx."""
+    token = os.environ.get("BLAVE_PROXY_TOKEN")
+    # an account token is the desktop's (the api's ACCOUNT_TOKEN_PREFIX): the validator refuses it,
+    # so the report body is not sent even when a desktop entry forgot BLAVE_AGENT_LOCAL
+    if not token or token.startswith("acct-") or os.environ.get("BLAVE_AGENT_LOCAL") == "1":
+        return
+    # The uploader swaps an image block's `file` for the sha256 of the uploaded bytes; the api only
+    # checks that it is one, so a placeholder stands in for a picture not uploaded yet.
+    blocks = [dict({k: v for k, v in b.items() if k != "file"}, sha256="0" * 64)
+              if isinstance(b, dict) and b.get("type") == "image" and "file" in b and "sha256" not in b
+              else b for b in doc["blocks"]]
+    body = json.dumps(dict(doc, blocks=blocks), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    req = urllib.request.Request(
+        f"{REPORT_URL}/{doc['id']}/validate", data=body, method="POST",
+        headers={"Content-Type": "application/json", "x-api-key": f"proxy-{token}"})
+    try:
+        with _OPENER.open(req, timeout=VALIDATE_TIMEOUT_S):
+            return
+    except urllib.error.HTTPError as e:
+        if e.code not in _REFUSED:
+            return
+        try:
+            detail = json.loads(e.read() or b"{}").get("error") or ""
+        except Exception:  # noqa: BLE001 - an unreadable body still means refused
+            detail = ""
+        raise ReportRefused(f"The platform refused report {doc['id']}, so nothing was written: "
+                         f"HTTP {e.code} {detail}".rstrip() + ". Fix what it names and call it again "
+                         "with the same id in this turn.") from None
+    except Exception:  # noqa: BLE001 - no verdict (offline, timeout, TLS…) never blocks a report
+        return
+
+
 def _mark_scheduled(report_id):
     """A scheduled agent run (the runner sets BLAVE_SCHEDULED_JOB for that turn) records which
     report it produced, so report_runner can tell its own report from anything else written in
@@ -458,15 +618,19 @@ def write_report(report_id, title, blocks, type="research", report_type=None,
                 from the environment. png / jpg / jpeg / webp / gif, ≤2MB each.
 
     A footnote id used more than once is joined into one footnote line (`unique_footnotes`).
-    Nothing else here is validated beyond the report id, the image file names (a name
-    becomes a path on this disk, so it may not be one) and the cap of CITED_IMAGES_MAX
-    image blocks carrying `source` (the api has no such cap): the api is the only validator,
-    and a second copy of the rules on this side would drift and start refusing reports
-    the platform accepts. A rejected report lands in `reports/failed/` with the
-    api's message (it names the offending field path) in `upload_errors.log`.
+    The rules live in one place, the api: before anything is written the report goes to its
+    validator (`_platform_check`, no copy of the rules here), and a refusal raises ValueError
+    with its message (it names the offending field path) and writes nothing — fix it and call
+    again with the same id. With no verdict (no machine token, offline, timeout, an older api)
+    the report is written unchecked and a refusal at upload lands in `reports/failed/` with the
+    message in `upload_errors.log`. Checked here as well: the report id, the image file names
+    (a name becomes a path on this disk, so it may not be one) and the cap of CITED_IMAGES_MAX
+    image blocks carrying `source` (the api has no such cap).
     For `type="research"` three points of the §7b skeleton (title width, the lead's first
-    sentence, a `kpi_row` right after the lead), a baseline `delta` on a non-neutral KPI cell
-    and a missing `meta.shareable` are printed as `WARNING:`
+    sentence, a `kpi_row` right after the lead), a body or key-point sentence over two numbers,
+    a body table over 4 columns by 8 rows, an argument section that does not close on a bold
+    sentence, a baseline `delta` on a non-neutral KPI cell and a missing `meta.shareable` are
+    printed as `WARNING:`
     lines, as is a `shareable` that is not a bool or sits on another type — advice,
     never a refusal.
     """
@@ -521,6 +685,7 @@ def _write(asked, report_id, title, blocks, type, report_type, created_at, meta,
         version = "1.1"
     doc = {"schema_version": version, "id": report_id, "type": type,
            "title": title, "created_at": created_at, "blocks": blocks}
+    _platform_check(doc)   # before any file: a refused report leaves nothing behind
 
     os.makedirs(REPORTS_DIR, exist_ok=True)
     # Pictures first, JSON last — the report landing is what makes the set visible to
@@ -583,7 +748,7 @@ def _write(asked, report_id, title, blocks, type, report_type, created_at, meta,
     else:
         print(f"[report] {report_id}.json written. The uploader moves it to reports/sent/, so do not "
               f"read reports/{report_id}.json back; if you need it again, open "
-              f"reports/sent/{report_id}.json. It appears in the workspace Reports list (Reports in the sidebar) shortly. "
+              f"reports/sent/{report_id}.json. It appears in the workspace Reports list (web: the sidebar; desktop: the bottom-left menu, older app versions: the sidebar) shortly. "
               "Nothing to check; reply now.")
     # 報告已經打開(或在清單裡)了:聊天只講結論,不把報告再念一遍(設計稽核 B6;canon Copy › 文案密度)
     print("[report] Chat reply: one or two sentences after the one saying where the report is - ONE conclusion and "
@@ -767,6 +932,166 @@ def scheduled_agent_available():
         return False
 
 
+_AGENT_TEMPLATES = ("tw_market_brief", "tw_close_brief", "crypto_market_brief", "symbol_brief", "research_pack")
+NO_AGENT_NOTE = ("NOTE: this job's run.py is not a template or custom-recipe call, so a scheduled run cannot write "
+                 "the AI commentary for it: every run is the plain data report, and no points are spent on it. "
+                 "Tell the user that in one sentence, or rebuild it on a template or a custom recipe "
+                 "(references/reports.md §8 › Scheduled agent runs).")
+
+
+def agent_template_call(script):
+    """Whether a scheduled agent run can build this run.py: run.py is only imports, the workspace pin and one
+    template call (whitelist below), every argument a literal and no `extra`. Mirrors the runtime's sched_pack.template_call (tests/check_sched_report_tools.py runs both)."""
+    try:
+        tree = ast.parse(script)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    body = list(tree.body)
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+            and isinstance(body[0].value.value, str):
+        body = body[1:]   # docstring
+    # 白名單:頂層只有 os／sys／lib.report_templates 的 import、sys.path 的 insert／append,最後是那一個模板呼叫
+    # (program 認得的形狀,或整段放在 `if __name__ == "__main__":` 裡)。其他任何語句都可能改變實際跑的是什麼,一律不算。
+    funcs, mods, plain, bound, rest = {}, set(), set(), [], []
+    for st in body:
+        if isinstance(st, ast.ImportFrom):
+            if st.level != 0:
+                return None
+            for a in st.names:
+                if a.name == "*":
+                    return None
+                if st.module == "lib.report_templates":
+                    if a.asname is None and (a.name in _AGENT_TEMPLATES or a.name in ("publish", "headers_from_env")):
+                        funcs[a.name] = a.name
+                elif st.module == "lib" and a.name == "report_templates":
+                    mods.add(a.asname or a.name)
+                else:   # 別的模組的 import 會先跑那個模組(例:改 sys.modules),不算
+                    return None
+                bound.append(a.asname or a.name)
+        elif isinstance(st, ast.Import):
+            for a in st.names:
+                if a.name == "lib.report_templates":
+                    mods.add(a.asname or a.name)
+                    if a.asname:
+                        bound.append(a.asname)
+                elif a.asname is None and a.name in ("os", "sys"):
+                    plain.add(a.name)
+                    bound.append(a.name)
+                else:
+                    return None
+        else:
+            rest.append(st)
+    if len(bound) != len(set(bound)):
+        return None
+    if "lib" in bound:
+        mods.discard("lib.report_templates")
+
+    def module_ref(node):
+        if isinstance(node, ast.Name):
+            return node.id in mods
+        return (isinstance(node, ast.Attribute) and node.attr == "report_templates" and isinstance(node.value, ast.Name)
+                and node.value.id == "lib" and "lib.report_templates" in mods)
+
+    def named(func, want):
+        if isinstance(func, ast.Name):
+            return funcs.get(func.id) in want
+        return isinstance(func, ast.Attribute) and func.attr in want and module_ref(func.value)
+
+    def tpl(node):
+        return node if isinstance(node, ast.Call) and named(node.func, _AGENT_TEMPLATES) else None
+
+    def publish_of(node, arg_ok):
+        return (isinstance(node, ast.Call) and named(node.func, ("publish",)) and len(node.args) == 1
+                and not node.keywords and arg_ok(node.args[0]))
+
+    def is_var(node, var):
+        return isinstance(node, ast.Name) and node.id == var
+
+    def program(stmts):
+        """The template call the statements make, or None. Accepted: `publish(<模板>(…))` or `<模板>(…)` alone; or
+        `pack = <模板>(…)`, then optionally `print(pack.describe())`, then optionally `publish(pack)`
+        (references/reports.md §1b's shape)."""
+        if len(stmts) == 1 and isinstance(stmts[0], ast.Expr):
+            v = stmts[0].value
+            return v.args[0] if publish_of(v, tpl) else tpl(v)
+        if not (stmts and isinstance(stmts[0], ast.Assign) and len(stmts[0].targets) == 1
+                and isinstance(stmts[0].targets[0], ast.Name)):
+            return None
+        var = stmts[0].targets[0].id
+        if var in bound or var == "print":
+            return None
+        more = list(stmts[1:])
+        if more and isinstance(more[0], ast.Expr) and "print" not in bound:
+            v = more[0].value
+            if (isinstance(v, ast.Call) and isinstance(v.func, ast.Name) and v.func.id == "print" and not v.keywords
+                    and len(v.args) == 1 and isinstance(v.args[0], ast.Call) and not v.args[0].args
+                    and not v.args[0].keywords and isinstance(v.args[0].func, ast.Attribute)
+                    and v.args[0].func.attr == "describe" and is_var(v.args[0].func.value, var)):
+                more.pop(0)
+        if more and isinstance(more[0], ast.Expr) and publish_of(more[0].value, lambda a: is_var(a, var)):
+            more.pop(0)
+        return None if more else tpl(stmts[0].value)
+
+    def path_expr(node):   # os.getcwd()／__file__,經 os.path.dirname／abspath／realpath／join 組起來;
+        # 字串常值只准當 join 後段的 '.'／'..'(裸路徑會讓純資料版 import 到 workspace 以外的 lib)
+        if isinstance(node, ast.Name):
+            return node.id == "__file__"
+        if not (isinstance(node, ast.Call) and not node.keywords and isinstance(node.func, ast.Attribute)
+                and "os" in plain):
+            return False
+        f = node.func
+        if isinstance(f.value, ast.Name) and f.value.id == "os":
+            return f.attr == "getcwd" and not node.args
+        if not (f.attr in ("dirname", "abspath", "realpath", "join") and isinstance(f.value, ast.Attribute)
+                and f.value.attr == "path" and isinstance(f.value.value, ast.Name) and f.value.value.id == "os"
+                and node.args and path_expr(node.args[0])):
+            return False
+        if f.attr != "join":
+            return len(node.args) == 1
+        return all(path_expr(a) or isinstance(a, ast.Constant) and a.value in (".", "..") for a in node.args[1:])
+
+    def pin(st):   # sys.path.insert(0, <path>) 或 sys.path.append(<path>):只動 import 路徑
+        v = st.value if isinstance(st, ast.Expr) else None
+        if not (isinstance(v, ast.Call) and not v.keywords and isinstance(v.func, ast.Attribute)
+                and isinstance(v.func.value, ast.Attribute) and v.func.value.attr == "path"
+                and isinstance(v.func.value.value, ast.Name) and v.func.value.value.id == "sys" and "sys" in plain):
+            return False
+        if v.func.attr == "insert":
+            return (len(v.args) == 2 and isinstance(v.args[0], ast.Constant) and v.args[0].value == 0
+                    and path_expr(v.args[1]))
+        return v.func.attr == "append" and len(v.args) == 1 and path_expr(v.args[0])
+
+    while rest and pin(rest[0]):
+        rest.pop(0)
+    c = None
+    if len(rest) == 1 and isinstance(rest[0], ast.If):
+        st = rest[0]
+        t_ = st.test
+        if (not st.orelse and isinstance(t_, ast.Compare) and isinstance(t_.left, ast.Name)
+                and t_.left.id == "__name__" and len(t_.ops) == 1 and isinstance(t_.ops[0], ast.Eq)
+                and len(t_.comparators) == 1 and isinstance(t_.comparators[0], ast.Constant)
+                and t_.comparators[0].value == "__main__"):
+            c = program(st.body)
+    else:
+        c = program(rest)
+    if c is None:
+        return None
+    try:
+        args = [ast.literal_eval(a) for a in c.args]
+        kwargs = {}
+        for k in c.keywords:
+            if k.arg is None or k.arg == "extra":
+                return None
+            if k.arg == "headers" and isinstance(k.value, ast.Call) and not k.value.args and not k.value.keywords \
+                    and named(k.value.func, ("headers_from_env",)):
+                continue   # = 模板沒帶 headers 時自己用的那一份
+            kwargs[k.arg] = ast.literal_eval(k.value)
+        call = {"fn": c.func.id if isinstance(c.func, ast.Name) else c.func.attr, "args": args, "kwargs": kwargs}
+        return json.loads(json.dumps(call))
+    except (ValueError, TypeError, SyntaxError, RecursionError, MemoryError):
+        return None
+
+
 def register_schedule(id, title, prompt, cron, human, script, enabled=True, tz=None, agent_consent=None):
     """Register (or update) a scheduled report: writes `report_jobs/<id>/run.py` and
     `job.json`. Returns the job directory. The runtime reads that file, fires the script
@@ -794,7 +1119,9 @@ def register_schedule(id, title, prompt, cron, human, script, enabled=True, tz=N
             said yes; False when they withdraw it; None (default) keeps what the job had — an
             edit does not drop it. Without it the job runs data-only, as every job registered
             before this existed does. True needs `scheduled_agent_available()` and a cron that
-            fires at most hourly (one fixed minute) (references/reports.md §8).
+            fires at most hourly (one fixed minute) (references/reports.md §8). Only a template or
+            custom-recipe job gets the AI commentary; any other run.py prints a NOTE that its runs
+            stay data only.
     tz      IANA zone the cron is read in. Leave it out: it is taken from the machine's
             own setting (`state/timezone`, written by the platform from the user's
             browser). If that is missing this raises — ask the user which time zone they
@@ -826,8 +1153,7 @@ def register_schedule(id, title, prompt, cron, human, script, enabled=True, tz=N
     now = int(time.time())
     created_at, prev_consent = now, False
     try:
-        with open(os.path.join(job_dir, "job.json"), encoding="utf-8") as f:
-            prev = json.load(f)
+        prev = load_json(os.path.join(job_dir, "job.json"), encoding="utf-8")
         if (isinstance(prev, dict) and isinstance(prev.get("created_at"), int)
                 and not isinstance(prev["created_at"], bool)):
             created_at = prev["created_at"]
@@ -856,6 +1182,8 @@ def register_schedule(id, title, prompt, cron, human, script, enabled=True, tz=N
         doc["agent_consent"] = True
     _write_text_atomic(os.path.join(job_dir, "job.json"),
                        json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+    if agent_consent and not os.path.isfile(os.path.join(job_dir, "recipe.json")) and agent_template_call(script) is None:
+        print(NO_AGENT_NOTE)
     return job_dir
 
 
@@ -873,8 +1201,7 @@ def list_schedules():
         if not os.path.isdir(d):
             continue
         try:
-            with open(os.path.join(d, "job.json"), encoding="utf-8") as f:
-                doc = json.load(f)
+            doc = load_json(os.path.join(d, "job.json"), encoding="utf-8")
             if not isinstance(doc, dict):
                 raise ValueError("not an object")
         except (OSError, ValueError) as e:

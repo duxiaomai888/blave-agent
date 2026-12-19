@@ -206,7 +206,11 @@ const ackCalls = (w) => w.posts.filter((p) => p.u.indexOf("/ack") >= 0).length;
   t("delete_strategy 只收 {name},name 過機器端那條 regex;update 不再是這個 app 送的指令(用本機 app 不觸發雲端 agent 回合)",
     M.cloudArgsOk("delete_strategy", { name: "btc_4h-v2" }) && !M.cloudArgsOk("delete_strategy", { name: "../x" }) && !M.cloudArgsOk("delete_strategy", { name: "a".repeat(65) })
     && !M.cloudArgsOk("delete_strategy", { name: "a", x: 1 }) && !M.cloudArgsOk("delete_strategy", {}) && !M.cloudArgsOk("delete_strategy", { name: 3 })
-    && !M.cloudArgsOk("update", {}) && !M.cloudArgsOk("halt", {}) && !M.cloudArgsOk("delete_strategy", null) && JSON.stringify(M.CLOUD_ONLY_COMMANDS) === '["delete_strategy"]');
+    && !M.cloudArgsOk("update", {}) && !M.cloudArgsOk("halt", {}) && !M.cloudArgsOk("delete_strategy", null) && JSON.stringify(M.CLOUD_ONLY_COMMANDS) === '["delete_strategy","workspace_update"]');
+  // 0.1.60 更新雲端主機改送機器直接指令:不收任何參數(沒有 ref、沒有 --allow 清單;機器與 api 兩邊也都拒)
+  t("workspace_update 只收空物件:任何參數、陣列、null 都拒",
+    M.cloudArgsOk("workspace_update", {}) && !M.cloudArgsOk("workspace_update", { ref: "main" }) && !M.cloudArgsOk("workspace_update", { allow: [] })
+    && !M.cloudArgsOk("workspace_update", []) && !M.cloudArgsOk("workspace_update", null) && !require("../shell/daemon").UI_COMMANDS.has("workspace_update"));
 
   // ── 雲端連交易所(S5)──
   { const shape = (k, s) => /^[A-Za-z0-9]{8,}$/.test(k) && /^[A-Za-z0-9]{8,}$/.test(s);
@@ -241,8 +245,24 @@ const ackCalls = (w) => w.posts.filter((p) => p.u.indexOf("/ack") >= 0).length;
       R("ValueError: IP_OR_KEY: rejected by binance").code === "IP_OR_KEY" && R("ValueError: BAD_SECRET: x").code === "BAD_SECRET"
       && R("ValueError: RATE_LIMITED: HTTPError 429").code === "RATE_LIMITED" && R("ValueError: RATE_LIMITED: HTTPError 418 banned").code === "RATE_BANNED"
       && R("ValueError: RATE_LIMITED: backing off 40s").code === "RATE_BACKOFF");
-    t("連接結果:WITHDRAW_ENABLED 是認得的代號(提領開著主機擋下);不認得的代號走一般拒絕(原文截 200)", R("ValueError: WITHDRAW_ENABLED: 這把金鑰有提領權限").code === "WITHDRAW_ENABLED" && M.CONNECT_CODES.includes("WITHDRAW_ENABLED")
+    t("連接結果:提領不再擋(Wei 2026-10-15),WITHDRAW_ENABLED 不在表上;舊 runtime 送來的和其他不認得的代號都走一般拒絕(原文截 200)", !M.CONNECT_CODES.includes("WITHDRAW_ENABLED")
+      && R("ValueError: WITHDRAW_ENABLED: 這把金鑰有提領權限").code === "REJECTED" && /WITHDRAW_ENABLED/.test(R("ValueError: WITHDRAW_ENABLED: x").detail.error)
       && R("ValueError: EVIL_CODE: " + "z ".repeat(500)).code === "REJECTED" && R("boom " + "z ".repeat(500)).detail.error.length === 200);
+    { const V = (e, sec) => M.interpretVenueBind({ ok: false, error: e }, sec || {}), K = "Ab1CdE2fGh3IjK4lMn5OpQ6rSt7UvW8x";
+      const a = V("ValueError: LIB_BROKEN: lib/account_okx.py could not load (SyntaxError: invalid syntax, line 12) — not saved");
+      const b = V("ValueError: LIB_BROKEN: lib/account_bybit.py could not load (ImportError: No module named 'pybit')");
+      const c = V("ValueError: LIB_BROKEN: lib/account_okx.py could not load (RuntimeError: " + K + ")", { OKX_API_KEY: K });
+      const d = V("ValueError: LIB_BROKEN: lib/account_okx.py could not load (" + "y".repeat(400) + ")");
+      t("本機綁定 LIB_BROKEN(lib 在、import 失敗):自己的代號,reason = 冒號後整句,「— not saved」尾巴有沒有都收",
+        a.ok === false && a.code === "LIB_BROKEN" && a.detail.reason === "lib/account_okx.py could not load (SyntaxError: invalid syntax, line 12)"
+        && b.code === "LIB_BROKEN" && b.detail.reason === "lib/account_bybit.py could not load (ImportError: No module named 'pybit')");
+      t("LIB_BROKEN 的 reason 也遮金鑰、截 200;不在 CONNECT_CODES(表上的代號會丟掉原因)",
+        c.code === "LIB_BROKEN" && c.detail.reason.indexOf(K) < 0 && /•••/.test(c.detail.reason) && d.code === "LIB_BROKEN" && d.detail.reason.length <= 200 && !M.CONNECT_CODES.includes("LIB_BROKEN"));
+      t("LIB_BROKEN 不吃掉旁邊幾條:NO_CHECK / REJECTED / UNKNOWN 照舊;句中提到 LIB_BROKEN 不算",
+        V("ValueError: no permission check exists for okx on this workspace (run 更新 blave agent first) — not saved").code === "NO_CHECK"
+        && V("ValueError: REJECTED: okx did not accept this key (RuntimeError: 50113) — not saved").code === "REJECTED"
+        && V("ValueError: UNKNOWN: okx's account answer could not be read — not saved").code === "UNKNOWN"
+        && V("RuntimeError: wrapped ValueError: LIB_BROKEN: x").code === "SEND_FAILED"); }
     t("連接結果:被拒原文用這一次送出的金鑰值再遮一次(模擬那三個不是祕密,不遮)", (() => {
       const r = M.interpretConnect({ ok: false, kind: "rejected", error: "boom KEYaaaaaaaa / SECbbbbbbbb paper" }, { BINANCE_API_KEY: "KEYaaaaaaaa", BINANCE_SECRET_KEY: "SECbbbbbbbb", PAPER_API_KEY: "paper" });
       return r.code === "REJECTED" && !/KEYaaaaaaaa|SECbbbbbbbb/.test(r.detail.error) && /paper/.test(r.detail.error); })()
@@ -262,8 +282,154 @@ const ackCalls = (w) => w.posts.filter((p) => p.u.indexOf("/ack") >= 0).length;
   { const mainSrc = fs.readFileSync(path.join(__dirname, "..", "shell", "main.js"), "utf8");
     const h = (mainSrc.match(/\n  handle\("cloud-connect"[\s\S]*?\n  \}, cxDenied\);/) || [""])[0];
     t("main.js:cloud-connect 走 handle()(只收自家頁面)、送的是 credentials + connectSecrets 的 secrets、每次新的 request_id(不帶第四個參數)、不跑本機 Binance 檢查",
-      h.length > 100 && /cloudCmd\(\)\.send\("credentials", \{\}, built\.secrets\);/.test(h) && !/binanceLink|binance_check|requestId/.test(h.replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, ""))
-      && /cloudConnect: \(a\) => ipcRenderer\.invoke\("cloud-connect", \{ venue: a && a\.venue, apiKey: a && a\.apiKey, secret: a && a\.secret, passphrase: a && a\.passphrase \}\)/.test(fs.readFileSync(path.join(__dirname, "..", "shell", "preload.js"), "utf8"))); }
+      h.length > 100 && /cloudCmd\(\)\.send\("credentials", \{\}, built\.secrets, \{ keyChangeCode: code, lang: a && a\.lang \}\);/.test(h) && !/binanceLink|binance_check|requestId/.test(h.replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, ""))
+      && /cloudConnect: \(a\) => ipcRenderer\.invoke\("cloud-connect", \{ venue: a && a\.venue, apiKey: a && a\.apiKey, secret: a && a\.secret, passphrase: a && a\.passphrase, keyChangeCode: a && a\.keyChangeCode, lang: a && a\.lang \}\)/.test(fs.readFileSync(path.join(__dirname, "..", "shell", "preload.js"), "utf8"))); }
+
+  // ── 改金鑰驗證碼關卡(api app_auth.key_change_gate):403 / 429 的代號與明細、帶碼重送換一顆 request_id ──
+  { const UNTIL = "2026-10-31T08:00:00+00:00";
+    const v = M.interpret({ status: 403, body: { error_code: "KEY_CHANGE_VERIFY", until: UNTIL, retry_after: 100, sent: false, reason: "cooldown" } });
+    const lk = M.interpret({ status: 429, body: { error_code: "VERIFY_LOCKED", until: UNTIL } });
+    t("關卡:403 三個代號原樣、429 VERIFY_LOCKED 不當一般限速;明細只收 until / sent / 認得的 reason",
+      v.code === "KEY_CHANGE_VERIFY" && v.gate.until === UNTIL && v.gate.sent === false && v.gate.reason === "cooldown"
+      && ["KEY_CHANGE_CODE_INVALID", "KEY_CHANGE_CODE_EXPIRED"].every((c) => M.interpret({ status: 403, body: { error_code: c, until: UNTIL } }).code === c)
+      && lk.code === "VERIFY_LOCKED" && lk.gate.until === UNTIL && M.interpret({ status: 429, body: {} }).code === "RATE_LIMITED"
+      && M.interpret({ status: 403, body: { error_code: "KEY_CHANGE_VERIFY", until: "nope", reason: "x " + SKEY } }).gate.until === null
+      && M.interpret({ status: 403, body: { error_code: "KEY_CHANGE_VERIFY", reason: "weird" } }).gate.reason === null
+      && M.interpret({ status: 403, body: { error_code: "OTHER" } }).code === "BAD_RESPONSE");
+    t("關卡的代號都是 undelivered(api 在佔 request_id 之前就擋)",
+      ["KEY_CHANGE_VERIFY", "KEY_CHANGE_CODE_INVALID", "KEY_CHANGE_CODE_EXPIRED", "VERIFY_LOCKED", "KEY_CHANGE_CHECK_UNAVAILABLE"].every((c) => M.KIND[c] === "undelivered"));
+    let n = 0;
+    const w = world({ cmdRes: () => (++n === 1 ? { status: 403, body: { error_code: "KEY_CHANGE_VERIFY", until: UNTIL, sent: true } } : queued()),
+      ackRes: ackDone({ cmd: "credentials", result: { credentials: 2, binance: null } }) });
+    const sec = { BINANCE_API_KEY: KEY, BINANCE_SECRET_KEY: SKEY };
+    const r1 = await w.cmd.send("credentials", {}, sec, { lang: "zh" });
+    const r2 = await w.cmd.send("credentials", {}, sec, { keyChangeCode: "123456", lang: "zh" });
+    const b1 = w.posts[0].b, b2 = w.posts[1].b;
+    t("關卡:第一趟沒帶碼、回 gate 明細;帶碼重送 body 多 key_change_code、request_id 換一顆;lang 只收 zh / en",
+      !r1.ok && r1.error === "KEY_CHANGE_VERIFY" && r1.kind === "undelivered" && r1.gate.sent === true
+      && !("key_change_code" in b1) && b1.lang === "zh" && b2.key_change_code === "123456" && b2.request_id !== b1.request_id && r2.ok
+      && M.interpretConnect(r1, sec).code === "KEY_CHANGE_VERIFY" && M.interpretConnect(r1, sec).detail.until === UNTIL);
+    const w2 = world({ ackRes: ackDone() });
+    await w2.cmd.send("halt", {}, null, { keyChangeCode: "123456", lang: "zh" });
+    await w2.cmd.send("credentials", {}, sec, { keyChangeCode: "12345x", lang: "fr" });
+    t("關卡:碼與 lang 只隨 credentials／sinopac_pfx;形狀不對的碼、不認得的語言不送",
+      !("key_change_code" in w2.posts[0].b) && !("lang" in w2.posts[0].b)
+      && !("key_change_code" in w2.posts[2].b) && !("lang" in w2.posts[2].b));
+    // 永豐的金鑰封在 sinopac_pfx 裡(api agent_command.KEY_BIND_COMMANDS):碼與 lang 隨它;拿公鑰的 sinopac_pfx_key、其他永豐指令不帶
+    const w3 = world({ ackRes: ackDone() }), o3 = { keyChangeCode: "123456", lang: "en" };
+    for (const c of ["sinopac_pfx", "sinopac_pfx_key", "sinopac_probe", "capital_pfx"]) await w3.cmd.send(c, {}, null, o3);
+    const b3 = w3.posts.filter((p) => p.u.indexOf("/ack") < 0).map((p) => p.b);
+    t("關卡:sinopac_pfx 帶碼與 lang(碼一樣要 6 碼);sinopac_pfx_key／sinopac_probe／capital_pfx 不帶;KEY_GATE_CMDS = api KEY_BIND_COMMANDS",
+      b3.length === 4 && b3[0].cmd === "sinopac_pfx" && b3[0].key_change_code === "123456" && b3[0].lang === "en"
+      && b3.slice(1).every((b) => !("key_change_code" in b) && !("lang" in b))
+      && JSON.stringify(M.KEY_GATE_CMDS) === JSON.stringify(["credentials", "sinopac_pfx"]));
+    const w4 = world({ ackRes: ackDone() });
+    await w4.cmd.send("sinopac_pfx", {}, null, { keyChangeCode: "12345x", lang: "fr" });
+    t("關卡:sinopac_pfx 形狀不對的碼、不認得的語言不送", !("key_change_code" in w4.posts[0].b) && !("lang" in w4.posts[0].b));
+    const spH = (/handle\("sinopac-cloud-upload", \(_e, a\) => \{[\s\S]*?\n    \}, spDenied\);/.exec(fs.readFileSync(path.join(__dirname, "..", "shell", "main.js"), "utf8")) || [""])[0];
+    t("主行程 sinopac-cloud-upload:碼先過 KEY_CHANGE_CODE_RE 才往下交,lang 原樣給 cloudcmd 再驗",
+      /const CC = require\("\.\/cloudcmd"\);/.test(spH) && /const code = CC\.KEY_CHANGE_CODE_RE\.test\(s\("keyChangeCode"\)\) \? s\("keyChangeCode"\) : null;/.test(spH)
+      && /keyChangeCode: code, lang: s\("lang"\) \}\)/.test(spH));
+    const CCap = require("../shell/cloud_capital.js");
+    const cap = CCap.createCapital({ send: async () => r1 });
+    const sc = await cap.saveCreds({ id: "A123456789", pw: "pw1234" });
+    t("雲端群益:關卡代號原樣、明細同連接框(畫面走同一套輸碼流程)", sc.code === "KEY_CHANGE_VERIFY" && sc.detail.until === UNTIL && sc.detail.sent === true);
+    let seen = null; const cap2 = CCap.createCapital({ send: async (c, a, sx, o) => { seen = o; return r1; } });
+    await cap2.saveCreds({ id: "A123456789", pw: "pw1234", keyChangeCode: "654321", lang: "en" });
+    const mainSrc2 = fs.readFileSync(path.join(__dirname, "..", "shell", "main.js"), "utf8");
+    t("雲端群益:碼與語言交給 cloudCmd.send 的第四個參數(cloudcmd 再驗形狀、鑄新的 request_id)", seen && seen.keyChangeCode === "654321" && seen.lang === "en"
+      && /send: \(cmd, args, secrets, o\) => cloudCmd\(\)\.send\(cmd, cmd === "credentials_remove" \? \{ \.\.\.args, \.\.\.clearBookArg\(cloudHost\(\)\) \} : args, secrets, o\)/.test(mainSrc2)); }
+
+  // ── 畫面:驗證碼那一步的狀態機(trade.js kcView／kcNext／kcStatusText,連接框與雲端群益共用)與雲端群益送出流程(capital.js capSaveCreds)──
+  { const rd = (f) => fs.readFileSync(path.join(__dirname, "..", "shell", "renderer", f), "utf8");
+    const fn = (src, name) => { const i = src.indexOf((src.indexOf("async function " + name + "(") >= 0 ? "async " : "") + "function " + name + "("); return src.slice(i, src.indexOf("\n}", i) + 2); };
+    const cst = (src, name) => { const m = new RegExp("^const " + name + " = [^\\n]*;$", "m").exec(src); return m ? m[0] : ""; };
+    const T = { "cx.kc.expired": "驗證碼過期了。", "cx.kc.cooldown": "剛寄過驗證碼，請先收信。", "cx.kc.sent": "已寄。", "cx.kc.limited": "達上限。" };
+    const tr = rd("trade.js");
+    const ev = [];
+    const K = new Function("ev", "T", "const t = (k) => T[k] || k; const trStamp = (x) => x; const kcTrack = (step) => ev.push(step);\n"
+      + ["KC_GATE", "KC_REASON", "KC_TEXT", "kcReady"].map((n) => cst(tr, n)).join("\n") + "\n" + ["kcView", "kcStatusText", "kcNext"].map((n) => fn(tr, n)).join("\n")
+      + "\nreturn { kcView, kcStatusText, kcNext, kcReady };")(ev, T);
+    const V = (code, detail, expired) => K.kcView({ code, detail: detail || {}, expired });
+    const sent = V("KEY_CHANGE_VERIFY", { sent: true }), inv = K.kcView({ code: "KEY_CHANGE_CODE_INVALID" }, V("KEY_CHANGE_VERIFY", { sent: false, reason: "limited", until: "U" }));
+    const lock = V("VERIFY_LOCKED", { until: "U" }), noMail = V("KEY_CHANGE_VERIFY", { sent: false, until: "U" });
+    const failExp = V("KEY_CHANGE_VERIFY", { sent: false, reason: "send_failed", until: "U" }, true), coolExp = V("KEY_CHANGE_VERIFY", { sent: false, reason: "cooldown", until: "U" }, true);
+    const limExp = V("KEY_CHANGE_VERIFY", { sent: false, reason: "limited", until: "U" }, true), resent = V("KEY_CHANGE_VERIFY", { sent: true }, true);
+    t("kcView:寄出可輸、碼錯沿用上一句與時間句、鎖住與沒有 email 停用輸入且帶時間句、紅字只有碼錯與鎖住",
+      sent.status === "sent" && !sent.err && !sent.dead && !sent.until && inv.status === "limited" && inv.err === "invalid" && inv.until === "U"
+      && lock.dead && lock.err === "locked" && lock.until === "U" && !lock.status && noMail.status === "noemail" && noMail.dead && noMail.until === "U" && !noMail.err
+      && [V("KEY_CHANGE_VERIFY", { sent: false, reason: "limited" }), V("KEY_CHANGE_VERIFY", { sent: false, reason: "send_failed" }), noMail, coolExp, resent].every((v) => !v.err));
+    t("kcView／kcStatusText:過期重寄成功只講 resent;冷卻接在過期後;寄不出不接過期;過期＋達上限停用輸入、只講過期＋時間句",
+      resent.status === "resent" && !resent.expired && K.kcStatusText(coolExp) === "驗證碼過期了。剛寄過驗證碼，請先收信。" && !coolExp.dead && !coolExp.until
+      && !failExp.expired && K.kcStatusText(failExp) === "cx.kc.failed" && failExp.until === "U"
+      && limExp.dead && K.kcStatusText(limExp) === "驗證碼過期了。" && limExp.until === "U" && K.kcStatusText(lock) === "");
+    let kc = K.kcNext(null, { code: "KEY_CHANGE_VERIFY", detail: { sent: true } }); const shown = !!kc && kc.code === "" && ev.join() === "shown";
+    kc.code = "111111"; kc = K.kcNext(kc, { code: "KEY_CHANGE_CODE_INVALID" });
+    const und = K.kcNext({ code: "123456", view: sent }, { code: "UNDELIVERED" }), passed = K.kcNext({ code: "123456", view: sent }, { code: "REJECTED" }), none = K.kcNext(null, { code: "OK" });
+    const locked = K.kcNext({ code: "", view: sent }, { code: "VERIFY_LOCKED", detail: {} });
+    t("kcNext:要碼出現(shown 一次)、錯碼清空不重送 shown、鎖住留在這一步(dead,送 locked)、其他退回表單;沒送到不算 ok、過了關卡送 ok、沒在驗證的成功不送",
+      shown && kc.code === "" && kc.view.err === "invalid" && und === null && passed === null && none === null && locked && locked.view.dead && ev.join() === "shown,ok,locked");
+    t("kcReady:滿 6 位數字、不在死路才能按", K.kcReady({ code: "123456", view: sent }) && !K.kcReady({ code: "12345", view: sent }) && !K.kcReady({ code: "123456", view: lock }) && !K.kcReady(null));
+    // capSaveCreds:錯碼留在這一步重輸、過期不帶碼再送一次、每趟都經主行程(主行程鑄新的 request_id)、通過送 ok、then 記在這一步給「確認」用
+    const q = [], calls = [], said = []; let CAP = { kc: { code: "", view: sent }, id: "A123456789", pw: "pw", busy: false, msg: null };
+    const window = { blave: { capitalCreds: async (id, pw, o) => { calls.push(o.keyChangeCode || null); return q.shift(); } } };   // eslint-disable-line no-unused-vars
+    const capDown = () => false, capCC = () => null, capPaint = () => {}, kcFocus = () => {}, capTrack = () => {}, srSay = (x) => said.push(x), kcSay = (v) => v.status || v.err;   // eslint-disable-line no-unused-vars
+    const LANG = "zh", kcNext = K.kcNext, kcReady = K.kcReady;   // eslint-disable-line no-unused-vars
+    const capSaveCreds = eval("(" + fn(rd("capital.js"), "capSaveCreds") + ")");
+    ev.length = 0;
+    CAP.kc.code = "12"; const r0 = await capSaveCreds();
+    const then = async () => {};
+    q.push({ code: "KEY_CHANGE_CODE_INVALID", detail: {} }); CAP.kc.code = "111111"; await capSaveCreds(then);
+    const afterInvalid = CAP.kc && CAP.kc.code === "" && CAP.kc.view.err === "invalid" && CAP.kc.then === then && CAP.msg === null;
+    q.push({ code: "KEY_CHANGE_CODE_EXPIRED", detail: {} }, { code: "KEY_CHANGE_VERIFY", detail: { sent: true } }); CAP.kc.code = "222222"; await capSaveCreds(then);
+    const afterExpired = !!CAP.kc && CAP.kc.view.status === "resent";
+    q.push({ code: "OK" }); CAP.kc.code = "333333"; const ok = await capSaveCreds(then);
+    t("capSaveCreds:碼沒滿 6 位不送、錯碼留在這一步、過期自動不帶碼再送、通過收起並送 ok",
+      r0 === false && CAP.kc === null && ok === true && afterInvalid && afterExpired && JSON.stringify(calls) === JSON.stringify(["111111", "222222", null, "333333"]) && ev.join() === "ok");
+    // 送碼途中按了取消(CAP.kc 被清掉):沒過的結果不上畫面、不重開這一步
+    CAP.kc = { code: "444444", view: sent }; q.push({ code: "KEY_CHANGE_CODE_INVALID", detail: {} });
+    const pend = capSaveCreds(then); CAP.kc = null; await pend;
+    t("capSaveCreds:送碼途中退回表單,關卡回應不重開這一步", CAP.kc === null && CAP.msg === null);
+    // 雲端永豐 spcGo(renderer/sinopac.js):同 capSaveCreds 的關卡流程——擋下換驗證碼那一步(表單五格照舊留著)、錯碼留在這一步、
+    // 碼過期(含帶碼那趟主機回 KEY_EXPIRED、重試撞到用掉的碼)不帶碼整包再送一次、通過收起並送 ok、等回報的 cert;拿公鑰失敗不記 ok
+    { const q2 = [], up = [], said2 = [];
+      let SP = { kc: null, busy: false, msg: null, apiKey: "AK", secret: "SK", id: "A123456789", caPw: "", capw: false, fix: null, info: {}, awaitCert: null };
+      const window = { blave: { sinopacCloudUpload: async (a) => { up.push(a.keyChangeCode || null); if (a.lang !== "zh" || a.apiKey !== "AK" || a.personId !== "A123456789") up.push("BAD"); return q2.shift(); } } };   // eslint-disable-line no-unused-vars
+      const spDown = () => false, spFormReady = () => true, spPaint = () => {}, spCloud = () => true, spBurst = () => {}, spTrack = () => {}, spMsgPlace = () => "frame";   // eslint-disable-line no-unused-vars
+      const kcFocus = () => {}, srSay = (x) => said2.push(x), kcSay = (v) => v.status || v.err, LANG = "zh", kcNext = K.kcNext, kcReady = K.kcReady;   // eslint-disable-line no-unused-vars
+      const $ = (id) => (id === "cx-scrim" ? { hidden: false } : null);   // eslint-disable-line no-unused-vars
+      const spcGo = eval("(" + fn(rd("sinopac.js"), "spcGo") + ")"), code = (c) => { if (SP.kc) SP.kc.code = c; };
+      ev.length = 0;
+      q2.push({ code: "KEY_CHANGE_VERIFY", detail: { sent: true }, fromPfx: true }); await spcGo();
+      const gated = !!SP.kc && SP.kc.view.status === "sent" && !SP.busy && SP.msg === null && SP.apiKey === "AK" && SP.id === "A123456789" && ev.join() === "shown";
+      code("12"); await spcGo(); const short = up.length === 1;
+      q2.push({ code: "KEY_CHANGE_CODE_INVALID", detail: {}, fromPfx: true }); code("111111"); await spcGo();
+      const inval = !!SP.kc && SP.kc.code === "" && SP.kc.view.err === "invalid";
+      q2.push({ code: "KEY_CHANGE_CODE_EXPIRED", detail: {}, fromPfx: true }, { code: "KEY_CHANGE_VERIFY", detail: { sent: true }, fromPfx: true }); code("222222"); await spcGo();
+      const resent = !!SP.kc && SP.kc.view.status === "resent";
+      q2.push({ code: "SENT", fromPfx: true }); code("333333"); await spcGo();
+      t("spcGo(雲端永豐):關卡擋下換驗證碼那一步且表單留著、碼沒滿 6 位不送、錯碼留在這一步、過期不帶碼整包再送、通過收起送 ok 並等回報的 cert",
+        gated && short && inval && resent && SP.kc === null && !!SP.awaitCert && SP.busy === true && SP.apiKey === "AK"
+        && JSON.stringify(up) === JSON.stringify([null, "111111", "222222", null, "333333"]) && ev.join() === "shown,ok");
+      SP = Object.assign(SP, { kc: { code: "444444", view: K.kcView({ code: "KEY_CHANGE_VERIFY", detail: { sent: true } }) }, busy: false, awaitCert: null });
+      ev.length = 0; q2.push({ code: "UNDELIVERED", error: "OFFLINE" }); await spcGo();
+      t("spcGo:拿公鑰那一步就失敗(沒 fromPfx)= 碼沒用到,退回表單講錯、不記 ok", SP.kc === null && SP.msg && SP.msg.code === "UNDELIVERED" && ev.length === 0);
+      SP.kc = { code: "555555", view: K.kcView({ code: "KEY_CHANGE_VERIFY", detail: { sent: true } }) }; SP.msg = null;
+      q2.push({ code: "KEY_CHANGE_CODE_INVALID", detail: {}, fromPfx: true });
+      const pend = spcGo(); SP.kc = null; await pend;
+      t("spcGo:送碼途中退回表單,關卡回應不重開這一步", SP.kc === null && SP.msg === null && SP.busy === false);
+      // 等回應的時候關框再開(spForget 換掉整個 SP):上一個框的關卡回應不寫進新開的框,過期也不替新框重送
+      const fresh = () => ({ kc: null, busy: false, msg: null, apiKey: "", secret: "", id: "", caPw: "", capw: false, fix: null, info: {}, awaitCert: null });
+      Object.assign(SP, { kc: null, busy: false, msg: null, awaitCert: null }); ev.length = 0; up.length = 0;
+      q2.push({ code: "KEY_CHANGE_VERIFY", detail: { sent: true }, fromPfx: true });
+      const p1 = spcGo(); SP = fresh(); await p1; const reopened = SP;
+      SP = Object.assign(fresh(), { apiKey: "AK", secret: "SK", id: "A123456789", kc: { code: "666666", view: K.kcView({ code: "KEY_CHANGE_VERIFY", detail: { sent: true } }) } });
+      q2.push({ code: "KEY_CHANGE_CODE_EXPIRED", detail: {}, fromPfx: true }, { code: "KEY_CHANGE_VERIFY", detail: { sent: true }, fromPfx: true });
+      const p2 = spcGo(); SP = fresh(); await p2;
+      t("spcGo:等回應時關框再開,新框不跳驗證碼那一步、不轉圈、不記 shown;過期那一趟不替新框重送",
+        reopened.kc === null && reopened.busy === false && reopened.awaitCert === null && SP.kc === null && SP.busy === false
+        && ev.length === 0 && JSON.stringify(up) === JSON.stringify([null, "666666"]));
+      q2.length = 0; } }
 
   // ── 原文:不 require electron、不 log、不落地 ──
   const src = fs.readFileSync(path.join(__dirname, "..", "shell", "cloudcmd.js"), "utf8");

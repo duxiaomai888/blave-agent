@@ -12,15 +12,31 @@ const wsfile = require("./wsfile");
 
 // renderer 可以要求送的指令。比 daemon 的 ALLOWED 窄:畫面上沒有的功能不開(報告排程、偏好、刪策略…
 // 在電腦版走別條路或還沒做);多開一個就是多一個 renderer 被攻破時能碰到的面。
-const UI_COMMANDS = new Set(["halt", "resume", "resume_wait", "amounts", "credentials", "credentials_remove",
-  "restart_reconciler", "retest_accounts", "close_all", "book_account_confirm", "version_restore"]);
+const UI_COMMANDS = new Set(["halt", "resume", "resume_wait", "amounts", "execution", "credentials", "credentials_remove", "close_then_unbind",
+  "restart_reconciler", "retest_accounts", "close_all", "book_account_confirm", "version_restore", "stats_refresh",
+  "manage_optimize", "manage_backtest", "manage_cancel", "rename_strategy"]);
+// manage_optimize 是 Deferred(腳本最長 120 秒才 ack),等 ack 的時間另給;雲端那條(main.js cloud-send)也用這一份
+// rename_strategy:runtime 給改名子行程 60 秒(_RENAME_TIMEOUT_S;剛開 app 冷啟動 import numpy/pandas 可能好幾秒),再加排隊,等 90 秒
+const CMD_TIMEOUT_MS = { manage_optimize: 150000, rename_strategy: 90000 };
 // 只有主行程送得出的(send(…, { trusted: true })):設定 › Agent 規則的兩個寫入(shell/agentrules.js)。不放進 UI_COMMANDS:
 // renderer 的寫入必須經過 rules-save / reply-lang-save 那兩支 IPC——「規則檔讀不到就不寫」那道閘在那裡,通用的 trade-send 繞得過它;
 // api 的雲端白名單(CLOUD_COMMANDS = UI_COMMANDS + …,api/tests/check_desktop_cloud_command.py 釘住)也就不跟著變。
 // president_local(統一本機開通,shell/president_local.js)也只有主行程送:帳密在這裡封裝,renderer 碰不到密文以外的東西;
 // 它不在 api 的任何清單(runtime local_daemon.LOCAL_ONLY)
-const MAIN_ONLY_COMMANDS = new Set(["preferences_set", "reply_lang_set", "president_local"]);
+// capital_local(群益本機開通,shell/capital_local.js)同一套:身分證與交易密碼在主行程封裝
+// sinopac_local(永豐本機開通,shell/sinopac_local.js)同一套:金鑰、身分證、憑證密碼在主行程封裝
+// touchance_local(達錢行情連接,shell/touchance_local.js):沒有憑證,但會在用戶機上起常駐行程、開本機連線,只准主行程送
+// ctpro_local(CTPro 送單,shell/ctpro_local.js):寫路徑檔(哪個資料夾的檔會被 CTPro 當成目標部位送單),只准主行程送
+// strategy_import(拉回這台電腦,shell/transfer.js down):主行程比過兩份 sha256、把檔寫進 state/transfer_in/<id>/ 之後才送,
+// 指令只帶暫存代號與雜湊;renderer 送不了,也就塞不進任意的檔
+// send() 記下最近一次真的寫出去的這幾道(trade_stopped 的用戶三類,telemetry.js STOP_USER_CMD 同一組)
+const STOP_CMDS = new Set(["halt", "close_all", "close_then_unbind", "credentials_remove", "credentials"]);
+const MAIN_ONLY_COMMANDS = new Set(["preferences_set", "reply_lang_set", "president_local", "capital_local", "sinopac_local", "touchance_local", "ctpro_local", "strategy_import"]);
 const PRESIDENT_OPS = ["setup", "cert", "secrets", "probe", "host", "test_order", "start", "stop"];   // = runtime president_connect.LOCAL_OPS
+const CAPITAL_OPS = ["setup", "bind", "secrets", "probe", "start", "stop"];   // = runtime capital_local.LOCAL_OPS
+const TOUCHANCE_OPS = ["check", "start", "stop"];   // = runtime touchance_local.LOCAL_OPS
+const CTPRO_OPS = require("./ctpro_local").OPS, CTPRO_VENUES = require("./ctpro_local").VENUES;
+const SINOPAC_OPS = require("./sinopac_local").OPS, SINOPAC_LOGIN_OPS = require("./sinopac_local").LOGIN_OPS;
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_BYTES = 16 * 1024;          // = daemon 的 MAX_BYTES;超過它會直接拒收
 const HEARTBEAT_DEAD_MS = 60 * 1000;  // 設計 §4:heartbeat_at 超過 60 秒 = daemon 死了
@@ -48,18 +64,37 @@ const TRUSTED_SETS = [
   { BINGX_API_KEY: ANY_KEY, BINGX_SECRET_KEY: ANY_KEY },
   { GATEIO_API_KEY: ANY_KEY, GATEIO_SECRET_KEY: ANY_KEY },
   { BYBIT_API_KEY: ANY_KEY, BYBIT_SECRET_KEY: ANY_KEY },
+  { STOCKCOIN_API_KEY: ANY_KEY, STOCKCOIN_SECRET_KEY: ANY_KEY },
 ];
+// Bitget 只在閘門翻開後才收(cloudcmd.BITGET_VERIFIED_MODES);解除綁定一直拿得掉
+const BITGET_SET = { BITGET_API_KEY: ANY_KEY, BITGET_SECRET_KEY: ANY_KEY, BITGET_PASSPHRASE: PASSPHRASE };
+if (require("./cloudcmd").BITGET_VERIFIED_MODES.length) TRUSTED_SETS.push(BITGET_SET);
+// Bitunix 同上(cloudcmd.BITUNIX_VERIFIED_MODES)
+const BITUNIX_SET = { BITUNIX_API_KEY: ANY_KEY, BITUNIX_SECRET_KEY: ANY_KEY };
+if (require("./cloudcmd").BITUNIX_VERIFIED_MODES.length) TRUSTED_SETS.push(BITUNIX_SET);
 const TRUSTED_CRED_KEYS = Object.assign({}, ...TRUSTED_SETS);
 // 統一的五行由 president_local 的 cert 步寫(runtime local_bind_gate);解除綁定是安全方向,renderer 可以拿掉
 // = runtime president_connect._bound_env 寫的六行(稽核 S4:少一行解綁後會留 PRESIDENT_TEST_URL)
 const PRESIDENT_ENV = ["PRESIDENT_ACCOUNT", "PRESIDENT_PASSWORD", "PRESIDENT_CA_PASSWORD", "PRESIDENT_CA_PATH", "PRESIDENT_URL", "PRESIDENT_TEST_URL"];
-const REMOVABLE = new Set([...Object.keys(CRED_KEYS), ...Object.keys(TRUSTED_CRED_KEYS), ...PRESIDENT_ENV]);
+// 群益本機的兩行(runtime capital_local._bound_env 寫的 sentinel)
+const CAPITAL_ENV = ["CAPITAL_API_KEY", "CAPITAL_PASSWORD"];
+// 永豐的五行(runtime sinopac_service.bound_env 寫的哨兵與憑證路徑;機器端用小寫名)。只有 sinopac_local 的 bind 寫得進去,renderer 可以拿掉
+const SINOPAC_ENV = ["SINOPAC_API_KEY", "SINOPAC_SECRET_KEY", "SINOPAC_CA_PASSWD", "SINOPAC_PERSON_ID", "SINOPAC_CA_PATH"];
+const REMOVABLE = new Set([...Object.keys(CRED_KEYS), ...Object.keys(TRUSTED_CRED_KEYS), ...Object.keys(BITGET_SET), ...Object.keys(BITUNIX_SET), ...PRESIDENT_ENV, ...CAPITAL_ENV, ...SINOPAC_ENV]);
 const sameKeys = (o, set) => { const a = Object.keys(o), b = Object.keys(set); return a.length === b.length && a.every((k) => Object.prototype.hasOwnProperty.call(set, k)); };
 const NAME_RE = /^[A-Za-z0-9_\-.]{1,128}$/;
+const CONTRACT_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/, CONTRACT_ROOTS = ["TXF", "MXF", "TMF"];
 const PREFS_RULES_CEILING = 100, PREFS_RULE_CHARS_CEILING = 1000;
 const PREFS_FILE_CHARS_MAX = 16000;   // = agentrules.READ_PY 的讀取上限;超過就讀不回來,設定頁變 readFail、連刪都刪不了
 const PREFS_LINE_BREAK = /[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]/;
 const REPLY_LANGS = ["zh", "cn", "en", "es", "pt", "vi", "ja"], REPLY_LANG_CUSTOM_MAX = 40;   // = runtime strategy_reporter
+function execSpecOk(s) {
+  if (!s || typeof s !== "object" || Array.isArray(s)) return false;
+  const k = Object.keys(s);
+  if (s.type === "market" || s.type === "chase") return k.length === 1;
+  if (s.type === "twap") return k.length === 2 && Number.isInteger(s.duration_min) && s.duration_min >= 1 && s.duration_min <= 1440;
+  return false;   // custom 只能由 agent 在機器上設;渲染端從不送,收了等於讓被攻破的渲染端切到某個自訂執行器
+}
 function argsOk(cmd, a, trusted) {
   if (!a || typeof a !== "object" || Array.isArray(a)) return false;
   const keys = Object.keys(a);
@@ -71,12 +106,30 @@ function argsOk(cmd, a, trusted) {
     return !!allow && Object.keys(env).every((k) => Object.prototype.hasOwnProperty.call(allow, k) && typeof env[k] === "string" && allow[k].test(env[k]));
   }
   // 解除綁定只准拿掉這一版認得的憑證 key(handler 自己也永遠不刪 blave_*)
-  if (cmd === "credentials_remove") return keys.length === 1 && Array.isArray(a.env) && a.env.length > 0 && a.env.length <= 16
+  // clear_book:只收 true(畫面說了解除後帳本清掉才帶,runtime _cmd_credentials_remove)
+  if (cmd === "credentials_remove") return keys.every((k) => k === "env" || (k === "clear_book" && a.clear_book === true)) && Array.isArray(a.env) && a.env.length > 0 && a.env.length <= 16
     && a.env.every((n) => typeof n === "string" && REMOVABLE.has(n.toUpperCase()));
+  // 平倉後解除:同一份名字,多一個選填的 request_id(機器端靠它認重送)
+  if (cmd === "close_then_unbind") return keys.every((k) => k === "env" || k === "request_id" || (k === "clear_book" && a.clear_book === true)) && Array.isArray(a.env) && a.env.length > 0 && a.env.length <= 16
+    && a.env.every((n) => typeof n === "string" && REMOVABLE.has(n.toUpperCase())) && (a.request_id === undefined || (typeof a.request_id === "string" && ID_RE.test(a.request_id)));
   if (cmd === "amounts") {
-    const m = a.amounts;
-    return m && typeof m === "object" && !Array.isArray(m) && Object.keys(m).length <= 200
-      && Object.keys(m).every((k) => NAME_RE.test(k) && typeof m[k] === "number" && isFinite(m[k]) && m[k] >= 0 && m[k] <= 1e9);
+    const m = a.amounts, c = a.contracts;
+    // if_idle:只收 true(配置頁連接後自動儲存才帶,runtime _cmd_amounts 對帳器活著就回 RECONCILER_ALIVE、什麼都不寫;spec connect-autosave R1)
+    if (!keys.every((k) => k === "amounts" || k === "contracts" || (k === "if_idle" && a.if_idle === true))) return false;
+    if (!(m && typeof m === "object" && !Array.isArray(m) && Object.keys(m).length <= 200
+      && Object.keys(m).every((k) => NAME_RE.test(k) && typeof m[k] === "number" && isFinite(m[k]) && m[k] >= 0 && m[k] <= 1e9))) return false;
+    // 台指期換執行合約(契約 txf-contract-switch §1):選填、整份送;沒帶 = 機器保留已存的。名字規則 = api agent_command,
+    // 值只收三個家族代號原字(不收 TXFR1、小寫)。策略的 SYMBOL 是不是台指期家族這裡不知道,由機器端判
+    return c === undefined || (!!c && typeof c === "object" && !Array.isArray(c) && Object.keys(c).length <= 200
+      && Object.keys(c).every((k) => CONTRACT_NAME_RE.test(k) && Object.prototype.hasOwnProperty.call(m, k) && CONTRACT_ROOTS.indexOf(c[k]) >= 0));
+  }
+  /* 下單方式(整個組合一種;= runtime _cmd_execution):execution_default 必帶;execution 是給舊 runtime 的展開 map(選填,
+     值必須跟 execution_default 一樣——兩份講不同的話,新舊 runtime 會照不同的那份下單)。custom 拒收(見 execSpecOk) */
+  if (cmd === "execution") {
+    if (!keys.every((k) => k === "execution_default" || k === "execution") || !execSpecOk(a.execution_default)) return false;
+    const m = a.execution;
+    return m === undefined || (!!m && typeof m === "object" && !Array.isArray(m) && Object.keys(m).length <= 200
+      && Object.keys(m).every((k) => CONTRACT_NAME_RE.test(k) && JSON.stringify(m[k]) === JSON.stringify(a.execution_default)));
   }
   if (cmd === "resume" || cmd === "resume_wait") return keys.every((k) => k === "strategies") && (a.strategies === undefined
     || (Array.isArray(a.strategies) && a.strategies.length > 0 && a.strategies.length <= 200 && a.strategies.every((n) => typeof n === "string" && NAME_RE.test(n))));
@@ -101,24 +154,75 @@ function argsOk(cmd, a, trusted) {
      版號同 main.js versionN。有金額的策略由機器端的 restore() 在動檔前拒絕,這一層只擋形狀 */
   if (cmd === "version_restore") return keys.length === 2 && typeof a.name === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(a.name)
     && Number.isInteger(a.n) && a.n > 0 && a.n <= 1000000;
+  /* 策略改名(renderer/stratrename.js):剛好 name + display_name。名字規則同 version_restore(= runtime _cmd_rename_strategy);
+     display_name 這一層只擋形狀,名稱規則(1–60 字、不收的字、包在 [ ] 裡、同名)由機器端 lib.strategy.rename 判 */
+  if (cmd === "rename_strategy") return keys.length === 2 && typeof a.name === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(a.name)
+    && typeof a.display_name === "string" && a.display_name.length <= 400;
+  // 更新績效(renderer/perf.js):names,1–50 支、不重複,名字規則同 version_restore;成交測試那顆多帶 exec_test,只能是 true、只配一支;
+  // 選擇策略的〔再跑一次〕多帶 retry,只能是 true、只配一支、不跟 exec_test 一起(= runtime _stats_refresh_args、api _stats_refresh_args_error)
+  if (cmd === "stats_refresh") return keys.every((k) => k === "names" || k === "exec_test" || k === "retry") && Array.isArray(a.names) && a.names.length >= 1 && a.names.length <= 50
+    && a.names.every((n) => typeof n === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(n)) && new Set(a.names).size === a.names.length
+    && (a.exec_test === undefined || (a.exec_test === true && a.names.length === 1))
+    && (a.retry === undefined || (a.retry === true && a.names.length === 1 && a.exec_test === undefined)) && keys.indexOf("names") >= 0;
+  // 拉回:= runtime strategy_transfer.import_args 的暫存形狀;檔的內容由 daemon 讀暫存時再驗一次
+  if (cmd === "strategy_import") {
+    const T = require("./transfer");
+    return keys.every((k) => k === "name" || k === "to" || k === "stage" || k === "files") && T.NAME_RE.test(String(a.name))
+      && (a.to === undefined || T.NAME_RE.test(String(a.to))) && /^[0-9a-f]{32}$/.test(String(a.stage))
+      && Array.isArray(a.files) && a.files.length >= 1 && a.files.length <= T.MAX_FILES
+      && a.files.every((x) => x && typeof x === "object" && Object.keys(x).length === 2 && T.FILE_RE.test(String(x.f)) && /^[0-9a-f]{64}$/.test(String(x.sha256)));
+  }
   // 密文只驗形狀(base64、長度);內容由 daemon 解開後再驗
   if (cmd === "president_local") {
     if (PRESIDENT_OPS.indexOf(a.op) < 0) return false;
-    if (a.op === "cert" || a.op === "secrets") return keys.length === 2 && typeof a.sealed === "string" && a.sealed.length > 0 && a.sealed.length <= 8192 && /^[A-Za-z0-9+/]+={0,2}$/.test(a.sealed);
-    if (a.op === "probe") return keys.every((k) => k === "op" || k === "after_unlock") && (a.after_unlock === undefined || a.after_unlock === true);
+    const sealedOk = (v) => typeof v === "string" && v.length > 0 && v.length <= 8192 && /^[A-Za-z0-9+/]+={0,2}$/.test(v);
+    if (a.op === "cert" || a.op === "secrets") return keys.length === 2 && sealedOk(a.sealed);
+    // 會登入的四步(president_local.js LOGIN_OPS = runtime _LOGIN_OPS)必帶 expect:封好的存檔帳密,daemon 比對手上那組
+    if (["probe", "test_order", "start", "host"].indexOf(a.op) >= 0 && !sealedOk(a.expect)) return false;
     // 主機只收兩種形狀;網址是不是統一那兩台由 runtime normalize_host 決定
-    if (a.op === "host") return keys.length === 2 && ((a.env === "test" || a.env === "live") || (typeof a.url === "string" && a.url.length > 0 && a.url.length <= 200 && !/[\r\n]/.test(a.url)));
+    if (a.op === "host") return keys.length === 3 && ((a.env === "test" || a.env === "live") || (typeof a.url === "string" && a.url.length > 0 && a.url.length <= 200 && !/[\r\n]/.test(a.url)));
+    if (a.op === "probe" || a.op === "test_order" || a.op === "start") return keys.length === 2;
     return keys.length === 1;
   }
-  return keys.length === 0;   // restart_reconciler / retest_accounts / close_all:不收參數
+  if (cmd === "capital_local") {
+    if (CAPITAL_OPS.indexOf(a.op) < 0) return false;
+    if (a.op === "bind" || a.op === "secrets") return keys.length === 2 && typeof a.sealed === "string" && a.sealed.length > 0 && a.sealed.length <= 8192 && /^[A-Za-z0-9+/]+={0,2}$/.test(a.sealed);
+    if (a.op === "probe") return keys.every((k) => k === "op" || k === "after_unlock") && (a.after_unlock === undefined || a.after_unlock === true);
+    return keys.length === 1;
+  }
+  if (cmd === "touchance_local") return keys.length === 1 && TOUCHANCE_OPS.indexOf(a.op) >= 0;
+  // CTPro 送單(shell/ctpro_local.js):folder 帶券商與一條路徑(守門在 runtime ctpro_local.folder_refusal);其餘只帶 op
+  if (cmd === "ctpro_local") {
+    if (a.op === "folder") return keys.length === 3 && CTPRO_VENUES.indexOf(a.venue) >= 0 && typeof a.folder === "string" && a.folder.length > 0 && a.folder.length <= 260 && !/[\0\r\n]/.test(a.folder);
+    return keys.length === 1 && CTPRO_OPS.indexOf(a.op) >= 0 && a.op !== "folder";
+  }
+  if (cmd === "sinopac_local") {
+    if (SINOPAC_OPS.indexOf(a.op) < 0) return false;
+    if (a.op === "bind" || a.op === "secrets") return keys.length === 2 && typeof a.sealed === "string" && a.sealed.length > 0 && a.sealed.length <= 8192 && /^[A-Za-z0-9+/]+={0,2}$/.test(a.sealed);
+    // 會登入的三步必帶 expect(存著的那組封好),daemon 比對手上那組(sinopac_local.js LOGIN_OPS)
+    if (SINOPAC_LOGIN_OPS.indexOf(a.op) >= 0) return keys.length === 2 && typeof a.expect === "string" && a.expect.length > 0 && a.expect.length <= 8192 && /^[A-Za-z0-9+/]+={0,2}$/.test(a.expect);
+    return keys.length === 1;
+  }
+  /* 優化與移動窗格回測:剛好 members / allocator / params(= runtime _validate_manage_args 的形狀;語意由 handler 再驗)。
+     成員 1–64 支、不重複、名字不帶路徑字元;allocator 是 null(舊腳本的內建)或目錄名;params ≤ 32 個、值只收有限數字 / 布林 / ≤200 字 */
+  if (cmd === "manage_optimize" || cmd === "manage_backtest") {
+    if (!(keys.length === 3 && ["members", "allocator", "params"].every((k) => keys.indexOf(k) >= 0))) return false;
+    const m = a.members, p = a.params;
+    if (!(Array.isArray(m) && m.length >= 1 && m.length <= 64 && new Set(m).size === m.length
+      && m.every((n) => typeof n === "string" && n.length >= 1 && n.length <= 64 && !/^\./.test(n) && n.indexOf("..") < 0 && !/[/\\,\s\x00-\x1f]/.test(n)))) return false;
+    if (!(a.allocator === null || (typeof a.allocator === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(a.allocator)))) return false;
+    return !!p && typeof p === "object" && !Array.isArray(p) && Object.keys(p).length <= 32 && Object.keys(p).every((k) => k.length >= 1 && k.length <= 64
+      && (typeof p[k] === "boolean" || (typeof p[k] === "number" && isFinite(p[k])) || (typeof p[k] === "string" && p[k].length <= 200)));
+  }
+  return keys.length === 0;   // restart_reconciler / retest_accounts / close_all / manage_cancel:不收參數
 }
-function createDaemonHost({ python, script, base, workspace, env, log = () => {}, spawnFn = spawn, lockRetryMs = LOCK_RETRY_MS, lockSettleMs = LOCK_SETTLE_MS,
+function createDaemonHost({ python, script, base, workspace, env, extraEnv = {}, log = () => {}, spawnFn = spawn, lockRetryMs = LOCK_RETRY_MS, lockSettleMs = LOCK_SETTLE_MS,
   platform = process.platform, stopKillMs = STOP_KILL_MS, stopGiveUpMs = STOP_GIVE_UP_MS }) {
   const stateDir = path.join(workspace, "state");
   const inDir = path.join(stateDir, "local_cmd", "in"), ackDir = path.join(stateDir, "local_cmd", "ack");
   const statusFile = path.join(stateDir, "local_status.json");
   let child = null, secret = null, stopping = false, lastExit = null, restarts = 0;
-  let lockTries = 0, lockTimer = null, lockNextAt = 0, startedAt = 0;
+  let lockTries = 0, lockTimer = null, lockNextAt = 0, startedAt = 0, lastCmd = null;
 
   function start() {
     if (child) return true;
@@ -128,11 +232,19 @@ function createDaemonHost({ python, script, base, workspace, env, log = () => {}
     fs.mkdirSync(inDir, { recursive: true }); fs.mkdirSync(ackDir, { recursive: true });
     startedAt = Date.now();
     // Windows:venv 的 python.exe 是 venvlauncher,真的直譯器是它的子行程——工作管理員看到兩支 local_daemon.py 是一支 daemon,不是兩支
-    const c = spawnFn(python, [script, "--secret-stdin"], {
-      cwd: workspace, stdio: ["pipe", "ignore", "pipe"], windowsHide: true,
-      // BLAVE_AGENT_LOCAL 是 daemon 的啟動閘門,必須由這裡帶;其餘是呼叫端給的最小環境(不含任何 Blave 憑證)
-      env: { ...env, BLAVE_AGENT_LOCAL: "1", BLAVE_AGENT_BASE: base, BLAVE_AGENT_WORKSPACE: workspace },
-    });
+    let c;
+    try {
+      c = spawnFn(python, [script, "--secret-stdin"], {
+        cwd: workspace, stdio: ["pipe", "ignore", "pipe"], windowsHide: true,
+        // BLAVE_AGENT_LOCAL 是 daemon 的啟動閘門,必須由這裡帶;其餘是呼叫端給的最小環境(不含任何 Blave 憑證)
+        env: { ...env, ...extraEnv, BLAVE_AGENT_LOCAL: "1", BLAVE_AGENT_BASE: base, BLAVE_AGENT_WORKSPACE: workspace },
+      });
+    } catch (err) {   // EPERM 這類是同步 throw:start() 會從計時器重入,不接就是主行程未捕捉例外
+      lastExit = { code: null, sig: null, at: Date.now(), error: String((err && err.code) || err) };
+      log(`local daemon failed to start: ${lastExit.error}`);
+      secret = null;
+      return false;
+    }
     child = c;
     if (!eqTimer) { eqTimer = setInterval(eqTick, 60000); if (eqTimer.unref) eqTimer.unref(); }
     const first = setTimeout(eqTick, 20000); if (first.unref) first.unref();   // 開 app 後的第一筆,不必等到下一分鐘
@@ -203,7 +315,7 @@ function createDaemonHost({ python, script, base, workspace, env, log = () => {}
   }
   /* 送一個指令並等 ack。回 {ok, result} / {ok:false, error};daemon 沒在跑、逾時也走 error。
      `halt` 在 daemon 沒跑(或 secret 不在)時照送不簽——它是安全方向,daemon 起來就會吃到。 */
-  async function send(cmd, args, { timeoutMs = 20000, trusted = false } = {}) {
+  async function send(cmd, args, { timeoutMs = CMD_TIMEOUT_MS[cmd] || 20000, trusted = false, by = null } = {}) {
     if (!UI_COMMANDS.has(cmd) && !(trusted === true && MAIN_ONLY_COMMANDS.has(cmd))) return { ok: false, error: "NOT_ALLOWED" };
     if (!argsOk(cmd, args || {}, trusted === true)) return { ok: false, error: "BAD_ARGS" };
     const live = !!(child && secret);
@@ -211,36 +323,62 @@ function createDaemonHost({ python, script, base, workspace, env, log = () => {}
     let id;
     try { fs.mkdirSync(inDir, { recursive: true }); id = writeCommand(cmd, args, live); }
     catch (e) { return { ok: false, error: e.message === "TOO_LARGE" ? "TOO_LARGE" : "WRITE_FAILED" }; }
+    // trade_stopped 分用戶三類用(telemetry.js stopWhy):只記指令名與時間,不記參數(credentials 帶金鑰)
+    if (STOP_CMDS.has(cmd)) lastCmd = { cmd, at: Date.now() };
     if (!live) return { ok: true, result: { queued: true } };
+    const closes = cmd === "close_all" || cmd === "close_then_unbind";
+    if (closes) closeSent.set(id, Date.now());
     const until = Date.now() + timeoutMs;
     while (Date.now() < until) {
       const a = readAck(id);
       if (a && a.ok && cmd === "credentials_remove") { eqAppend({ ts: Math.floor(Date.now() / 1000), reset: true }); eqLast = null; }
+      // 平倉後解除:機器平完才自己刪金鑰——曲線的 reset 與時間軸的「解除」等回報裡那一家真的不見了才記(status())
+      if (a && a.ok && cmd === "close_then_unbind") unbindVenues(args.env).forEach((id) => ubWaiting.add(id));
+      if (a && closes) closeAcked(id, a);
       if (a && a.ok && (cmd === "credentials" || cmd === "retest_accounts")) setTimeout(eqTick, 12000);   // 連上後第一筆:等帳戶讀取器讀完
-      if (a && a.ok) uiEvent(cmd);
+      if (a && a.ok) uiEvent(cmd, cmd === "close_all" ? { closing: closeAllStarted(a.result) } : cmd === "halt" && by === "phone" ? { by } : undefined);
       if (a) return a.ok ? { ok: true, result: a.result } : { ok: false, error: String(a.error || "FAILED") };
-      if (!child) return { ok: false, error: withdraw(id) ? "DAEMON_DOWN" : "UNKNOWN_RESULT" };
+      if (!child) { const w = withdraw(id); if (closes) closeAcked(id, w ? { ok: false } : null); return { ok: false, error: w ? "DAEMON_DOWN" : "UNKNOWN_RESULT" }; }
       await new Promise((r) => setTimeout(r, 150));
     }
     // 指令檔還在 in/ 的話 120 秒內仍會被執行——逾時就是逾時,不能讓它在用戶以為「沒送到」之後才生效(稽核 S2)
-    if (withdraw(id)) return { ok: false, error: "TIMEOUT" };
+    if (withdraw(id)) { if (closes) closeAcked(id, { ok: false }); return { ok: false, error: "TIMEOUT" }; }
     const late = readAck(id);
+    if (closes) closeAcked(id, late);
     if (late) return late.ok ? { ok: true, result: late.result } : { ok: false, error: String(late.error || "FAILED") };
     return { ok: false, error: "UNKNOWN_RESULT" };   // daemon 已經收走、還沒回:可能已執行,畫面不能說「沒送到」
   }
 
   /* 狀態檔原樣交出去,外加宿主這一側知道的事。檔案是 daemon 原子寫的,讀到一半的情形不存在;
      讀不到 / 壞掉 → report:null,畫面照「還沒有狀態」處理,不猜。 */
+  const ubWaiting = new Set();
+  function ubSettle(report) {
+    const v = report && report.venues;
+    if (!ubWaiting.size || !v || typeof v !== "object") return;
+    for (const id of [...ubWaiting]) {
+      if (v[id] && v[id].credentials) continue;
+      ubWaiting.delete(id);
+      eqAppend({ ts: Math.floor(Date.now() / 1000), reset: true }); eqLast = null;
+      uiEvent("credentials_remove");
+    }
+  }
+  /* 平倉指令:送出(或 ack 說在平)後 CLOSE_SENT_MS 內,狀態檔可能還沒有 flattening。一道一筆:後一道被拒不能清掉前一道。
+     a = ack;null = 已被 daemon 收走、結果不明,當成可能在平 */
+  const closeSent = new Map();
+  function closeAcked(id, a) { if (!a || (a.ok && CLOSING_RE.test(String(a.result || "")))) closeSent.set(id, Date.now()); else closeSent.delete(id); }
+  function closingNow() { for (const [id, at] of closeSent) if (Date.now() - at >= CLOSE_SENT_MS) closeSent.delete(id); return closeSent.size > 0; }
   function status() {
     let report = null;
     try { report = JSON.parse(fs.readFileSync(statusFile, "utf8")); } catch (_) { /* 還沒寫出來 */ }
+    ubSettle(report);
     const hb = report && report.daemon && Number(report.daemon.heartbeat_at);
     const hbMs = hb ? (hb > 1e12 ? hb : hb * 1000) : 0;
     const alive = !!child && !!hbMs && Date.now() - hbMs <= HEARTBEAT_DEAD_MS;
     // 在等鎖(nextAt = 下一次嘗試的時間)或重試剛起、還沒撐過 settle(nextAt:null)。重試用完 → null,畫面回到 lastExit.code === 3 的失敗狀態
     const lockRetry = lockTimer ? { attempt: lockTries, max: lockRetryMs.length, nextAt: lockNextAt }
       : (lockTries > 0 && child && Date.now() - startedAt < lockSettleMs ? { attempt: lockTries, max: lockRetryMs.length, nextAt: null } : null);
-    return { running: !!child, alive, stopping, lockRetry, lastExit: lastExit && { code: lastExit.code, at: lastExit.at, error: lastExit.error || null }, restarts, report };
+    // startedAt:這次起常駐程式前的 Date.now()(毫秒);trade_stopped 拿它認報告是不是這一場的
+    return { running: !!child, alive, stopping, startedAt, lockRetry, lastExit: lastExit && { code: lastExit.code, at: lastExit.at, error: lastExit.error || null }, restarts, report, closing: closingNow() };
   }
 
   /* ── 權益歷史 ─────────────────────────────────────────────
@@ -305,8 +443,9 @@ function createDaemonHost({ python, script, base, workspace, env, log = () => {}
     rows.forEach((r, i) => { if (r.reset) from = i + 1; });
     const acc = liveAccount(status().report);
     let pts = rows.slice(from).filter((r) => !r.reset && typeof r.equity === "number" && isFinite(r.equity) && (!acc || r.venue === acc.venue));
-    if (acc && acc.bound) { const i = pts.findIndex((r) => r.bound === acc.bound); pts = i >= 0 ? pts.slice(i).filter((r) => r.bound === acc.bound) : pts.filter((r) => !r.bound); }
-    const baseline = pts.length ? pts[0].ts : null;
+    let fresh = true;   // 有這次綁定的點;沒有時曲線照舊畫沒帶 bound 的舊點,但起算點給 null(畫面送「現在」,不拿換綁前的歷史算績效)
+    if (acc && acc.bound) { const i = pts.findIndex((r) => r.bound === acc.bound); fresh = i >= 0; pts = i >= 0 ? pts.slice(i).filter((r) => r.bound === acc.bound) : pts.filter((r) => !r.bound); }
+    const baseline = pts.length && fresh ? pts[0].ts : null;
     // 當日損益只在同一個口徑裡算:從最後一次換口徑之後的點找基準(只算合約錢包的舊點減全帳戶的新值 = 把現貨、資金當成獲利)
     const cur = acc ? acc.basis : pts.length ? eqBasis(pts[pts.length - 1]) : null;
     let run = pts.length;
@@ -317,13 +456,14 @@ function createDaemonHost({ python, script, base, workspace, env, log = () => {}
     // 「昨天最後一點」太舊(app 好幾天沒開)就不是今天的基準:退到今天第一點;兩個都沒有 → 不報當日損益
     const start = (before && midS - before.ts <= 12 * 3600 ? before : null) || first || null;
     const today = acc && !acc.partial && start ? { pnl: acc.equity - start.equity, start_equity: start.equity } : null;
-    const d = Number(days) > 0 ? Math.min(Number(days), 3660) : 90;
+    const d = days === "all" ? 3660 : Number(days) > 0 ? Math.min(Number(days), 3660) : 90;   // "all" = 總覽「全部」(全歷史)
     pts = pts.filter((r) => r.ts >= Date.now() / 1000 - d * 86400);
     return { curve: pts.map((r) => ({ ts: r.ts, equity: r.equity, basis: eqBasis(r) })), currency: (acc && acc.currency) || "USDT", baseline_ts: baseline, today, unrealized: null };
   }
 
   /* 用戶在畫面上做的事(暫停 / 恢復 / 連接 / 解除)。雲端這些來自平台的事件流;電腦版沒有那一層,
-     由宿主在指令 ack 成功時自己記一筆,總覽的時間軸才畫得出「已暫停 → 已恢復」。只記型別與時間,不記參數。 */
+     由宿主在指令 ack 成功時自己記一筆,總覽的時間軸才畫得出「已暫停 → 已恢復」。只記型別與時間,不記參數。
+     手機送來的暫停多記 by: "phone"(主行程 send 的選項,不從參數讀:畫面送的 reason 是任意字),那一列寫「從手機暫停」 */
   const uiFile = path.join(stateDir, "ui_events.jsonl");
   const UI_EVENT = { halt: "halt", close_all: "halt_close", resume: "resume", resume_wait: "resume_wait", credentials: "venue_connected", credentials_remove: "venue_disconnected" };
   function uiEvent(cmd, extra) {
@@ -333,23 +473,47 @@ function createDaemonHost({ python, script, base, workspace, env, log = () => {}
   }
   /* 自動下單執行中結束 app(主行程的結束確認框按了「結束 Blave」):這台電腦從這一刻起什麼單都不下、也不平倉,
      再開時是「已暫停」。不記的話時間軸上看不出下單是什麼時候停的(e2e 0.1.8 #76)。沿用 halt 那一列,
-     holds_all 讓說明換成「平倉與停損不會執行；什麼單都不下」(renderer trHaltStopsAll) */
+     holds_all 讓說明換成「什麼單都不送」(renderer trHaltStopsAll) */
   function noteQuit() { uiEvent("halt", { holds_all: true }); }
   function events({ days } = {}) {
     /* 檔案不在 = 這台電腦上真的沒做過那幾件事(空清單就是誠實的答案)。其餘(EACCES / EIO / 檔壞了)是**讀不到**,
        往上拋——畫面才會說「讀不到」,而不是替資料斷言「這段期間沒有發生事情」。 */
     let txt = ""; try { txt = fs.readFileSync(uiFile, "utf8"); } catch (e) { if (e && e.code === "ENOENT") return []; throw e; }
     const from = Date.now() / 1000 - (Number(days) > 0 ? Math.min(Number(days), 3660) : 30) * 86400, out = [];
-    for (const line of txt.split("\n")) { if (!line) continue; try { const r = JSON.parse(line); if (r && typeof r.ts === "number" && r.ts >= from && typeof r.type === "string") out.push({ ts: r.ts, type: r.type, venue: typeof r.venue === "string" ? r.venue : null, ...(typeof r.holds_all === "boolean" ? { holds_all: r.holds_all } : {}) }); } catch (_) { /* 壞行跳過 */ } }
+    for (const line of txt.split("\n")) { if (!line) continue; try { const r = JSON.parse(line); if (r && typeof r.ts === "number" && r.ts >= from && typeof r.type === "string") out.push({ ts: r.ts, type: r.type, venue: typeof r.venue === "string" ? r.venue : null, ...(typeof r.holds_all === "boolean" ? { holds_all: r.holds_all } : {}), ...(typeof r.closing === "boolean" ? { closing: r.closing } : {}), ...(r.by === "phone" ? { by: "phone" } : {}) }); } catch (_) { /* 壞行跳過 */ } }
     return out.slice(-500);
   }
 
   // 統一本機開通的封裝(shell/president_local.sealFor):金鑰由這次啟動的 secret 衍生,daemon 沒在跑就沒有
   function sealPresident(obj) { return child && secret ? require("./president_local").sealFor(secret, obj) : null; }
+  // 群益本機的封裝(shell/capital_local.sealFor):同一把 secret、另一組 info／AAD,統一的密文在群益那邊打不開
+  function sealCapital(obj) { return child && secret ? require("./capital_local").sealFor(secret, obj) : null; }
+  // 永豐本機的封裝(shell/sinopac_local.sealFor):同一把 secret、自己的 info／AAD
+  function sealSinopac(obj) { return child && secret ? require("./sinopac_local").sealFor(secret, obj) : null; }
 
-  // 統一還有幾口在倉(結束攔截、防睡眠用;帳戶讀取器讀不到 = 0)
-  function presidentLots() { return require("./president_local").heldLots(status().report); }
+  // 統一／群益本機還有沒有部位(結束攔截、防睡眠用):讀不到時沿用最後一次讀成功的口數、並標成不確定(president_local.twHeld)
+  const twMemo = { president: {}, capital: {} };
+  function twHeld() {
+    const P = require("./president_local"), r = status().report;
+    return { president: P.twHeld(r, "president", twMemo.president), capital: P.twHeld(r, "capital", twMemo.capital) };
+  }
 
-  return { start, stop, send, status, equity, events, noteQuit, sealPresident, presidentLots, _eqTick: eqTick, isRunning: () => !!child };
+  return { start, stop, send, status, equity, events, noteQuit, lastCmd: () => lastCmd, sealPresident, sealCapital, twHeld, sealSinopac, _eqTick: eqTick, isRunning: () => !!child };
 }
-module.exports = { createDaemonHost, UI_COMMANDS, MAIN_ONLY_COMMANDS, PRESIDENT_ENV, argsOk };
+/* close_all 的 ack(runtime command_listener._cmd_close_all):只有 started / already_running 真的有平倉程式在跑;
+   halted_only、halted_capital_manual、nothing_closed、capital_manual 只掛了暫停(或什麼都沒送),事件列不能寫成在平倉 */
+// 解除綁定的 env 名 → 交易所 id(統一／群益是自己那一組名字,其餘 {ID}_API_KEY)
+function unbindVenues(names) {
+  const out = new Set();
+  (Array.isArray(names) ? names : []).forEach((n) => {
+    const k = String(n).toLowerCase();
+    if (PRESIDENT_ENV.indexOf(k) >= 0 || PRESIDENT_ENV.indexOf(k.toUpperCase()) >= 0) out.add("president");
+    else if (CAPITAL_ENV.indexOf(k) >= 0 || CAPITAL_ENV.indexOf(k.toUpperCase()) >= 0) out.add("capital");
+    else if (SINOPAC_ENV.indexOf(k.toUpperCase()) >= 0) out.add("sinopac");
+    else { const m = /^(.+)_api_key$/.exec(k); if (m) out.add(m[1]); }
+  });
+  return [...out];
+}
+const CLOSING_RE = /^close_(?:all|then_unbind)=(?:restart_stopped:)?(?:started|already_running)$/, CLOSE_SENT_MS = 30000;
+function closeAllStarted(result) { return /^close_all=/.test(String(result || "")) && CLOSING_RE.test(String(result)); }
+module.exports = { createDaemonHost, UI_COMMANDS, CMD_TIMEOUT_MS, MAIN_ONLY_COMMANDS, PRESIDENT_ENV, CAPITAL_ENV, SINOPAC_ENV, argsOk, closeAllStarted };

@@ -7,7 +7,7 @@
    - 憑證e總管:統一官方的單一執行檔(TWCA TCEM.exe,免安裝),下載到 userData、SHA256 對上才以一般權限打開。**只負責打開**:
      不填、不點、不讀它的畫面,簡訊碼由用戶在統一自己的視窗輸入。
    不依賴 electron(tests/check_shell_president_local.js 直接 require)。 */
-const fs = require("fs"), path = require("path"), crypto = require("crypto"), https = require("https");
+const fs = require("fs"), path = require("path"), crypto = require("crypto");
 
 const SEAL_INFO = "president-local-seal-v1", SEAL_AAD = "president-local-v1";   // = runtime/president_connect._SEAL_INFO / _SEAL_AAD
 // research/president-mac-cert-experiment-2026-10-02.md §1:官方下載免登入、單一執行檔、asInvoker;檔名不能含 setup / install(會被要求提權)
@@ -18,6 +18,8 @@ const CERT_CENTER_URL = "https://pki.pscnet.com.tw/";
 const ACCOUNT_RE = /^[0-9]{11}$/;
 const PW_RE = /^[^\r\n\0]{1,128}$/, CA_PW_RE = /^[^\r\n\0]{0,128}$/;   // 交易密碼不 trim(同群益 PW_RE);憑證密碼可以是空的
 const OPS = ["setup", "cert", "secrets", "probe", "host", "test_order", "start", "stop"];   // = president_connect.LOCAL_OPS
+// 會讓 daemon 拿手上那組真的登入統一的步驟(= president_connect._LOGIN_OPS;host 切完環境就在那裡登入一次)
+const LOGIN_OPS = ["probe", "test_order", "start", "host"];
 const DEFERRED_WAIT_MS = 4000;   // 長步驟在 daemon 收下後才開始跑:回條等不到是常態,畫面看 president_connect 狀態走
 const RESEND_EVERY_MS = 30000;
 
@@ -36,31 +38,39 @@ function expiryFromName(name) {
   const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
   return d.getUTCFullYear() === +m[1] && d.getUTCMonth() === +m[2] - 1 && d.getUTCDate() === +m[3] ? `${m[1]}/${m[2]}/${m[3]}` : null;
 }
-// 這台電腦在統一的部位口數(帳戶讀取器的 positions;讀不到 = 0,不猜)
-function heldLots(report) {
-  const a = report && report.account && report.account.venues && report.account.venues.president;
+// 這台電腦在統一(或同形狀的群益:venue "capital")的部位口數(帳戶讀取器的 positions;讀不到 = 0,不猜)
+function heldLots(report, venue = "president") {
+  const a = report && report.account && report.account.venues && report.account.venues[venue];
   const p = a && a.positions && typeof a.positions === "object" ? a.positions : {};
   return Object.keys(p).reduce((n, k) => { const s = p[k] && Number(p[k].size); return n + (isFinite(s) && s > 0 ? Math.round(s) : 0); }, 0);
 }
-function defaultFetch(url, max, hops = 3) {
-  return new Promise((resolve, reject) => {
-    const req = https.get(url, { timeout: 30000 }, (res) => {
-      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && hops > 0) {
-        res.resume();
-        const next = new URL(res.headers.location, url).toString();
-        if (!next.startsWith("https://")) { reject(new Error("REDIRECT")); return; }
-        defaultFetch(next, max, hops - 1).then(resolve, reject); return;
-      }
-      if (res.statusCode !== 200) { res.resume(); reject(new Error("HTTP_" + res.statusCode)); return; }
-      const parts = []; let n = 0;
-      res.on("data", (d) => { n += d.length; if (n > max) { req.destroy(new Error("TOO_LARGE")); return; } parts.push(d); });
-      res.on("end", () => resolve(Buffer.concat(parts)));
-      res.on("error", reject);
-    });
-    req.on("timeout", () => req.destroy(new Error("TIMEOUT")));
-    req.on("error", reject);
-  });
+/* 結束攔截與防睡眠問的是「這家還有沒有部位」:讀到 → 這一輪的口數(記進 memo 當最後一次讀成功的值);
+   綁著這家、這一輪讀不到(帳戶讀取器 ok:false、還沒讀過、狀態檔 build 失敗)→ known:false、lots = 最後一次讀成功的值,
+   呼叫端保守當成有部位——群益的 worker 停住或睡醒快照過期時,讀不到比統一常見。沒綁 = 0。
+   例外:這家從來沒讀成功過(帳戶讀取器的 ever_ok 明確是 false)、這次啟動也沒記過口數 → 0 口、確定。
+   對帳器下單前要先讀到部位,從沒讀到帳的帳戶不可能是策略開的倉;不這樣做,開通放棄或被 300/307 擋住的機器
+   會一直防睡眠(B 條不看開關)、每次結束都跳框。沒有 ever_ok 欄位(舊 runtime)照保守。
+   以下也算讀不到(spec desktop-halt-silent D3／D4):狀態檔說 .env 在但這一輪讀不到(venues_unread:venues 是空的不代表沒綁,記憶不清);
+   統一回「查無資料」的空讀,而對帳器的帳本有部位(positions_untrusted;reconciler._president_no_data_held 的帳本那一半);
+   帳戶讀取器那份超過 TW_READ_STALE_S 沒更新(讀取器子行程一直失敗時,吃的是舊的 ok:true)。 */
+const venueBound = (v) => !!(v && typeof v === "object" && v.credentials && v.pair && v.order && v.account);
+const TW_READ_STALE_S = 600;   // 帳戶讀取器每 60 秒一輪(runtime local_daemon ACCOUNT_EVERY_S):十輪沒有新的一份 = 不新鮮
+function twHeld(report, venue, memo, nowMs = Date.now()) {
+  const r = report && typeof report === "object" ? report : null;
+  if (r && !r.error && r.venues && typeof r.venues === "object") {
+    if (r.venues_unread === true) return memo.bound ? { lots: memo.lots || 0, known: false } : { lots: 0, known: true };
+    if (!venueBound(r.venues[venue])) { memo.bound = false; memo.lots = 0; return { lots: 0, known: true }; }
+    memo.bound = true;
+    const a = r.account && r.account.venues && r.account.venues[venue], at = r.account && typeof r.account.read_at === "number" ? r.account.read_at : NaN;
+    const fresh = !Number.isFinite(at) || nowMs / 1000 - at <= TW_READ_STALE_S;   // 讀取器一直都寫 read_at;沒有這欄的不判新舊
+    // 查無資料的空讀只在帳本有部位時不信(positions_untrusted)。不拿「上一次讀到幾口」當依據:策略平倉後券商回查無資料,記憶會一直卡在舊口數
+    if (a && a.ok === true && fresh && a.positions_untrusted !== true && a.positions && typeof a.positions === "object") { memo.lots = heldLots(r, venue); return { lots: memo.lots, known: true }; }
+    if (a && a.ever_ok === false && !memo.lots) return { lots: 0, known: true };
+    return { lots: memo.lots || 0, known: false };
+  }
+  return memo.bound ? { lots: memo.lots || 0, known: false } : { lots: 0, known: true };
 }
+const defaultFetch = (url, max) => require("./fetchbuf").fetchBuffer(url, max);
 
 function createPresident({ userData, home, platform = process.platform, seal, host, pickFile, fetchBuffer = defaultFetch,
   spawnFn = require("child_process").spawn, openExternal = () => {}, now = () => Date.now() }) {
@@ -90,8 +100,11 @@ function createPresident({ userData, home, platform = process.platform, seal, ho
   }
   function info() {
     const d = load();
-    return { saved: !!d, account: d ? d.account : null, certSaved: !!d && d.ca_password !== undefined, windows: platform === "win32", pickedOther: !!picked };
+    return { saved: !!d, account: d ? d.account : null, certSaved: !!d && d.ca_password !== undefined, rebindNeeded: !!d && !rebound(d), windows: platform === "win32", pickedOther: !!picked };
   }
+  /* daemon 手上的帳號是不是存著的這個:憑證那一步交過這個帳號(sealed_acct;回條 SENT 時憑證密碼還沒存)或憑證密碼在。
+     改帳號存了新的、還沒重綁 = false:daemon 記憶體裡還是舊帳號,這時送登入會拿舊帳號真的登一次(統一三次鎖帳號) */
+  const rebound = (d) => d.ca_password !== undefined || d.sealed_acct === d.account;
   function saveCreds(a) {
     const account = a && typeof a.account === "string" ? a.account.trim() : "", password = a && typeof a.password === "string" ? a.password : "";
     if (!ACCOUNT_RE.test(account)) return { code: "BAD_ACCOUNT" };
@@ -180,7 +193,8 @@ function createPresident({ userData, home, platform = process.platform, seal, ho
     if (!sealed) return { code: "DAEMON_DOWN" };
     // 新帳號 daemon 一律從測試主機開始(回條的 env 為準)
     const r = await send("cert", { sealed }, 30000);
-    if (r.code === "OK") write(Object.assign({}, d, { ca_password: caPw }, r.result && r.result.env ? { live: r.result.env === "live" } : {}));
+    if (r.code === "OK") write(Object.assign({}, d, { ca_password: caPw, sealed_acct: d.account }, r.result && r.result.env ? { live: r.result.env === "live" } : {}));
+    else if (r.code === "SENT") write(Object.assign({}, d, { sealed_acct: d.account }));
     return r;
   }
   /* host:{env:"test"|"live"} 或 {url:信上的網址}(一定是測試主機;正式只用 env)。daemon 收下就記住要去的環境——
@@ -189,11 +203,18 @@ function createPresident({ userData, home, platform = process.platform, seal, ho
     if (OPS.indexOf(name) < 0 || name === "cert" || name === "secrets") return { code: "BAD_ARGS" };
     const o = opts || {};
     let extra = {};
-    if (name === "probe" && o.afterUnlock === true) extra = { after_unlock: true };
     if (name === "host") {
       if (o.env === "test" || o.env === "live") extra = { env: o.env };
       else if (typeof o.url === "string" && o.url.trim() && o.url.length <= 200) extra = { url: o.url.trim() };
       else return { code: "BAD_ARGS" };
+    }
+    // 會登入的步驟:先擋明顯沒重綁的;daemon 手上是哪一組只有它自己知道(憑證那一步回 SENT 之後也可能失敗),
+    // 所以把存著的帳號與交易密碼封好交過去,daemon 對不上就回 SECRETS_STALE、不登入(president_connect._held_matches)
+    if (LOGIN_OPS.indexOf(name) >= 0) {
+      const d = load(); if (!d) return { code: "NO_CREDS" }; if (!rebound(d)) return { code: "NO_CA_PW" };
+      const h = host(); if (!h || typeof h.sealPresident !== "function") return { code: "DAEMON_DOWN" };
+      const expect = h.sealPresident(bundle(d)); if (!expect) return { code: "DAEMON_DOWN" };
+      extra = Object.assign(extra, { expect });
     }
     const r = await send(name, extra, name === "stop" ? 10000 : DEFERRED_WAIT_MS);
     if (name === "host" && (r.code === "OK" || r.code === "SENT")) { const d = load(); if (d) write(Object.assign({}, d, { live: extra.env === "live" })); }
@@ -212,4 +233,4 @@ function createPresident({ userData, home, platform = process.platform, seal, ho
   }
   return { info, saveCreds, forget, scan, pickOther, openTcem, certUse, step, resync, heldLots, _load: load };
 }
-module.exports = { createPresident, sealFor, expiryFromName, heldLots, TCEM_SHA256, CERT_CENTER_URL };
+module.exports = { createPresident, sealFor, expiryFromName, heldLots, twHeld, TW_READ_STALE_S, TCEM_SHA256, CERT_CENTER_URL };

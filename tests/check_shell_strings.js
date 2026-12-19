@@ -24,7 +24,7 @@ const pass = (msg) => console.log("PASS  " + msg);
 // 沒列進來的話它們的 key 漂移、漏翻的字面都不會被擋到)。
 // trade.js(自動下單頁)也是手寫的畫面檔;strings.js 是產生的、i18n.js 不放字串,兩個不掃。
 const RENDERER_FILES = ["renderer/app.js", "renderer/index.html",
-  ...fs.readdirSync(path.join(SHELL, "renderer")).filter((f) => /^(report-.*|trade|datasrc|rules|handoff|export|library|reports|newstrategy|capital|welcome)\.js$/.test(f)).map((f) => "renderer/" + f)];
+  ...fs.readdirSync(path.join(SHELL, "renderer")).filter((f) => /^(report-.*|trade|portfolio|datasrc|rules|handoff|export|library|reports|newstrategy|capital|capital_local|welcome|intro|stratflags|perf|busy|form|touchance)\.js$/.test(f)).map((f) => "renderer/" + f)];
 
 const src = read("renderer/strings.js");
 const block = (name) => src.split(`  ${name}: {`)[1].split("\n  },")[0];
@@ -123,34 +123,34 @@ if (!PY) {
 const valsOf = (b) => Object.fromEntries([...b.matchAll(/^\s*("(?:[^"\\]|\\.)*"): ("(?:[^"\\]|\\.)*"),?$/gm)]
   .map((m) => [JSON.parse(m[1]), JSON.parse(m[2])]));
 const enV = valsOf(block("en")), zhV = valsOf(block("zh"));
-const numbered = ["en", "zh"].filter((l) => /\d|\{/.test((l === "en" ? enV : zhV)["tr.threshold"] || ""));
-if (numbered.length) fail(`tr.threshold 帶了數字或參數(${numbered})—— §2:門檻只能來自 gates,文案不提數字`);
-else pass("tr.threshold 兩語都不提數字");
+// 0.1.24 A 案(同網頁):灰色差額格的 tooltip =「這輪不下單:」+ 帶機器回報 gates 數字的原因;沒有 gates 就不掛,前導那句本身不帶數字
+const numbered = ["en", "zh"].filter((l) => /\d|\{/.test((l === "en" ? enV : zhV)["tr.gateFootLead"] || ""));
+if (numbered.length) fail(`tr.gateFootLead 帶了數字或參數(${numbered})—— §2:門檻只能來自 gates,文案不提數字`);
+else pass("tr.gateFootLead 兩語都不提數字");
 const trjs = read("renderer/trade.js");
-if (/t\("tr\.threshold",/.test(trjs)) fail("trade.js 又把值代進 tr.threshold —— §2 只准不帶參數的 t(\"tr.threshold\")");
-else if (!/t\("tr\.threshold"\)/.test(trjs)) fail("trade.js 找不到 t(\"tr.threshold\") 的呼叫");
-else pass("trade.js 的 tr.threshold 不帶參數");
+if (/t\("tr\.gateFootLead",/.test(trjs)) fail("trade.js 又把值代進 tr.gateFootLead");
+else if (!/t\("tr\.gateFootLead"\) \+ why/.test(trjs)) fail("trade.js 找不到 t(\"tr.gateFootLead\") + why");
+else pass("trade.js 的 tr.gateFootLead 不帶參數、接在原因前");
 
 // ---- 6. 雲端視角:網頁限定的事歸給網頁工作頁;agent 做得到的事不可以再歸給網頁 ----
 // A′ 之後 agent 能在雲端主機上做策略,「新增策略要到網頁」是假話。今天仍是網頁限定的:定期報告、每支策略的下單方式與
 // 策略管理(spec-desktop-cloud-writable §6 剩下的那幾列)。連接交易所**不再是**網頁限定:cxModalOpen 在主機 running 時兩個視角都開得起來
-// (cxConnectCloud)。網頁限定那一句從 pv.d.running 搬進「方案內容與計費」(pv.inc.web,spec-desktop-settings-cleanup §4);
-// 兩句都查:提到這幾件事就得在同一句指去網頁工作頁,而且不可以再把連接交易所歸給網頁。
+// (cxConnectCloud)。網頁限定那一句曾搬進「方案內容與計費」(pv.inc.web),方案頁拿掉那一段後隨之刪除;
+// pv.d.running 照查:提到這幾件事就得在同一句指去網頁工作頁,而且不可以再把連接交易所歸給網頁。
+// 0.1.32 方案 B S12 把那句刪了(運行中那格不再有頁首說明):不在表裡 = 沒有那句可以講錯,照 pass;哪天加回來就照查。
 const CAP = { zh: [/定期報告/, /連接交易所/, /下單方式/], en: [/report/i, /connect(ing)? an exchange/i, /order handling/i] };
 const NOT_WEB = { zh: /新增策略/, en: /add(ing)? strateg/i };
 const HOME = { zh: /工作頁/, en: /workspace/i };
 const CX_WEB = { zh: /連接交易所/, en: /connect(ing)? an exchange/i };
-["en", "zh"].forEach((l) => ["pv.d.running", "pv.inc.web"].forEach((k) => {
+["en", "zh"].forEach((l) => ["pv.d.running"].forEach((k) => {
   const s = (l === "en" ? enV : zhV)[k] || "";
   const liar = s.split(/[。.]/).filter((x) => CAP[l].some((re) => re.test(x)) && !HOME[l].test(x));
-  if (!s) fail(`${k}(${l})不在表裡`);
+  if (!s) pass(`${k}(${l})已刪(方案 B S12),沒有雲端能做什麼的那句`);
   else if (liar.length) fail(`${k}(${l})把雲端視角做不到的事講成做得到:「${liar[0].trim()}」`);
   else if (NOT_WEB[l].test(s)) fail(`${k}(${l})還在把「新增策略」歸給網頁——agent 現在能在雲端主機上做策略`);
   else if (s.split(/[。.]/).some((x) => CX_WEB[l].test(x) && HOME[l].test(x))) fail(`${k}(${l})還在把「連接交易所」歸給網頁——app 在雲端視角就連得了`);
   else pass(`${k}(${l})的網頁限定清單歸給網頁工作頁,新增策略、連接交易所不再歸給它`);
 }));
-if (/定期報告/.test(zhV["pv.inc.web"] || "") && /工作頁/.test(zhV["pv.inc.web"] || "") && !/定期報告/.test(zhV["pv.d.running"] || "")) pass("網頁限定那一句從運行中搬進方案內容(pv.inc.web),運行中那段不再講");
-else fail("網頁限定那一句要在 pv.inc.web、不在 pv.d.running");
 
 // ---- 7. A′ 落地的六句 + 那一組新 key ----
 // 四句重寫不得再講「只能看」「留在電腦上」;刪掉的 key(cut1 / tr.ro.note、「操作對象」那列的五句)不得留在表裡;
@@ -160,16 +160,16 @@ const LIE = { zh: /只能看|留在電腦上|還不能操作/, en: /can only vie
 { const gone = GONE.filter((k) => en.has(k) || zh.has(k)), miss = NEW.filter((k) => !en.has(k) || !zh.has(k));
   if (gone.length) fail(`已刪的 key 還在表裡:[${gone}]`); else pass("chat.tgt.cut1 / tr.ro.note / 操作對象那列的五句兩語都刪了");
   if (miss.length) fail(`A′ 那一組 key 缺:[${miss}]`); else pass("A′ 留下的五個 key(.wtag / placeholder / 系統行 / onboardExtra)兩語都在");
-  const lies = ["en", "zh"].flatMap((l) => ["pv.d.running", "pv.inc.note", "tr.onboard.cloud", "ho.emptyHint"].filter((k) => LIE[l].test((l === "en" ? enV : zhV)[k] || "")).map((k) => l + ":" + k));
+  const lies = ["en", "zh"].flatMap((l) => ["pv.d.running", "tr.onboard.cloud", "ho.emptyHint"].filter((k) => LIE[l].test((l === "en" ? enV : zhV)[k] || "")).map((k) => l + ":" + k));
   if (lies.length) fail(`重寫的四句還帶著已經不成立的話:[${lies}]`); else pass("四句重寫不再講「只能看」「留在電腦上」");
   // agent 不下單(inventory §7):同一句裡 agent 後面不可以接「啟動 / 暫停」——那是用戶自己在 app 裡按的
   const AGENT_ACT = { zh: /agent[^。；;]*(啟動|暫停)/, en: /agent[^.;]*\b(start|pause)/i };
-  const acts = ["en", "zh"].flatMap((l) => ["pv.d.running", "pv.inc.note", "tr.onboard.cloud", "ho.emptyHint"].filter((k) => AGENT_ACT[l].test((l === "en" ? enV : zhV)[k] || "")).map((k) => l + ":" + k));
+  const acts = ["en", "zh"].flatMap((l) => ["pv.d.running", "tr.onboard.cloud", "ho.emptyHint"].filter((k) => AGENT_ACT[l].test((l === "en" ? enV : zhV)[k] || "")).map((k) => l + ":" + k));
   if (acts.length) fail(`把啟動 / 暫停下單講成 agent 做的:[${acts}]`); else pass("啟動 / 暫停下單不跟 agent 同一句(主詞是用戶)");
-  // ho.emptyHint 兩條路並陳,順序仍是 handoff 在前(MVP 一句話:電腦 = 研發的地方);不可以只留「請 agent 做」
+  // ho.emptyHint 指向從這台電腦送上來(Wei 11-06 縮成一句,拿掉「或請 agent 做一支」);不可以只留「請 agent 做」
   const hz = zhV["ho.emptyHint"] || "", he = enV["ho.emptyHint"] || "";
-  if (hz.indexOf("送上雲端") > 0 && hz.indexOf("送上雲端") < hz.indexOf("agent") && /Send to Cloud/.test(he) && he.indexOf("Send to Cloud") < he.indexOf("agent")) pass("ho.emptyHint 兩條路並陳、handoff 在前");
-  else fail("ho.emptyHint 要先講「送上雲端」、再講「或請 agent 做一支」");
+  if (/從這台電腦送上來/.test(hz) && /Send one up from this computer/.test(he) && !/agent/.test(hz + he)) pass("ho.emptyHint 指向從這台電腦送上來");
+  else fail("ho.emptyHint 要講「從這台電腦送上來」,不講「請 agent 做」");
 }
 
 // ---- 7. 停機跨棒自動暫停還沒上線(lib/downtime 在 downtime-lib 分支、沒併進 main),兩句不得承諾它 ----
@@ -191,6 +191,29 @@ const LIE = { zh: /只能看|留在電腦上|還不能操作/, en: /can only vie
   else pass(`更新那一組 ${[...en].filter((k) => /^up\./.test(k)).length} 個 up.* 字都有人引用`);
   const dead = ["tm.cloudUpdate", "tm.cloudUpdateStale", "up.chat", "up.update", "up.updating", "up.c.available", "up.c.done"].filter((k) => en.has(k) || zh.has(k));
   if (dead.length) fail(`S0–S7 那一套的字還在表裡:[${dead}]`); else pass("S0–S7 那一套的字(tm.cloudUpdate* / up.chat / up.update / up.c.*)兩語都刪了");
+}
+
+// ---- 9. 連接框案一退役的字(spec connect-account-plan1 §5 不再使用清單＋稽核 v052 補的 cx.bound、cx.ip.cloudNote)兩語都刪了 ----
+// 「模擬怎麼成交？」展開列(cx.paper.q／.fill)不再從連接框出;成交價出處那段沒有另外的家,要回來時另寫一句,不是把舊 key 撿回來
+{ const gone = ["cx.mode.paper", "cx.mode.paperSub", "cx.mode.real", "cx.mode.realSub", "cx.fact.perm", "cx.note.one", "cx.note.oneV", "cx.store.q", "cx.paper.q", "cx.paper.fill", "cx.goPaper", "cx.venue", "cx.bound", "cx.ip.cloudNote"];
+  const left = gone.filter((k) => en.has(k) || zh.has(k));
+  if (left.length) fail(`連接框案一退役的字還在表裡:[${left}]`); else pass("連接框案一退役的 14 個字兩語都刪了");
+}
+
+// ---- 10. 回測「總交易成本」的標籤與說明釘在定稿(0.1.54 起叫交易成本:那個比例含手續費、稅、滑價,lib/costs.py) ----
+// 分母是每次交易當時的淨值(lib/analysis.precise_pnl:|Δw| × FEE 逐根加總),不是初始資金:標籤寫分母、「當時」留在 tooltip
+{ const one = (lang, k) => (block(lang).match(new RegExp('"' + k.replace(/\./g, "\\.") + '": "([^"]*)"')) || [])[1] || "";
+  const WANT = { zh: ["總交易成本（佔資金）", "每次交易的交易成本佔當時資金的百分比，整段期間加總。"], en: ["Total Trading Cost (% of Equity)", "Each trade's trading cost as a percentage of equity at the time, summed over the period."] };
+  const off = Object.entries(WANT).filter(([l, [lab, tip]]) => one(l, "bt.totalFees") !== lab || one(l, "bt.tip.totalFees") !== tip).map(([l]) => l);
+  if (off.length) fail(`bt.totalFees／bt.tip.totalFees 不是定稿(標籤要寫分母、tooltip 要寫「當時」):[${off}]`);
+  else pass("bt.totalFees／bt.tip.totalFees 兩語都是定稿");
+}
+
+// ---- 11. agent 自己按的急停:頁首的詞跟事件列同一句(Wei 12-16),也不跟對帳器那些的 env.st.autoPaused「已暫停」同字 ----
+{ const one = (lang, k) => (block(lang).match(new RegExp('"' + k.replace(/\./g, "\\.") + '": "([^"]*)"')) || [])[1] || "";
+  const off = ["zh", "en"].filter((l) => !one(l, "env.st.agentPaused") || one(l, "env.st.agentPaused") !== one(l, "tr.ov.evHalt") || one(l, "env.st.agentPaused") === one(l, "env.st.autoPaused"));
+  if (off.length) fail(`env.st.agentPaused 要等於 tr.ov.evHalt、不等於 env.st.autoPaused:[${off}]`);
+  else pass("env.st.agentPaused 兩語都等於事件列的 tr.ov.evHalt");
 }
 
 console.log(bad ? `\n${bad} 紅` : "\nALL PASS");

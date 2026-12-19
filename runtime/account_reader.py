@@ -27,6 +27,7 @@ import sys
 import time
 
 import atomic_file
+import secret_imports
 import venue_traits  # same runtime dir
 
 WORKSPACE = os.environ.get("BLAVE_AGENT_WORKSPACE", "/opt/blave-agent/workspace")
@@ -78,8 +79,7 @@ def _read_env(path):
 
 def _read_flow_state():
     try:
-        with open(FLOW_STATE_PATH) as f:
-            data = json.load(f)
+        data = atomic_file.load_json(FLOW_STATE_PATH)
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -95,8 +95,7 @@ def _write_flow_state(state):
 
 def _read_ever_ok():
     try:
-        with open(EVER_OK_PATH) as f:
-            data = json.load(f)
+        data = atomic_file.load_json(EVER_OK_PATH)
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -188,9 +187,52 @@ def _venues(env):
         if prefix.upper() in _RESERVED_PREFIXES or prefix.upper().startswith("DATA_"):
             continue
         vid = prefix.lower()
+        if vid in venue_traits.dormant(WORKSPACE):
+            # libs ship unverified, or keys older than the venue's own bind (永豐's odd-lot era):
+            # nothing of this venue reaches the web or the app
+            continue
         if os.path.isfile(os.path.join(WORKSPACE, "lib", f"account_{vid}.py")):
             out.append(vid)
     return sorted(set(out))
+
+
+# = bool(command_listener.ACCOUNTS_CAPS), kept here because this process must not import the listener.
+# Until the command layer declares it, lib/accounts.py is never imported: a machine that comes from a
+# runtime that did not freeze that file may hold one nobody official wrote, and this process holds .env.
+ACCOUNTS_READ = True
+
+
+def _scoped_accounts(env):
+    """[(account id, its .env view)] for the accounts added after the first (spec multi-account-per-host
+    v3 §3.2): each read with its own keys under the standard names, the way its reconciler sees them.
+    [] while ACCOUNTS_READ is off or the workspace lib has no lib/accounts.py (no account there is traded
+    either); None when it fails here — the original account is read all the same, and main() keeps the
+    added ones listed."""
+    if not ACCOUNTS_READ:
+        return []
+    try:
+        from lib import accounts
+    except ImportError:   # a lib from before accounts: the usual case until it ships, nothing to say
+        return []
+    try:
+        out = []
+        for acct in sorted(accounts.env_accounts(env)):
+            vid = accounts.venue_of(acct)
+            if (accounts.is_scoped(acct) and vid not in venue_traits.dormant(WORKSPACE)
+                    and os.path.isfile(os.path.join(WORKSPACE, "lib", f"account_{vid}.py"))):
+                out.append((acct, accounts.account_env(env, acct)))
+        return out
+    except Exception as e:
+        _log(f"added accounts not read: lib/accounts failed ({type(e).__name__})")
+        return None
+
+
+def _owned_elsewhere(venues, scoped):
+    """`venues` less a TW broker an added account owns: its fixed-name keys (sinopac_*) are that account's
+    (lib/accounts.owner_of, one per machine), read once under its id, never again as the bare venue."""
+    taken = {venue_traits.venue_of(a) for a, _ in scoped or ()
+             if venue_traits.has(venue_traits.venue_of(a), "hand_wired")}
+    return [v for v in venues if v not in taken]
 
 
 _ENV_VALUES = []  # set in main(); used to scrub secrets out of error strings
@@ -219,16 +261,36 @@ def _finite(v, default=None):
     return f if math.isfinite(f) else default
 
 
+# Per-position display details (lib/account_TEMPLATE.get_positions): carried
+# through as-is, never × mark. A None / non-finite / missing value leaves the
+# key OUT of account.json — the page reads an absent key as "—".
+_POSITION_DETAILS = ("mark_price", "entry_price", "unrealized_pnl", "margin", "leverage")
+
+
+def _details(p):
+    out = {}
+    for k in _POSITION_DETAILS:
+        v = _finite(p.get(k))
+        if v is not None:
+            out[k] = v
+    # libs fill mark_price with 0 or the entry price when the venue gave none —
+    # good enough to size a row, not to show as the mark
+    if out.get("mark_price", 0) <= 0 or p.get("mark_estimated"):
+        out.pop("mark_price", None)
+    return out
+
+
 def _norm_positions(raw):
     """Contract shape is {symbol: {'side', 'size': <account currency>}} —
     but the shipped bingx lib (predating the contract) returns a list of
     {'symbol','side','size' in contracts,'mark_price'}. Normalize here so
-    every consumer sees one shape."""
+    every consumer sees one shape. Both shapes keep _POSITION_DETAILS."""
     if isinstance(raw, dict):
         # same NaN scrub as the list shape — agent-written dict-contract
         # modules can return non-finite sizes too
         return {
-            str(k): {"side": (v or {}).get("side"), "size": _finite((v or {}).get("size"), 0.0)}
+            str(k): {"side": (v or {}).get("side"), "size": _finite((v or {}).get("size"), 0.0),
+                     **_details(v or {})}
             for k, v in raw.items()
         }
     out = {}
@@ -242,11 +304,12 @@ def _norm_positions(raw):
             # never × mark; carried as-is with its unit for the display
             out[p["symbol"]] = {"side": p.get("side"), "size": round(size, 4),
                                 "unit": "contracts",
-                                "contract_value": _finite(p.get("contract_value"), 1.0)}
+                                "contract_value": _finite(p.get("contract_value"), 1.0),
+                                **_details(p)}
             continue
         if mark is not None:
             size = size * mark
-        out[p["symbol"]] = {"side": p.get("side"), "size": round(size, 4)}
+        out[p["symbol"]] = {"side": p.get("side"), "size": round(size, 4), **_details(p)}
     return out
 
 
@@ -270,16 +333,47 @@ def _norm_holdings(raw):
     return out[:50]
 
 
-def read_venue(vid, env, flow_state=None):
+def _waiting(mod, entry):
+    """Optional lib hook (永豐 waiting_info): a failed read that is a login retry, not an outage —
+    `waiting` ("login_retry") and `retry_at` (epoch s) on the entry. Best-effort."""
+    if not hasattr(mod, "waiting_info"):
+        return
+    try:
+        w = mod.waiting_info()
+    except Exception:
+        return
+    if isinstance(w, dict) and isinstance(w.get("waiting"), str):
+        entry["waiting"] = w["waiting"][:32]
+        r = w.get("retry_at")
+        entry["retry_at"] = _finite(r) if isinstance(r, (int, float)) else None
+
+
+def _ctpro_merged(vid):
+    """CTPro sends for this TW broker with its book side on (lib/ctpro_route.book_on): CTPro rolls the contract months,
+    so the page shows every month of a product (merge_months) — the calendar would call a month CTPro rolled to early
+    the user's, and two at once fail the read. An older lib without book_on: never (the read as before)."""
+    try:
+        from lib import ctpro_route
+    except Exception:  # noqa: BLE001 — no CTPro path in this workspace
+        return False
+    book_on = getattr(ctpro_route, "book_on", None)
+    try:
+        return bool(book_on and book_on(vid))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def read_venue(vid, env, flow_state=None, key=None):
     """One venue → {ok, equity, currency, accounts, positions, holdings,
     flows, error}. Never raises. `flows` absent when the lib has no get_flows
-    (older lib) — the platform reads that as "no flows shipped" and falls back."""
+    (older lib) — the platform reads that as "no flows shipped" and falls back.
+    `key` = the account id its flow cursor is kept under (default: the venue's)."""
     entry = {
         "ok": False, "equity": None, "currency": None,
         "accounts": None, "positions": None, "holdings": None, "error": None,
     }
     try:
-        mod = importlib.import_module(f"lib.account_{vid}")
+        mod = importlib.import_module(f"lib.account_{venue_traits.venue_of(vid)}")
     except Exception as e:
         entry["error"] = _err("import", e)
         return entry
@@ -304,12 +398,26 @@ def read_venue(vid, env, flow_state=None):
                 entry[k] = _finite(eq[k])
     except Exception as e:
         entry["error"] = _err("get_equity", e)
+        _waiting(mod, entry)
         return entry
+    if hasattr(mod, "get_account_masked"):  # optional (永豐): the connect done page's account line
+        try:
+            entry["account_masked"] = str(mod.get_account_masked(env) or "")[:16] or None
+        except Exception:
+            pass
     try:
-        entry["positions"] = _norm_positions(mod.get_positions(env))
+        entry["positions"] = _norm_positions(mod.get_positions(env, merge_months=True) if _ctpro_merged(vid)
+                                             else mod.get_positions(env))
     except Exception as e:
         entry["error"] = _err("get_positions", e)
         return entry
+    if not entry["positions"] and _from_no_data(mod):
+        # 統一 answered 查無資料 (the worker takes it as flat only with no margin in use)
+        entry["positions_no_data"] = True
+        if _no_data_held(vid):
+            # the bot's book holds rows there: not a flat to trust (the book half of
+            # manager/reconciler._president_no_data_held). The desktop reads it as unknown
+            entry["positions_untrusted"] = True
     # Display-only coin holdings (spot/funding wallets) — optional in the
     # module contract and best-effort here: a holdings hiccup must not take
     # equity/positions down with it. None = not supported or failed this tick.
@@ -322,24 +430,68 @@ def read_venue(vid, env, flow_state=None):
     # absent-when-unsupported, same contract as holdings above. flow_state is
     # mutated in place so the caller can persist the advanced cursor.
     if flow_state is not None:
-        flows = _pull_flows(vid, mod, env, flow_state)
+        flows = _pull_flows(key or vid, mod, env, flow_state)
         if flows is not None:
             entry["flows"] = flows
     entry["ok"] = True
     return entry
 
 
+def _from_no_data(mod):
+    fn = getattr(mod, "positions_from_no_data", None)
+    try:
+        return callable(fn) and bool(fn())
+    except Exception:
+        return False
+
+
+def _no_data_held(vid):
+    """True when the bot's book holds rows on `vid`; a book that cannot be read counts as held."""
+    try:
+        from lib.portfolio import ledger_positions
+        return any(isinstance(v, dict) and float(v.get("size") or 0) for v in (ledger_positions(vid) or {}).values())
+    except Exception:
+        return True
+
+
 class _VenueTimeout(Exception):
     pass
 
 
-def _read_venue_timed(vid, env, seconds=60, flow_state=None):
+# On a Linux cloud machine the whole run's reads share one budget: the unit gives the run 120 s (api
+# blave_agent/systemd/blave-agent-account.service TimeoutStartSec) and kills it unwritten past that — the
+# reporter kick at the end takes up to 15 s more. A read with no time left is recorded as a timeout, never
+# skipped. Windows (no SIGALRM, no per-read clock) and the desktop daemon (its own 180 s, local_daemon
+# ACCOUNT_TIMEOUT_S) read every venue as before: 60 s each where SIGALRM exists, no shared budget.
+READ_SECONDS = 60
+RUN_BUDGET_S = 90
+
+
+def _run_budget():
+    return sys.platform.startswith("linux") and os.environ.get("BLAVE_AGENT_LOCAL") != "1"
+
+
+def _timeout_entry(e):
+    return {"ok": False, "equity": None, "currency": None, "accounts": None,
+            "positions": None, "holdings": None, "error": _err("timeout", e)}
+
+
+def _read_budgeted(vid, env, deadline, flow_state, key=None):
+    if deadline is None:
+        return _read_venue_timed(vid, env, seconds=READ_SECONDS, flow_state=flow_state, key=key)
+    left = int(deadline - time.monotonic())
+    if left < 1:
+        return _timeout_entry(_VenueTimeout(f"account_{vid}: this run's {RUN_BUDGET_S}s for reads is spent"))
+    return _read_venue_timed(vid, env, seconds=min(READ_SECONDS, left), flow_state=flow_state, key=key)
+
+
+def _read_venue_timed(vid, env, seconds=60, flow_state=None, key=None):
     """Per-venue wall clock: one hanging account module must not starve the
     other venues into the unit's global TimeoutStartSec (which would kill the
     whole run and write nothing). SIGALRM is Linux-only; without it this
     degrades to the unit-level timeout."""
     if not hasattr(signal, "SIGALRM"):
-        return read_venue(vid, env, flow_state)
+        return read_venue(vid, env, flow_state, key)
 
     def _raise(signum, frame):
         raise _VenueTimeout(f"account_{vid} exceeded {seconds}s")
@@ -347,11 +499,10 @@ def _read_venue_timed(vid, env, seconds=60, flow_state=None):
     old = signal.signal(signal.SIGALRM, _raise)
     signal.alarm(seconds)
     try:
-        return read_venue(vid, env, flow_state)
+        return read_venue(vid, env, flow_state, key)
     except _VenueTimeout as e:
         # fired between read_venue's own try blocks — record it here
-        return {"ok": False, "equity": None, "currency": None, "accounts": None,
-                "positions": None, "holdings": None, "error": _err("timeout", e)}
+        return _timeout_entry(e)
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, old)
@@ -374,12 +525,15 @@ def _kick_portfolio_reporter():
     child within 10s, the report never arrived; blocking here lets it finish).
     By waiting for the POST to complete before we exit, the child runs entirely
     within our lifetime and never meets the teardown — no systemd unit change,
-    no KillMode=process, no sudoers needed. Cost: account.service takes ~1-3s
-    longer per run, well inside its TimeoutStartSec=120, once a minute.
+    no KillMode=process, no sudoers needed. Cost: account.service runs one report
+    longer, once a minute. With the figures cache warm (portfolio_reporter,
+    state/portfolio_figures.json) that report parses no stats.json but the ones
+    rewritten since the last report; before that cache a 176-strategy machine
+    took 14 s, next to this kick's 15 s timeout.
 
-    Best-effort and idempotent: the reporter is stdlib-only — it only reads
-    files and POSTs, writing no local state — so a run racing the timer just
-    sends one more identical report, and it does not write
+    Best-effort and idempotent: the reporter is stdlib-only — it reads files
+    and POSTs, writing only its own caches and the events watermark — so a run
+    racing the timer just sends one more identical report, and it does not write
     account.json/last_reconcile.json, so it can't re-trigger this reader. Run
     under this reader's own interpreter (sys.executable): the reporter needs no
     venue deps, and BLAVE_PROXY_TOKEN is inherited from our environment (both
@@ -405,31 +559,58 @@ def _kick_portfolio_reporter():
 
 def main():
     os.chdir(WORKSPACE)  # account modules resolve paths relative to the workspace
-    if WORKSPACE not in sys.path:
-        sys.path.insert(0, WORKSPACE)
+    secret_imports.install(WORKSPACE)  # lib only from <ws>/lib, no workspace folder on sys.path (audit 2026-11-19 M1)
     env = _read_env(os.path.join(WORKSPACE, ".env"))
     _ENV_VALUES.extend(sorted((v for v in env.values() if v), key=len, reverse=True))
-    venues = _venues(env)
+    scoped = _scoped_accounts(env)
+    venues = _owned_elsewhere(_venues(env), scoped)
     flow_state = _read_flow_state()  # _pull_flows mutates in place (cursor + window)
     ever_ok = _read_ever_ok()
     out = {"read_at": int(time.time()), "venues": {}}
+    deadline = time.monotonic() + RUN_BUDGET_S if _run_budget() else None
     for vid in venues:
-        entry = _read_venue_timed(vid, env, flow_state=flow_state)
+        entry = _read_budgeted(vid, env, deadline, flow_state)
         if entry["ok"]:
             ever_ok[vid] = True  # one-way ratchet — never reset back to False
         entry["ever_ok"] = ever_ok.get(vid, False)
         out["venues"][vid] = entry
         _log(f"{vid}: {'ok' if entry['ok'] else entry['error']['stage'] + ' failed'}")
+    # the accounts added after the first, under `venues` by account id (the original one's id is its venue id)
+    if scoped is None:
+        scoped = []
+        # the added accounts of the last file stay, as not read: a key gone from `venues` is an unbind to
+        # the platform (a disconnect notice now, a connect one when lib/accounts works again)
+        try:
+            prev = atomic_file.load_json(OUT_PATH).get("venues") or {}
+        except (OSError, ValueError, AttributeError):
+            prev = {}
+        for acct in sorted(a for a in prev if isinstance(a, str) and "__a" in a):
+            out["venues"][acct] = {"ok": False, "equity": None, "currency": None, "accounts": None,
+                                   "positions": None, "holdings": None, "ever_ok": ever_ok.get(acct, False),
+                                   "error": {"stage": "accounts_lib", "type": "AccountsLibError",
+                                             "msg": "the workspace lib could not list this machine's accounts"}}
+            scoped.append((acct, None))
+    for acct, view in scoped:
+        if view is None:
+            continue
+        vid = venue_traits.venue_of(acct)
+        entry = _read_budgeted(vid, view, deadline, flow_state, key=acct)
+        if entry["ok"]:
+            ever_ok[acct] = True
+        entry["ever_ok"] = ever_ok.get(acct, False)
+        out["venues"][acct] = entry
+        _log(f"{acct}: {'ok' if entry['ok'] else entry['error']['stage'] + ' failed'}")
     os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
     with atomic_file.replacing(OUT_PATH) as f:  # atomic: the reporter never sees a half-written file
         json.dump(out, f)
     # Drop cursors for venues no longer bound (unbound → key gone from .env) so a
     # stale window can't resurface if the venue is rebound later.
-    _write_flow_state({v: flow_state[v] for v in venues if v in flow_state})
+    keep = list(venues) + [a for a, _ in scoped]
+    _write_flow_state({v: flow_state[v] for v in keep if v in flow_state})
     # ever_ok is a permanent record, unlike flow_state — do NOT prune unbound venues;
     # a Capital user who unbinds/rebinds must not lose "already finished onboarding".
     _write_ever_ok(ever_ok)
-    _log(f"wrote {len(venues)} venue(s)")
+    _log(f"wrote {len(venues)} venue(s)" + (f", {len(scoped)} added account(s)" if scoped else ""))
     # Kick only after all durable writes (account.json, flow_state, ever_ok) have landed —
     # this blocking best-effort push must never risk a systemd SIGTERM eating a cursor/ratchet.
     _kick_portfolio_reporter()  # don't wait on the .path unit — it misses this inode swap

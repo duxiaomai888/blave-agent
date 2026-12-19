@@ -42,7 +42,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNTIME = os.path.join(ROOT, "runtime")
-API = os.path.join(os.path.dirname(ROOT), "api")
+API = os.environ.get("BLAVE_API_DIR") or os.path.join(os.path.dirname(ROOT), "api")
 TMP = tempfile.mkdtemp(prefix="sdk-pin-")
 os.environ["BLAVE_AGENT_BASE"] = os.path.join(TMP, "base")
 sys.path.insert(0, RUNTIME)
@@ -107,6 +107,9 @@ check("runtime/SDK_VERSION is x.y.z", re.fullmatch(r"\d+\.\d+\.\d+", pin) is not
 main_js = open(os.path.join(ROOT, "shell", "main.js"), encoding="utf-8").read()
 check("desktop AGENT_SDK == SDK_VERSION",
       f'const AGENT_SDK = "claude-agent-sdk=={pin}";' in main_js)
+codex_pin = open(os.path.join(RUNTIME, "CODEX_VERSION")).read().strip()
+check("runtime/CODEX_VERSION is x.y.z", re.fullmatch(r"\d+\.\d+\.\d+", codex_pin) is not None, codex_pin)
+check("desktop CODEX_PIN == CODEX_VERSION", f'const CODEX_PIN = "{codex_pin}";' in main_js)
 jobs = json.load(open(os.path.join(RUNTIME, "jobs.json")))
 check("jobs.json: Linux sdk timer enabled, service not",
       jobs["linux_units"].get("blave-agent-sdk.timer") == {"enable": True}
@@ -128,6 +131,7 @@ if os.path.isdir(API):
     import publish
     import io
     import tarfile
+    publish.SYSTEMD = os.path.join(API, "blave_agent", "systemd")  # BLAVE_API_DIR, same tree as above
     _, data = publish.build_tarball()
     names = set(tarfile.open(fileobj=io.BytesIO(data)).getnames())
     want = {"SDK_VERSION", "sdk_pin.py", "sdk_sync.py", "blave-agent-sdk.service",
@@ -160,7 +164,7 @@ if os.path.isdir(API):
           {"SDK_VERSION"} | {f"sdk-lock-{k}.txt" for k, _, _ in publish.SDK_TARGETS} <= got,
           sorted(got)[:5])
     check("updater health check imports only .py (locks are not modules)",
-          not [m for m in updater.runtime_modules(rel) if "lock" in m])
+          not [m for m in updater.runtime_modules(rel) if m.startswith("sdk-lock")])
     check("committed locks are for the current pin", publish.stale_locks(pin) == [],
           publish.stale_locks(pin))
     check("a lock for another pin counts as stale", publish.stale_locks("0.2.158") != [])

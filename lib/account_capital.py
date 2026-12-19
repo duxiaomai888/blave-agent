@@ -11,6 +11,19 @@ import json
 import os
 import re
 import time
+try:
+    if __package__ == "lib":  # never a same-named file elsewhere on sys.path
+        from lib.winreplace import load_json
+    else:  # run as a script: lib/ is sys.path[0]
+        from winreplace import load_json
+except ImportError:  # half-updated workspace (lib/winreplace.py without load_json): no read retry
+    def load_json(path, **open_kw):
+        with open(path, **open_kw) as f:
+            return json.load(f)
+try:
+    from lib import venue_errors
+except ImportError:
+    venue_errors = None
 
 _SNAPSHOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                          "state", "capital_account.json")
@@ -31,8 +44,7 @@ def contract_month(code):
 
 def _read_snapshot():
     try:
-        with open(_SNAPSHOT) as f:
-            snap = json.load(f)
+        snap = load_json(_SNAPSHOT)
     except FileNotFoundError:
         raise RuntimeError(
             "capital snapshot missing — is the blave-agent-capital service running?")
@@ -41,8 +53,25 @@ def _read_snapshot():
         raise RuntimeError(
             f"capital snapshot stale ({int(age)}s old) — blave-agent-capital service down?")
     if not snap.get("ok"):
-        raise RuntimeError(f"capital worker error: {snap.get('error')}")
+        e = RuntimeError(f"capital worker error: {snap.get('error')}")
+        e.code = snap.get("code")
+        raise e
     return snap
+
+
+# SKCOM manual V2.13.59 codes for a lost link (lib/order_capital.SESSION_LOST_CODES), plus the
+# worker's own marker for a query whose reply never came (capital_worker.QUERY_TIMEOUT)
+_TRANSIENT_CODES = frozenset({"1000", "1041", "1108", "1109", "timeout"})
+
+
+def classify(exc):
+    """lib.venue_errors class of a failed read: the worker lost its link to 群益 or a query's
+    reply never came → TRANSIENT (skip the round, never halt — the worker logs in again by
+    itself); anything else falls to the reconciler's floor (UNKNOWN: the round fails, no HALT; the reads go on).
+    300/307 never get here: the reconciler skips those rounds first (_capital_login_stopped)."""
+    if venue_errors is not None and str(getattr(exc, "code", None)) in _TRANSIENT_CODES:
+        return venue_errors.TRANSIENT
+    return None
 
 
 def get_equity(env: dict) -> dict:
@@ -69,8 +98,9 @@ def get_equity(env: dict) -> dict:
     return out
 
 
-def get_positions(env: dict) -> dict:
-    """{symbol: {'side', 'size'}} — size in LOTS, not account currency:
+def get_positions(env: dict, merge_months=False) -> dict:
+    """{symbol: {'side', 'size', 'entry_price', 'unrealized_pnl', 'margin',
+    'leverage'}} — size in LOTS, not account currency:
     TWD notional needs a mark price the worker doesn't fetch. TW futures
     never enter the auto-wired reconciler (hand-wired per venue-onboarding),
     so lots-for-display is the honest value.
@@ -83,17 +113,42 @@ def get_positions(env: dict) -> dict:
     once, at the contract boundary.
 
     GetOpenInterest reports buy and sell as separate rows — net them per
-    symbol or a hedged/day-trade book shows only whichever row came last."""
+    symbol or a hedged/day-trade book shows only whichever row came last.
+
+    entry_price is the lot-weighted avg_cost (GetOpenInterest field 6) of the
+    symbol's rows, only when they are all on one side and all carry a cost: a
+    buy row and a sell row each have their own cost and neither is the cost
+    of the net. unrealized_pnl, margin, leverage are None — GetOpenInterest
+    has no PnL (the worker has no quote feed), margin is account-level only
+    (get_equity), and TW futures have no leverage setting. merge_months: accepted for the other
+    TW account libs' signature — every month is here already, one row per contract code
+    (lib/ctpro_route.account_net adds them per root)."""
     snap = _read_snapshot()
-    net = {}
+    net, sides, cost = {}, {}, {}
     for p in snap.get("positions", []):
         lots = p.get("lots", 0.0) or 0.0
-        net[p["symbol"]] = net.get(p["symbol"], 0.0) + (
-            lots if p.get("side") == "buy" else -lots)
-    return {
-        sym: {"side": "long" if n > 0 else "short", "size": abs(n)}
-        for sym, n in net.items() if n != 0
-    }
+        if lots <= 0:
+            continue
+        sym = p["symbol"]
+        net[sym] = net.get(sym, 0.0) + (lots if p.get("side") == "buy" else -lots)
+        sides.setdefault(sym, set()).add(p.get("side"))
+        avg = p.get("avg_cost")
+        if sym in cost and cost[sym] is None:
+            continue
+        if isinstance(avg, (int, float)) and avg > 0 and lots > 0:
+            paid, held = cost.get(sym, (0.0, 0.0))
+            cost[sym] = (paid + avg * lots, held + lots)
+        else:
+            cost[sym] = None
+    out = {}
+    for sym, n in net.items():
+        if n == 0:
+            continue
+        c = cost.get(sym)
+        out[sym] = {"side": "long" if n > 0 else "short", "size": abs(n),
+                    "entry_price": c[0] / c[1] if c and len(sides[sym]) == 1 else None,
+                    "unrealized_pnl": None, "margin": None, "leverage": None}
+    return out
 
 
 def get_snapshot_read_at() -> float:

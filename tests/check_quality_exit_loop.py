@@ -162,8 +162,32 @@ def compute_signals(df):
     return sig
 """
 
+# a scale-in ladder written by hand (the 2026-10-17 3Commas RSI DCA): average cost vs take-profit
+HAND_DCA = """
+DEVS, MULT, TP_PCT = [0.02, 0.05, 0.095, 0.16, 0.25], 1.8, 0.03
+def compute_signals(df):
+    out, n, base, cost, qty = [], 0, None, 0.0, 0.0
+    for i, c in enumerate(df['Close']):
+        if n == 0 and df['RSI'].iat[i] < 28:
+            n, base, cost, qty = 1, c, 1.0, 1.0 / c
+        elif n:
+            avg_cost = cost / qty
+            if c >= avg_cost * (1 + TP_PCT):
+                n, cost, qty = 0, 0.0, 0.0
+            elif n <= len(DEVS) and c <= base * (1 - DEVS[n - 1]):
+                cost += MULT ** n; qty += MULT ** n / c; n += 1
+        out.append(cost)
+    return out
+"""
+
 POSITIVES = {
     "29026 e2e_exit_test (SL/TP on High/Low vs entry_price)": E2E_EXIT_TEST_29026,
+    "hand-written DCA ladder (avg_cost vs take-profit, no lib helper)": HAND_DCA,
+    "hand-written loop beside a ladder_position call (a stop on top of the ladder)": HAND_DCA + """
+def _ladder(df):
+    from lib import strategy as S
+    return S.ladder_position(df['RSI'] < 28, df, DEVS, mult=MULT, tp_pct=TP_PCT)
+""",
     "2026-09-23 e2e_0923_ma same-bar re-entry stop": E2E_0923_MA,
     "short take-profit, entry named `ep`, level inline": SHORT_TP_EP,
 }
@@ -173,6 +197,7 @@ for label, src in POSITIVES.items():
 f = flags(E2E_EXIT_TEST_29026)[0]
 check("apply_exits" in f["msg"] and "trigger=" in f["msg"] and "tell the user" in f["msg"],
       "the message says: apply_exits(trigger=...), or tell the user what it can't model")
+check("ladder_position" in flags(HAND_DCA)[0]["msg"], "the message points a scale-in ladder at lib.strategy.ladder_position")
 check(f["line"] == E2E_EXIT_TEST_29026.splitlines().index(
           "            if lows[i] <= sl_price or highs[i] >= tp_price:") + 1,
       f"points at the SL/TP comparison line ({f['line']})")
@@ -190,6 +215,12 @@ NEGATIVES = {
     "same strategy using apply_exits": E2E_EXIT_TEST_29026.replace(
         "    return pd.Series(signal, index=df.index)",
         "    from lib.exits import apply_exits\n    return apply_exits(pd.Series(signal, index=df.index), df, stop_pct=SL_PCT, trigger=\"intrabar\")"),
+    "scale-in ladder via lib.strategy.ladder_position": """
+DEVS, MULT, TP_PCT = [0.02, 0.05, 0.095, 0.16, 0.25], 1.8, 0.03
+def compute_signals(df):
+    from lib.strategy import ladder_position
+    return ladder_position(df['RSI'] < 28, df, DEVS, mult=MULT, tp_pct=TP_PCT)
+""",
     "four-threshold state machine loop (no entry price)": """
 def compute_signals(df):
     x, pos, out = df['z'].to_numpy(), 0, []
@@ -281,6 +312,39 @@ check(any(l.strip().startswith("⚠️ WARNING: hand-written exit loop") for l i
 rc, out, wrote = backtest(clean_src)
 check(rc == 0 and wrote and "hand-written exit loop" not in out,
       f"the same strategy on apply_exits: finishes, no exit-loop warning (rc={rc})")
+
+# a TAIFEX ladder without settle=: run() prints the ladder_roll WARNING and still finishes
+LADDER_TMF = """import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+STRATEGY_NAME = "e2e_exit_test"
+SYMBOL = "TMF"; INTERVAL = "1d"; START = "2020-01-01"; END = None
+FEE = 0.0005
+
+def fetch_data(hdrs):
+    import numpy as np, pandas as pd
+    idx = pd.date_range("2020-01-01", periods=400, freq="D", tz="Asia/Taipei")
+    c = 15000 * np.exp(np.cumsum(np.random.default_rng(3).normal(0, 0.012, 400)))
+    return pd.DataFrame({"Open": c, "High": c * 1.003, "Low": c * 0.997, "Close": c, "Volume": 1.0}, index=idx)
+
+def compute_signals(df):
+    from lib.strategy import ladder_position
+    from lib.data import txf_settlement_mask
+    settle = txf_settlement_mask(df.index)
+    cond = df["Close"] < df["Close"].shift(1)
+    return ladder_position(cond, df, devs=[0.02, 0.05], mult=1.0, tp_pct=0.03{SETTLE}), settle
+
+if __name__ == '__main__':
+    from lib.runner import run
+    run(locals(), fetch_data, compute_signals, None)
+"""
+rc, out, wrote = backtest(LADDER_TMF.replace("{SETTLE}", ""))
+check(rc == 0 and wrote and any(l.strip().startswith("⚠️ WARNING: TAIFEX futures strategy") and "settle=" in l
+                                for l in out.splitlines()),
+      f"TMF ladder without settle=: finishes and prints the ladder_roll WARNING (rc={rc})")
+rc, out, wrote = backtest(LADDER_TMF.replace("{SETTLE}", ", settle=settle"))
+check(rc == 0 and wrote and "ladder_position without settle=" not in out and "Scaling in:" in out,
+      f"the same ladder with settle=: finishes, no roll warning, the Scaling in line is printed (rc={rc})")
 shutil.rmtree(WS)
 
 # PLOT_SERIES warning vs references/marketplace.md install-flow step 7 / fork step 5 (run as is): Codex

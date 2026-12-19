@@ -41,6 +41,20 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+
+# `--account <id>` (with --flatten): close on that exchange account of a machine with several, its keys
+# and its book (manager/close_symbol.py); `--venue` alone is the original account. Set before any lib
+# module computes its per-account paths.
+_acct_args = ([i for i, a in enumerate(sys.argv) if i and (a == "--account" or a.startswith("--account="))]
+              if __name__ == "__main__" else [])
+if _acct_args:
+    _i = _acct_args[0]
+    _acct = (sys.argv[_i].split("=", 1)[1] if "=" in sys.argv[_i]
+             else sys.argv[_i + 1] if _i + 1 < len(sys.argv) else "")
+    if len(_acct_args) > 1 or not re.match(r"^[a-z0-9]{2,20}(__a[0-9]{1,3})?$", _acct):
+        sys.stderr.write(f"stop_strategy: --account needs one account id, got {_acct!r}\n")
+        sys.exit(2)
+    os.environ["BLAVE_ACCOUNT"] = _acct
 # not `from manager import ...`: with manager/ as the script dir on sys.path,
 # `manager` resolves to manager/manager.py (the optimizer)
 if HERE not in sys.path:
@@ -48,6 +62,12 @@ if HERE not in sys.path:
 
 import close_symbol as cs  # noqa: E402
 from lib import guard  # noqa: E402
+try:
+    from lib.winreplace import load_json  # noqa: E402
+except ImportError:  # half-updated workspace (lib/winreplace.py without load_json): no read retry
+    def load_json(path, **open_kw):
+        with open(path, **open_kw) as f:
+            return json.load(f)
 
 REGISTRY_PATH = os.path.join("state", "deployments.json")
 _SCOPE_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
@@ -75,8 +95,7 @@ def drop_schedule_lines(text, names):
 
 def read_registry(path):
     try:
-        with open(path) as f:
-            reg = json.load(f)
+        reg = load_json(path)
     except FileNotFoundError:
         return {}
     if not isinstance(reg, dict):
@@ -162,6 +181,10 @@ def stop(name, also=(), flatten=None, halt_scope=()):
     if platform.system() == "Windows":
         raise cs.Refused("Windows is not supported (schtasks tasks under another name can't be "
                          "matched safely) — remove the scheduled tasks by hand and tell the user")
+    try:   # before anything is read: another agent turn's order / close on this machine finishes first
+        guard.hold_turn_money()
+    except guard.TurnMoneyBusy as e:
+        raise cs.Refused(str(e))
     names = [name, *[a for a in also if a != name]]
     for n in names:
         if not cs._NAME_RE.fullmatch(n):
@@ -270,8 +293,16 @@ def main(argv=None):
     ap.add_argument("--venue")
     ap.add_argument("--symbol")
     ap.add_argument("--side", choices=("long", "short"))
+    ap.add_argument("--account", help="with --flatten: the exchange account to close on (its venue is implied)")
     cs.add_key_args(ap)
     a = ap.parse_args(argv)
+    if a.account:
+        if os.environ.get("BLAVE_ACCOUNT") != a.account:
+            print("REFUSED: --account is read when the script starts (python3 manager/stop_strategy.py … --account …)")
+            return cs.REFUSED
+        if not a.flatten:
+            ap.error("--account only applies with --flatten")
+        a.venue = a.venue or cs.venue_of(a.account)
     key_flags = (a.key_name, a.secret_name, a.passphrase_name, a.demo_name)
     if a.flatten and not (a.venue and a.symbol and a.side):
         ap.error("--flatten needs --venue, --symbol and --side")

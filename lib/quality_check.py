@@ -3,8 +3,9 @@ Static quality analysis for Type A / Type C strategy files — catches a broken 
 unfilled compute_signals() contract, backtest fee-drag gaming (FEE=0), a
 TAIFEX futures strategy missing the mandatory txf_settlement_mask, an
 indicator-driven Type A strategy without a PLOT_SERIES declaration, and a
-pinned END date (which freezes a deployed strategy's signals forever), before a
-strategy is submitted to the marketplace or run after being purchased.
+pinned END date (which freezes a deployed strategy's signals forever), and an
+`apply_exits` argument this machine's lib does not have yet (a strategy written on a
+newer lib), and random numbers (refused only under --context edit), before a strategy is submitted to the marketplace or run after being purchased.
 
 Usage:
     python3 lib/quality_check.py [--context install|fork|edit] strategies/xyz.py
@@ -22,6 +23,8 @@ Exit codes (fallback only — PowerShell on Windows folds 1 and 2 into 1):
 """
 
 import ast
+import difflib
+import re
 import sys
 from pathlib import Path
 
@@ -157,7 +160,7 @@ def _check_fee(tree: ast.AST) -> list[dict]:
                     node.lineno,
                     "FEE=0 — backtest reports zero transaction cost, inflating "
                     "apparent Sharpe/return. Confirm the venue genuinely charges "
-                    "none; otherwise use a realistic fee (e.g. 0.0005).",
+                    "none; otherwise use the market default (lib.costs.DEFAULT_FEES, references/trading-costs.md).",
                 ))
             elif not isinstance(value, ast.Constant):
                 # FEE = 0.0*1, FEE = X if Y else Z, … — can't statically verify;
@@ -178,7 +181,7 @@ def _check_fee(tree: ast.AST) -> list[dict]:
 # settlement_signals_from_db) return flat for an unfilled template's all-NaN signal, so
 # calling them proves nothing. tests/check_quality_template_helpers.py enumerates
 # lib/strategy.py and lib/exits.py, so a new helper there has to be put on one side.
-_SIGNAL_HELPERS = {"threshold_position", "hysteresis"}
+_SIGNAL_HELPERS = {"threshold_position", "hysteresis", "ladder_position"}
 
 
 def _check_compute_signals(tree: ast.AST) -> list[dict]:
@@ -258,15 +261,16 @@ def _call_name(node: ast.Call):
     return None
 
 
-def _check_txf_settlement_mask(tree: ast.AST) -> list[dict]:
-    # A strategy is treated as TAIFEX if it fetches a TAIFEX price series, or —
-    # covering fetches hidden behind a helper module — declares SYMBOL as an
-    # index-futures contract. Stock futures (e.g. 'CDF') can't be enumerated
-    # statically, but they necessarily fetch via fetch_twfutures_* so the call
-    # trigger covers them.
+def _taifex_trigger(tree: ast.AST, fetchers=_TWFUTURES_PRICE_FETCHERS):
+    """(line, why) when the strategy is TAIFEX, else None.
+    A strategy is treated as TAIFEX if it fetches a TAIFEX price series, or —
+    covering fetches hidden behind a helper module — declares SYMBOL as an
+    index-futures contract. Stock futures (e.g. 'CDF') can't be enumerated
+    statically; the call trigger covers them when they fetch via one of `fetchers`
+    (the mask guard: fetch_twfutures_*; a ladder also fetch_stock_futures_batch_daily)."""
     trigger = None
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and _call_name(node) in _TWFUTURES_PRICE_FETCHERS:
+        if isinstance(node, ast.Call) and _call_name(node) in fetchers:
             trigger = (node.lineno, f"calls {_call_name(node)}()")
             break
     if trigger is None:
@@ -284,6 +288,17 @@ def _check_txf_settlement_mask(tree: ast.AST) -> list[dict]:
             ):
                 trigger = (node.lineno, f"SYMBOL = '{value.value}'")
                 break
+    return trigger
+
+
+def taifex_strategy(filepath: str) -> bool:
+    """True for a strategy the settlement-mask guard treats as TAIFEX."""
+    tree = _parse_for_runner(filepath)
+    return tree is not None and _taifex_trigger(tree) is not None
+
+
+def _check_txf_settlement_mask(tree: ast.AST) -> list[dict]:
+    trigger = _taifex_trigger(tree)
     if trigger is None:
         return []
 
@@ -316,6 +331,45 @@ def _check_txf_settlement_mask(tree: ast.AST) -> list[dict]:
     return []
 
 
+# ── Ladder across a contract roll ───────────────────────────────────────────────
+
+# Wider than the mask guard's trigger on purpose: a ladder on per-contract-month stock-futures
+# data rolls too, and a false hit here is a warning, not a refused backtest.
+_LADDER_ROLL_FETCHERS = _TWFUTURES_PRICE_FETCHERS | {"fetch_stock_futures_batch_daily"}
+
+
+def _check_ladder_roll(tree: ast.AST) -> list[dict]:
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and _call_name(n) == "ladder_position"]
+    if not calls:
+        return []
+    names = {_call_name(n) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    out = []
+    trigger = _taifex_trigger(tree, _LADDER_ROLL_FETCHERS)
+    if trigger is not None:
+        fix = ("build one continuous near-month series from the per-month rows first, then pass "
+               "settle=txf_settlement_mask(df.index)" if "fetch_stock_futures_batch_daily" in trigger[1]
+               else "pass settle=txf_settlement_mask(df.index)")
+        for c in calls:
+            if len(c.args) < 6 and not any(k.arg == "settle" for k in c.keywords):
+                out.append(_w(c.lineno, f"TAIFEX futures strategy ({trigger[1]}): ladder_position without "
+                                        "settle= — the ladder carries its base fill across the monthly roll, "
+                                        f"so the next contract's spread reads as a dip or a take-profit. Fix: "
+                                        f"{fix} (references/strategy-code.md › Scaling in)."))
+    if "fetch_db_kline" in names and "settlement_signals_from_db" not in names:
+        out.append(_w(calls[0].lineno, "ladder_position on fetch_db_kline futures without "
+                                       "settlement_signals_from_db — the ladder resets on the new contract's "
+                                       "first bar, but only the settlement exit flattens the old contract's last "
+                                       "bar; without it the roll gap is booked (references/strategy-code.md › "
+                                       "Scaling in)."))
+    return out
+
+
+def ladder_roll_findings(filepath: str) -> list[dict]:
+    """Ladder-across-a-roll check only — the runner's non-blocking backtest warning."""
+    tree = _parse_for_runner(filepath)
+    return _check_ladder_roll(tree) if tree is not None else []
+
+
 # ── PLOT_SERIES declaration check (Type A) ──────────────────────────────────────
 
 # Fetchers that return the traded instrument's own price/OHLCV (or pure metadata):
@@ -325,13 +379,16 @@ def _check_txf_settlement_mask(tree: ast.AST) -> list[dict]:
 # built on — that is the "external indicator" case the rule targets.
 _PRICE_OR_META_FETCHERS = {
     "fetch_data",  # the strategy's own entry point
-    "fetch_kline", "fetch_kline_batch", "fetch_bingx_kline", "fetch_db_kline",
+    "fetch_kline", "fetch_kline_batch", "fetch_bingx_kline", "fetch_okx_kline", "fetch_bitunix_kline",
+    "fetch_hyperliquid_kline", "fetch_db_kline",
     "fetch_twstock_price", "fetch_twstock_price_adj",
-    "fetch_twstock_price_batch", "fetch_twstock_price_adj_batch",
+    "fetch_twstock_price_batch", "fetch_twstock_price_adj_batch", "fetch_twstock_wide",
     "fetch_twstock_ohlcv", "fetch_twstock_quote", "fetch_twstock_quote_batch", "fetch_usstock_price",
+    "fetch_forex_price",
     "fetch_twfutures_ohlcv", "fetch_twfutures_ohlcv_batch",
     "fetch_stock_futures_batch_daily",
     "fetch_twstock_ohlcv_symbols", "fetch_stock_futures_ohlcv_symbols",
+    "fetch_stock_futures_list", "fetch_stock_futures_liquidity_ranking",
     "fetch_twstock_list", "fetch_twstock_info", "fetch_economic_calendar",
 }
 # Window computations — the self-computed indicator case. shift/diff/pct_change
@@ -473,11 +530,45 @@ def _check_exit_loop(tree: ast.AST) -> list[dict]:
                            "hand-written exit loop — tracks an entry price ("
                            + ", ".join(sorted(entry)) + ") and compares it to a stop / target "
                            "level. Use lib.exits.apply_exits(signal, df, stop_pct=..., tp_pct=..., "
-                           "trail_pct=..., max_bars=..., trigger=\"intrabar\" or \"close\"); it handles "
+                           "trail_pct=..., max_bars=..., trigger=\"intrabar\" or \"close\") — or the price-distance "
+                           "forms stop_dist= / tp_dist= / trail_dist= (e.g. 2 * ATR), breakeven_at=, "
+                           "cooldown_bars=, or the strategy's own price level stop_level= / tp_level=; it handles "
                            "High/Low touches, gaps, invalid bars, rolls and no same-bar re-entry. If the "
-                           "rule is one it cannot model, tell the user that instead of hand-rolling a "
-                           "loop (references/strategy-code.md › Exits on top of an existing signal).")]
+                           "rule is one it cannot model, tell the user the closest supported form instead of "
+                           "hand-rolling a loop (references/strategy-code.md › Exits on top of an existing signal). A scale-in / "
+                           "DCA ladder with an average-cost take-profit is lib.strategy.ladder_position "
+                           "(references/strategy-code.md › Scaling in).")]
     return []
+
+
+# ── Newer-lib argument check ────────────────────────────────────────────────────
+
+# apply_exits' parameters in THIS lib (tests/check_exit_levels.py keeps it equal to the
+# signature). A literal, not an import: the CLI runs on the standard library alone.
+_APPLY_EXITS_KWARGS = frozenset((
+    "signal", "df", "stop_pct", "tp_pct", "trail_pct", "max_bars", "trigger",
+    "stop_dist", "tp_dist", "trail_dist", "breakeven_at", "breakeven_dist", "cooldown_bars",
+    "stop_level", "tp_level"))
+
+
+def _check_lib_caps(tree: ast.AST) -> list[dict]:
+    # A strategy written on a newer lib (copied, handed off, from the library) calls apply_exits
+    # with an argument this one lacks — it would die on a TypeError traceback at its first run.
+    found = []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call) and _call_name(n) == "apply_exits":
+            for kw in n.keywords:
+                if kw.arg is not None and kw.arg not in _APPLY_EXITS_KWARGS:
+                    close = difflib.get_close_matches(kw.arg, sorted(_APPLY_EXITS_KWARGS), n=1)
+                    found.append(_c(n.lineno, f"apply_exits({kw.arg}=...) is not an argument of this "
+                                              f"machine's lib — a typo, or a strategy written on a newer lib."
+                                              + (f" Did you mean {close[0]}=?" if close else "")
+                                              + f" It takes: {', '.join(sorted(_APPLY_EXITS_KWARGS - {'signal', 'df'}))}."
+                                              f" Your own strategy (--context edit): fix the name. A strategy "
+                                              f"from elsewhere (install, fork, handoff) that uses it as written: "
+                                              f"tell the user to update first (say 「更新」 / press Update), then "
+                                              f"run this check again."))
+    return found
 
 
 # ── Spot short check ────────────────────────────────────────────────────────────
@@ -538,59 +629,92 @@ _SPOT_FIX = ("The backtest clamps it to flat, same as live, but scans and walk-f
 # Every public top-level name in lib/data.py sits in exactly one of these three
 # sets — tests/check_blave_data_need.py enumerates data.py and goes red on a new
 # or moved one. "Public" = never calls api.blave.org on the desktop build:
-# fetch_kline(_batch) go to Binance there (BLAVE_KLINE_SOURCE=binance). The
-# single-ticker Taiwan daily pair is NOT public: when the exchanges / FinMind
-# fail it falls back to Blave, which stops a keyless desktop.
+# fetch_kline(_batch) go to Binance there (BLAVE_KLINE_SOURCE=binance). Taiwan
+# daily bars (fetch_twstock_price[_adj][_batch]) are public too: on the desktop a
+# keyless call is served from the Blave CDN (2010-01-04 on; lib/data.py
+# _twstock_daily / _twstock_batch). The batch pair cannot reach before the CDN's
+# first day — it raises BatchIncomplete — so a batch strategy whose top-level START
+# is earlier (or can't be read) is "can't tell", see _TW_CDN_BATCH below.
 _DESKTOP_PUBLIC_DATA = frozenset({
-    "fetch_kline", "fetch_kline_batch", "fetch_bingx_kline", "fetch_usstock_price",
+    "fetch_kline", "fetch_kline_batch", "fetch_bingx_kline", "fetch_bitunix_kline", "fetch_usstock_price",
+    "fetch_forex_price", "price_at",
     "fetch_fear_greed", "fetch_binance_ticker_24h",
-    "fetch_tw_announcements_public", "fetch_twfutures_institutional_public",
+    "fetch_tw_announcements_public", "fetch_tw_breadth_public", "fetch_twfutures_institutional_public",
     "fetch_txf_daily_public", "fetch_twmarket_index_public", "fetch_twmarket_institutional_public",
     "fetch_twmarket_margin_public", "fetch_twmarket_turnover_public",
     "fetch_twse_day_all_public", "tw_market_public_allowed",
+    # 台股日K:電腦版沒有資料權限時改走公開 CDN(lib/data.py _twstock_daily / _twstock_batch,2010 起),不需要 Blave 資料 key
+    "fetch_twstock_price", "fetch_twstock_price_adj", "fetch_twstock_price_batch", "fetch_twstock_price_adj_batch",
+    "fetch_twstock_wide",
     "align_feed", "feed_available_at", "join_tw_flow", "normalize_symbol",
-    "settlement_signals_from_db", "twstock_industry_name", "txf_settlement_mask",
+    "settlement_signals_from_db", "tw_not_trading", "twstock_industry_name", "txf_settlement_mask",
+    "us_market_closed",
+    "fetch_okx_kline", "fetch_hyperliquid_kline",
+    # the user's own manual data (lib/userdata.py): local files, never Blave
+    "fetch_userdata", "align_userdata",
+    # 達錢籌碼:本機 worker 寫的檔,不打 Blave(沒有檔就是空表)
+    "fetch_twfutures_touchance_chips",
 })
 _BLAVE_DATA = frozenset({
-    "fetch_capital_shortage", "fetch_cme_cot", "fetch_cvd_coin", "fetch_cvd_table", "fetch_db_kline",
+    "fetch_capital_shortage", "fetch_cme_cot", "fetch_cvd_coin", "fetch_cvd_spot_perp", "fetch_cvd_table",
+    "fetch_db_kline",
     "fetch_economic_calendar", "fetch_funding_rate", "fetch_holder_concentration",
     "fetch_liquidation", "fetch_liquidation_coin", "fetch_liquidation_exchanges",
     "fetch_liquidation_map", "fetch_long_short_ratio_coin", "fetch_long_short_ratio_table",
     "fetch_market_direction", "fetch_market_sentiment", "fetch_news",
     "fetch_open_interest_coin", "fetch_open_interest_history", "fetch_open_interest_table",
-    "fetch_squeeze_momentum",
+    "fetch_squeeze_momentum", "fetch_supertrend",
     "fetch_stock_futures_batch_daily", "fetch_stock_futures_ohlcv_symbols",
-    "fetch_taker_intensity", "fetch_top_trader_exposure", "fetch_unusual_movement",
+    "fetch_taker_intensity", "fetch_top_trader_exposure", "fetch_tw_sector_breadth",
+    "fetch_unusual_movement",
     "fetch_whale_hunter",
     "fetch_twfutures_bid_ask_vol", "fetch_twfutures_carrying_cost", "fetch_twfutures_institutional",
     "fetch_twfutures_ohlcv",
     "fetch_twfutures_ohlcv_batch", "fetch_twfutures_pcr",
     "fetch_twmarket_dividend_points", "fetch_twmarket_index", "fetch_twmarket_institutional",
     "fetch_twmarket_margin", "fetch_twmarket_turnover",
-    "fetch_twstock_all_broker_net", "fetch_twstock_balance_sheet",
+    "fetch_twstock_alerts", "fetch_twstock_all_broker_net", "fetch_twstock_balance_sheet",
     "fetch_twstock_balance_sheet_batch", "fetch_twstock_branch_daily_net",
-    "fetch_twstock_broker_net", "fetch_twstock_dividend", "fetch_twstock_dividend_batch",
+    "fetch_twstock_broker_net", "fetch_twstock_broker_search", "fetch_twstock_cashflow",
+    "fetch_twstock_dividend", "fetch_twstock_dividend_batch",
     "fetch_twstock_financials", "fetch_twstock_financials_batch",
     "fetch_twstock_foreign_shareholding_batch", "fetch_twstock_holidays", "fetch_twstock_info",
     "fetch_twstock_institutional", "fetch_twstock_institutional_batch", "fetch_twstock_list",
-    "fetch_twstock_market_value_all", "fetch_twstock_monthly_revenue",
+    "fetch_twstock_margin", "fetch_twstock_market_value_all", "fetch_twstock_monthly_revenue",
     "fetch_twstock_monthly_revenue_batch", "fetch_twstock_ohlcv", "fetch_twstock_ohlcv_symbols",
-    "fetch_twstock_per", "fetch_twstock_per_batch", "fetch_twstock_price", "fetch_twstock_price_adj",
-    "fetch_twstock_price_adj_batch",
-    "fetch_twstock_price_batch", "fetch_twstock_quote", "fetch_twstock_quote_batch",
+    "fetch_twstock_per", "fetch_twstock_per_batch", "fetch_twstock_quote", "fetch_twstock_quote_all",
+    "fetch_twstock_quote_batch",
+    "fetch_twstock_ratios", "fetch_twstock_ratios_batch",
     "fetch_twstock_shareholding", "fetch_twstock_shareholding_batch",
-    "fetch_twstock_trader_flows", "is_tw_trading_day",
+    "fetch_twstock_trader_flows", "is_tw_trading_day", "twstock_disposal_mask",
+    "fetch_stock_futures_liquidity_ranking", "fetch_stock_futures_list", "fetch_twfutures_daily",
+    "fetch_twfutures_large_traders", "fetch_twfutures_retail_long_short_ratio",
+    "fetch_twfutures_retail_long_short_ratio_history",
+    "fetch_twoption_institutional", "fetch_twoption_large_traders", "fetch_twstock_gov_bank",
+    "fetch_twstock_lending", "fetch_twstock_market_value", "fetch_twstock_news",
+    "fetch_twstock_screener", "fetch_twstock_sector_constituents", "fetch_twstock_sector_overview",
+    "fetch_twstock_sector_up_share",
+    "fetch_twmarket_margin_maintenance", "fetch_twstock_chip_breadth",
+    "fetch_twstock_chip_breadth_constituents", "fetch_twstock_theme_constituents",
+    "fetch_twstock_theme_index", "fetch_twstock_theme_overview",
 })
+# Batch Taiwan daily bars come only from the CDN on a keyless desktop, and the CDN
+# starts on this day: an earlier (or unreadable) START is "can't tell" (None).
+_TW_CDN_BATCH = frozenset({"fetch_twstock_price_batch", "fetch_twstock_price_adj_batch", "fetch_twstock_wide"})
+_TW_CDN_FIRST_DAY = "2010-01-04"   # = lib/data.py _TW_CDN_FIRST_DAY
 # Classes and constants that carry no fetch. BASE is deliberately absent: a
 # strategy that takes it builds its own Blave URL.
 _DATA_INERT = frozenset({
-    "DataAccessError", "BatchIncomplete", "UnknownFetcher", "TwPublicUnavailable", "UsStockUnavailable",
-    "UsStockNotHere", "UsStockNotFound", "FeedNotPublished", "closed_bars_only", "live_feeds",
-    "FEED_TIMING", "TW_FLOWS", "TWSE_INDUSTRY_NAMES", "PUBLIC_SOURCE_EN",
+    "DataAccessError", "BatchIncomplete", "UnknownFetcher", "TwPublicUnavailable", "TwCdnUnavailable",
+    "UsStockUnavailable", "UsStockNotHere", "UsStockNotFound", "FeedNotPublished", "closed_bars_only", "live_feeds",
+    "ForexUnavailable", "ForexNotHere", "ForexNotFound",
+    "BinanceUnavailable", "BinanceSymbolNotFound", "BingXBusy",
+    "us_live_strategy", "UserDataNotHere",
+    "FEED_TIMING", "TW_FLOWS", "TWSE_INDUSTRY_NAMES", "PUBLIC_SOURCE_EN", "TW_CLOSED_TYPES",
 })
-# Shipped lib modules that call Blave fetchers themselves (the report builders).
-# The test lists every lib module that reaches lib.data's Blave names.
-_LIB_REACHING_BLAVE = frozenset({"report_bricks", "report_templates"})
+# Shipped lib modules that call Blave themselves (the report builders; paper_data's
+# USD rate; collect's trading calendar). The test lists every lib module that reaches lib.data's Blave names.
+_LIB_REACHING_BLAVE = frozenset({"collect", "paper_data", "report_bricks", "report_templates"})
 _DYNAMIC_IMPORTS = {"__import__", "import_module", "exec", "eval"}
 
 
@@ -688,7 +812,112 @@ def _blave_data_need(source: str):
 
     if used & _BLAVE_DATA:
         return True
+    if used & _TW_CDN_BATCH:
+        start = _top_start(tree)
+        if start is None or start < _TW_CDN_FIRST_DAY:
+            unknown = True
     return None if unknown else False
+
+
+def _top_start(tree):
+    """The top-level START as 'YYYY-MM-DD', or None when there is none or it isn't a
+    plain date string (a call, a variable, a datetime)."""
+    found = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, value = [node.target], node.value
+        else:
+            continue
+        for target in targets:
+            names = target.elts if isinstance(target, ast.Tuple) else [target]
+            for i, name in enumerate(names):
+                if not (isinstance(name, ast.Name) and name.id == "START"):
+                    continue
+                v = value.elts[i] if (isinstance(target, ast.Tuple) and isinstance(value, ast.Tuple)
+                                      and len(value.elts) == len(target.elts)) else value
+                found = v
+    if not (isinstance(found, ast.Constant) and isinstance(found.value, str)):
+        return None
+    m = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", found.value.strip())
+    return f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}" if m else None
+
+
+# ── Random numbers in a strategy ───────────────────────────────────────────────
+
+_SYNTHETIC_FIX = ("its backtest and its live position can differ, and prices come only from lib/data.py — "
+                  "remove them (references/strategy-code.md › Data a strategy may use).")
+
+
+def _check_synthetic(tree: ast.AST) -> list[dict]:
+    """np.random.*, default_rng, the random module, scipy.stats.<dist>.rvs — seeded or not."""
+    findings, seen = [], set()
+
+    def hit(node, what):
+        if node.lineno not in seen:
+            seen.add(node.lineno)
+            findings.append(_w(node.lineno, f"{what} — random numbers in a strategy: {_SYNTHETIC_FIX}"))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == "random" or a.name.startswith("numpy.random"):
+                    hit(node, f"import {a.name}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if node.level == 0 and (mod == "random" or mod.startswith("numpy.random")):
+                hit(node, f"from {mod} import")
+            elif node.level == 0 and mod == "numpy" and any(a.name == "random" for a in node.names):
+                hit(node, "from numpy import random")
+        elif isinstance(node, ast.Attribute):
+            if node.attr == "random" and isinstance(node.value, ast.Name) and node.value.id in ("np", "numpy"):
+                hit(node, f"{node.value.id}.random")
+            elif node.attr == "default_rng":
+                hit(node, "default_rng")
+            elif node.attr == "rvs":
+                hit(node, ".rvs")
+        elif isinstance(node, ast.Name) and node.id == "default_rng":
+            hit(node, "default_rng")
+    return findings
+
+
+# ── Writing the user's data from a strategy ────────────────────────────────────
+
+# a path into userdata/, or the writer's module name in any spelling a string can carry
+# ("lib.userdata" for importlib / __import__ / `python -m lib.userdata` in a subprocess)
+_USERDATA_PATH = re.compile(r"(^|[./\\])userdata([/\\]|$)")
+
+
+def _check_userdata_write(tree: ast.AST) -> list[dict]:
+    """A strategy never writes userdata/: no path into it (open(), Path, os calls all need one),
+    no import of lib.userdata (its writers) — also by name in a string (importlib, __import__,
+    `-m lib.userdata` in a subprocess) — and no touching BLAVE_STRATEGY_RUN, the flag that makes
+    lib.userdata refuse inside a strategy run. Reading goes through lib.data.fetch_userdata.
+    Known limit: a name assembled at run time ("lib." + "user" + "data"), or clearing the whole
+    environment, is not seen statically — the same accepted level as an agent's own shell."""
+    findings, seen = [], set()
+
+    def hit(node, what):
+        if node.lineno not in seen:
+            seen.add(node.lineno)
+            findings.append(_c(node.lineno, f"{what} — a strategy never writes the user's data; read it with "
+                                            f"lib.data.fetch_userdata (references/lib.md › User data)"))
+
+    docs = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs \
+                and _USERDATA_PATH.search(node.value):
+            hit(node, f"path {node.value[:40]!r}")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs \
+                and "BLAVE_STRATEGY_RUN" in node.value:
+            hit(node, "BLAVE_STRATEGY_RUN")
+        elif isinstance(node, ast.ImportFrom) and not node.level and (
+                node.module == "lib.userdata" or node.module == "lib" and any(a.name == "userdata" for a in node.names)):
+            hit(node, "import from lib.userdata")
+        elif isinstance(node, ast.Import) and any(a.name == "lib.userdata" for a in node.names):
+            hit(node, "import lib.userdata")
+    return findings
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -711,16 +940,22 @@ _CHECKS = (
     ("end", _check_end),
     ("spot_short", _check_spot_short),
     ("exit_loop", _check_exit_loop),
+    ("ladder_roll", _check_ladder_roll),
+    ("lib_caps", _check_lib_caps),
+    ("synthetic", _check_synthetic),
+    ("userdata_write", _check_userdata_write),
 )
 # Every id a finding can carry, with its level. tests/check_scan_context.py enumerates it.
 CHECK_LEVELS = {
     "read": "CRITICAL", "compute_signals": "CRITICAL", "txf_mask": "CRITICAL", "end": "CRITICAL",
     "template": "WARNING", "fee": "WARNING", "plot_series": "WARNING", "spot_short": "WARNING",
-    "exit_loop": "WARNING",
+    "exit_loop": "WARNING", "ladder_roll": "WARNING", "lib_caps": "CRITICAL", "synthetic": "WARNING",
+    "userdata_write": "CRITICAL",
 }
 CONTEXTS = ("install", "fork", "edit")
-# WARNINGs that refuse the file in these contexts: an unfinished template is not installed or forked.
-BLOCKS_IN = {"template": ("install", "fork")}
+# WARNINGs that refuse the file in these contexts: an unfinished template is not installed or forked;
+# random numbers are not in a strategy you write or change (installed and forked ones run as they are).
+BLOCKS_IN = {"template": ("install", "fork"), "synthetic": ("edit",)}
 
 # install / fork run a WARNING-only file unchanged (references/marketplace.md); the reply then
 # says what the user will see, one plain sentence per warning.
@@ -729,14 +964,18 @@ USER_EFFECT = {
     "plot_series": "the backtest chart has no indicator line",
     "spot_short": "its short signals stay flat because spot cannot short",
     "exit_loop": "its stop / target exits are custom code rather than the standard exit helper",
+    "ladder_roll": "its scale-in ladder can add or take profit on a futures contract roll instead of a real move",
+    "synthetic": "it uses random numbers, so its backtest and its live position can differ",
 }
 # edit: the user decides whether a warning gets fixed; this is what fixing it would mean.
 EDIT_FIX = {
     "template": "fill in the unfinished template logic",
-    "fee": "use the venue's real fee",
+    "fee": "use the market default FEE (references/trading-costs.md) or the user's own rate",
     "plot_series": "declare PLOT_SERIES",
     "spot_short": "make compute_signals long-only",
     "exit_loop": "use lib.exits.apply_exits",
+    "ladder_roll": "reset the ladder at each contract roll",
+    "synthetic": "remove the random numbers",
 }
 
 
@@ -773,7 +1012,10 @@ def next_line(context: str, findings: list) -> str:
                     + "; ".join(USER_EFFECT[w] for w in warns) + ".")
         return "NEXT: Go on with the fork flow (references/marketplace.md, steps 4–5)."
     if blocked:
-        return "NEXT: Do not backtest or submit it — fix every critical finding above, then run this check again."
+        held = list(dict.fromkeys(f["check"] for f in findings if f["level"] == "WARNING" and blocks(context, f)))
+        todo = (["fix every critical finding above"] if any(f["level"] == "CRITICAL" for f in findings) else []) \
+            + [EDIT_FIX[w] for w in held]
+        return "NEXT: Do not backtest or submit it — " + ", and ".join(todo) + ", then run this check again."
     if warns:
         return ("NEXT: Before the backtest or a submission, tell the user each warning in plain words and ask "
                 "whether to fix it (" + "; ".join(EDIT_FIX[w] for w in warns) + "); if the user accepts it "
@@ -846,9 +1088,9 @@ if __name__ == "__main__":
             print("✅ No issues found.")
             return 0
 
-        print(f"{'❌' if criticals else '⚠️ '} {len(results)} issue(s) found in {path}:\n")
+        print(f"{'❌' if any(blocks(_context, r) for r in results) else '⚠️ '} {len(results)} issue(s) found in {path}:\n")
         for r in results:
-            icon = "❌" if r["level"] == "CRITICAL" else "⚠️ "
+            icon = "❌" if blocks(_context, r) else "⚠️ "
             print(f"  {icon} Line {r['line']}: {r['msg']}")
 
         if _context:   # the NEXT line already said what to do

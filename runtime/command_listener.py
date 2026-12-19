@@ -18,8 +18,11 @@ any order actually fires. Sending orders directly stays out.
 Secrets: `credentials` carries an exchange key to the workspace .env. It is
 never printed, never echoed, and never included in an error message.
 """
+import base64
 import json
 import contextlib
+import functools
+import hashlib
 import os
 import platform
 import re
@@ -31,6 +34,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from zoneinfo import ZoneInfo
 
 # Two load paths: web_bridge imports us from `current/` (script dir, siblings
@@ -46,10 +50,24 @@ if _RUNTIME_DIR not in sys.path:
 
 import atomic_file
 import capital_connect
+import exec_style
 import president_connect
+import capital_local
+import touchance_local
+import ctpro_local
+import hang_watch
+import sinopac_connect
+import sinopac_local
+import sinopac_service
 import telegram_pairing
+import refresh_capacity
+import save_routing
+import tick_gate
 import turn_slots
 import venue_traits
+import strategy_transfer
+import team_host
+import ws_update
 
 try:
     import fcntl
@@ -155,11 +173,10 @@ class _BinanceCheckFailed(Exception):
         self.code = code
 
 
-# Every field must come back a boolean or there is no verdict — "absent means
-# false" is conservative for the trading flags and would wave a withdrawal key
-# through (shell/binance_check.js, the same four fields).
-_BINANCE_PERMISSION_FIELDS = ("enableWithdrawals", "enableSpotAndMarginTrading",
-                              "enableFutures", "ipRestrict")
+# Every field must come back a boolean or there is no verdict. Withdrawal
+# permission is no longer gated (Wei 2026-10-15: keys that can withdraw are
+# accepted; the connect dialog only advises read + trade).
+_BINANCE_PERMISSION_FIELDS = ("enableSpotAndMarginTrading", "enableFutures", "ipRestrict")
 # Cooldown after Binance rate-limits us, monotonic deadline (audit S-2). The
 # caller has no back-off of its own: the web command endpoint has no rate limit
 # and a user whose connect attempt failed presses the button again — a 429
@@ -192,20 +209,32 @@ def _binance_restrictions(api_key, secret):
     not match this machine" is the single most likely refusal. A RATE_LIMITED
     answer also arms a module-level cooldown (_binance_rl_until) that every
     later call refuses inside, without a request."""
-    import hashlib
-    import hmac
-    global _binance_rl_until
     if time.monotonic() < _binance_rl_until:
         # inside the cooldown: refuse without touching the network. No seconds
         # in the message on purpose — this string is shown to the user as is,
         # and "try again in N seconds" is a promise the exact N would have to
         # earn; the UI says "in a few minutes" instead (audit M-1).
         raise _BinanceCheckFailed("RATE_LIMITED", "backing off from Binance's rate limit")
+    return _binance_signed_get("https://api.binance.com/sapi/v1/account/apiRestrictions", api_key, secret)
+
+
+def _binance_futures_account(api_key, secret):
+    """GET /fapi/v2/account → the USDⓈ-M futures account (its `canTrade`). The second question
+    _binance_bind_check asks a key /sapi refuses: a lead trading portfolio's key "can only be utilized
+    for Futures trading" (Binance's copy-trading key FAQ), so its permissions are read here instead.
+    Same errors, codes and cooldown as _binance_restrictions."""
+    if time.monotonic() < _binance_rl_until:
+        raise _BinanceCheckFailed("RATE_LIMITED", "backing off from Binance's rate limit")
+    return _binance_signed_get("https://fapi.binance.com/fapi/v2/account", api_key, secret)
+
+
+def _binance_signed_get(url, api_key, secret):
+    import hashlib
+    import hmac
+    global _binance_rl_until
     q = f"timestamp={int(time.time() * 1000)}&recvWindow=10000"
     sig = hmac.new(secret.encode(), q.encode(), hashlib.sha256).hexdigest()
-    req = urllib.request.Request(
-        f"https://api.binance.com/sapi/v1/account/apiRestrictions?{q}&signature={sig}",
-        headers={"X-MBX-APIKEY": api_key})
+    req = urllib.request.Request(f"{url}?{q}&signature={sig}", headers={"X-MBX-APIKEY": api_key})
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
             return json.loads(r.read().decode("utf-8"))
@@ -233,9 +262,8 @@ def _binance_restrictions(api_key, secret):
 
 def _binance_bind_check(env):
     """The ONE gate a Binance key passes before it reaches .env: the exchange
-    itself must say the key can trade and cannot withdraw (Wei 2026-09-25:
-    a withdrawal-enabled key is refused — a leaked key must not be able to
-    move money out; this reverses the 09-22 "bind, no warning" call). Runs in
+    itself must say the key can trade (withdrawal permission is no longer
+    refused — Wei 2026-10-15 reversed the 09-25 refusal). Runs in
     every deployment mode —
     desktop, cloud, and therefore the web 連接交易所 flow too, since that lands
     on _cmd_credentials like everything else (Wei 2026-09-22). The check has to
@@ -245,7 +273,7 @@ def _binance_bind_check(env):
 
     Returns the verdict dict on a pass (see _cmd_credentials for the shape);
     raises ValueError on a refusal, with the message starting `<CODE>: ` —
-    WITHDRAW_ENABLED, TRADING_DISABLED, INCOMPLETE_PAIR, or a
+    TRADING_DISABLED, INCOMPLETE_PAIR, or a
     _BinanceCheckFailed code. Fail-closed all the way: no answer, or an answer
     that is not the permission object, is a refusal, never a silent write.
     There is deliberately no parameter that skips any of this (binance_check.js
@@ -262,6 +290,8 @@ def _binance_bind_check(env):
     try:
         r = _binance_restrictions(key, secret)
     except _BinanceCheckFailed as e:
+        if e.code in _BINANCE_FUTURES_ONLY_CODES:
+            return _binance_futures_only_check(key, secret, e)
         raise ValueError(f"{e.code}: could not verify the key's permissions with "
                          f"Binance ({e}) — not saved")
     except Exception as e:  # urllib raises half a dozen types; none may pass
@@ -271,11 +301,6 @@ def _binance_bind_check(env):
             not isinstance(r.get(f), bool) for f in _BINANCE_PERMISSION_FIELDS):
         raise ValueError("UNKNOWN: Binance's permission answer could not be read "
                          "— not saved")
-    # withdrawals first: a key that can move money out is refused whatever its
-    # trading flags say (same order as binance_check.js classify)
-    if r["enableWithdrawals"]:
-        raise ValueError("WITHDRAW_ENABLED: 這把金鑰有提領權限,沒有儲存 "
-                         "(this key has withdrawal permission — not saved)")
     # spot OR futures: lib/order_binance places both (MARKET="spot" strategies),
     # and reading the account needs neither — same rule as the app's screen
     if not (r["enableSpotAndMarginTrading"] or r["enableFutures"]):
@@ -288,6 +313,29 @@ def _binance_bind_check(env):
             "futures": r["enableFutures"]}
 
 
+# /sapi refusing the key (-2015: a lead trading portfolio's key is futures-only): the futures account
+# is asked instead. Anything else — a 5xx, an HTML page, network, clock, rate limit, bad secret — is
+# about the request, not the key, and stays the refusal it was.
+_BINANCE_FUTURES_ONLY_CODES = ("IP_OR_KEY",)
+
+
+def _binance_futures_only_check(key, secret, sapi_error):
+    """A key /sapi refuses passes only when the futures account itself reads and says it can trade —
+    the same fail-closed bar: no answer, or no boolean `canTrade`, is the /sapi refusal as it was."""
+    try:
+        acct = _binance_futures_account(key, secret)
+    except Exception:  # noqa: BLE001 — /fapi not answering either: the key fails as /sapi said
+        raise ValueError(f"{sapi_error.code}: could not verify the key's permissions with "
+                         f"Binance ({sapi_error}) — not saved")
+    if not isinstance(acct, dict) or not isinstance(acct.get("canTrade"), bool):
+        raise ValueError("UNKNOWN: Binance's futures account answer could not be read — not saved")
+    if not acct["canTrade"]:
+        raise ValueError("TRADING_DISABLED: 這把金鑰沒有開交易權限(現貨與合約都沒開),沒有儲存 "
+                         "(neither spot nor futures trading is enabled on this key — not saved)")
+    # its whitelist cannot be read from here: neither OK nor NO_IP_RESTRICT is known to be true
+    return {"checked": True, "code": "FUTURES_ONLY", "ipRestrict": None, "spot": False, "futures": True}
+
+
 # The desktop's check for each venue it may bind besides Binance (which has its
 # own, every mode: _binance_bind_check): the fields the payload itself must
 # carry. The check is one signed read — lib/account_<id>.get_equity — with
@@ -297,17 +345,12 @@ _LOCAL_KEY_CHECKS = {
     "BINGX": ("BINGX_API_KEY", "BINGX_SECRET_KEY"),
     "GATEIO": ("GATEIO_API_KEY", "GATEIO_SECRET_KEY"),
     "BYBIT": ("BYBIT_API_KEY", "BYBIT_SECRET_KEY"),
+    "STOCKCOIN": ("STOCKCOIN_API_KEY", "STOCKCOIN_SECRET_KEY"),
+    # reachable only once local_daemon opens BITGET (venue_traits verified_modes non-empty)
+    "BITGET": ("BITGET_API_KEY", "BITGET_SECRET_KEY", "BITGET_PASSPHRASE"),
+    # reachable only once local_daemon opens BITUNIX (venue_traits verified_modes non-empty)
+    "BITUNIX": ("BITUNIX_API_KEY", "BITUNIX_SECRET_KEY"),
 }
-# The venues whose API can tell whether the calling key may withdraw
-# (lib/account_<id>.withdraw_enabled): OKX /account/config `perm`, Bybit
-# /user/query-api `permissions.Wallet`, BingX /account/apiPermissions
-# `enableWithdrawals`. Checked in EVERY mode (Wei 2026-09-25) — the desktop
-# inside _local_real_key_gate, a cloud box (and so the web connect flow) by
-# _withdraw_gate alone. Gate.io exposes no such field (its /account/detail has
-# none; /account/main_keys is undocumented) — the app tells the user to check
-# by hand instead (shell/renderer/trade.js CX_VENUES noWdCheck). A venue listed
-# here whose lib lacks the function is refused, never silently unchecked.
-_WITHDRAW_CHECKED = frozenset({"OKX", "BINGX", "BYBIT"})
 
 
 def _scrub(e, secrets):
@@ -318,36 +361,6 @@ def _scrub(e, secrets):
         if len(v) >= 4:
             msg = msg.replace(v, "•••")
     return re.sub(r"https?://\S+", "<url>", msg)[:200]
-
-
-def _withdraw_gate(venue_id, got, full):
-    """Refuse a _WITHDRAW_CHECKED venue's key that may withdraw. `got` = the
-    payload's own credential fields, `full` = those plus the .env flags the lib
-    reads (demo host …). Raises ValueError `<CODE>: <text>`: INCOMPLETE_PAIR
-    (the payload must carry the whole pair — the sibling already in .env is no
-    stand-in, same rule as Binance), WITHDRAW_ENABLED, UNKNOWN (endpoint
-    refused / answer not a bool), or "no permission check" when this
-    workspace's lib lacks withdraw_enabled. Fail-closed."""
-    venue = venue_id.lower()
-    need = _LOCAL_KEY_CHECKS[venue_id]
-    if not all(got.get(k) for k in need):
-        raise ValueError(f"INCOMPLETE_PAIR: {venue} needs {' + '.join(need)} together — not saved")
-    try:
-        wd = __import__(f"lib.account_{venue}", fromlist=["withdraw_enabled"]).withdraw_enabled
-    except (ImportError, AttributeError):
-        raise ValueError(f"no permission check exists for {venue} on this workspace "
-                         "(run 更新 blave agent first) — not saved") from None
-    try:
-        w = wd(full)
-    except Exception as e:  # the permission endpoint refusing is no verdict
-        raise ValueError(f"UNKNOWN: could not read the {venue} key's withdrawal permission "
-                         f"({_scrub(e, got.values())}) — not saved") from None
-    if not isinstance(w, bool):
-        raise ValueError(f"UNKNOWN: {venue}'s withdrawal-permission answer could not be read "
-                         "— not saved")
-    if w:
-        raise ValueError(f"WITHDRAW_ENABLED: 這把 {venue} 金鑰有提領權限,沒有儲存 "
-                         f"(this {venue} key has withdrawal permission — not saved)")
 
 
 def _env_flags():
@@ -376,9 +389,8 @@ def _local_real_key_gate(venue_id, env):
 
     Raises ValueError `<CODE>: <text>`: INCOMPLETE_PAIR, REJECTED (the venue's
     own error, key values and URLs scrubbed), UNKNOWN (an answer that is not an
-    equity, or a withdrawal answer that is not a bool), WITHDRAW_ENABLED (the
-    key may withdraw — _WITHDRAW_CHECKED venues only). Fail-closed: no answer
-    is a refusal."""
+    equity), LIB_BROKEN (lib/account_<id> exists but would not load — this
+    computer's problem, not the venue's). Fail-closed: no answer is a refusal."""
     venue = venue_id.lower()
     need = _LOCAL_KEY_CHECKS.get(venue_id)
     if need is None:
@@ -386,11 +398,21 @@ def _local_real_key_gate(venue_id, env):
     got = {k.upper(): v for k, v in env.items()}
     if not all(got.get(k) for k in need):
         raise ValueError(f"INCOMPLETE_PAIR: {venue} needs {' + '.join(need)} together — not saved")
+    mod_name = f"lib.account_{venue_traits.venue_of(venue)}"
     try:
-        getter = __import__(f"lib.account_{venue}", fromlist=["get_equity"]).get_equity
-    except (ImportError, AttributeError):
+        mod = __import__(f"lib.account_{venue_traits.venue_of(venue)}", fromlist=["get_equity"])
+    except ModuleNotFoundError as e:
+        if e.name not in ("lib", mod_name):
+            raise ValueError(f"LIB_BROKEN: lib/account_{venue_traits.venue_of(venue)}.py could not load "
+                             f"({_scrub(e, got.values())}) — not saved") from None
+        mod = None
+    except Exception as e:  # the lib is there but will not load: updating cannot fix that
+        raise ValueError(f"LIB_BROKEN: lib/account_{venue_traits.venue_of(venue)}.py could not load "
+                         f"({_scrub(e, got.values())}) — not saved") from None
+    getter = getattr(mod, "get_equity", None)
+    if getter is None:
         raise ValueError(f"no permission check exists for {venue} on this workspace "
-                         "(run 更新 blave agent first) — not saved") from None
+                         "(run 更新 blave agent first) — not saved")
     full = {**_env_flags(), **got}
     try:
         r = getter(full)
@@ -400,8 +422,6 @@ def _local_real_key_gate(venue_id, env):
     if not isinstance(r, dict) or isinstance(r.get("equity"), bool) \
             or not isinstance(r.get("equity"), (int, float)):
         raise ValueError(f"UNKNOWN: {venue}'s account answer could not be read — not saved")
-    if venue_id in _WITHDRAW_CHECKED:
-        _withdraw_gate(venue_id, got, full)
 
 
 # Desktop data-access flags for every child (BLAVE_DATA_ACCESS / BLAVE_DATA_ACCESS_WHY —
@@ -414,13 +434,12 @@ def _local_real_key_gate(venue_id, env):
 # unreadable or off-shape → no flag, which is what a child got before.
 _DATA_ACCESS_FILE = os.path.join("state", "data_access.json")
 _DATA_ACCESS_VALUES = {"BLAVE_DATA_ACCESS": ("0", "1"),
-                       "BLAVE_DATA_ACCESS_WHY": ("signed_out", "no_card", "no_balance", "unknown")}
+                       "BLAVE_DATA_ACCESS_WHY": ("signed_out", "no_card", "no_balance", "no_plan", "plan_failed", "unknown", "relogin")}
 
 
 def _data_access_flags():
     try:
-        with open(os.path.join(WORKSPACE, _DATA_ACCESS_FILE), encoding="utf-8") as f:
-            doc = json.load(f)
+        doc = atomic_file.load_json(os.path.join(WORKSPACE, _DATA_ACCESS_FILE), encoding="utf-8")
     except (OSError, ValueError):
         return {}
     if not isinstance(doc, dict):
@@ -432,7 +451,7 @@ def _local_child_env(**extra):
     """Env for every workspace subprocess in local mode. Allowlist like the
     Linux one, plus the path variables that have no /opt/blave-agent default to
     fall back on here, BLAVE_AGENT_LOCAL=1 (a child of the desktop daemon IS on
-    the user's own computer — lib.data's key-free TAIFEX / TWSE / Yahoo paths
+    the user's own computer — lib.data's key-free TAIFEX / TWSE paths
     open on that flag, and a live tick must see the same data its backtest did)
     and the data-access flags (_data_access_flags). Any other BLAVE_* stays out
     of strategy code.
@@ -482,7 +501,8 @@ def _drop_namespace_lib():
     `from lib…` below is ModuleNotFoundError for the rest of the process
     (0.1.18 Windows: halt / resume / close_all dead). The workspace's lib always
     has an __init__.py, so a namespace `lib` is never the right one: drop it and
-    the import below resolves again, with the workspace first."""
+    the import below resolves again: a regular package beats a namespace
+    portion wherever it sits on sys.path, so the workspace can stay last."""
     m = sys.modules.get("lib")
     if m is None or getattr(m, "__file__", None):
         return
@@ -493,15 +513,22 @@ def _drop_namespace_lib():
 
 def _in_workspace(fn, *a, **kw):
     """lib/guard.py resolves state/HALT relative to the cwd, and this thread has
-    no business changing the process-wide cwd out from under the bridge — so the
-    workspace goes on sys.path and the call is made with cwd swapped only for
-    the duration, then restored."""
+    no business changing the process-wide cwd out from under the bridge — so
+    `lib` is made importable and the call is made with cwd swapped only for the
+    duration, then restored.
+
+    The daemon and the web bridge (which hold the user's keys and broker
+    passwords) installed secret_imports' finder at startup: `lib` comes only
+    through it and the workspace stays off sys.path (audit 2026-11-19 M1;
+    local_daemon._workspace_lib, web_bridge.main). Anywhere else (lib/venue.py
+    in an agent's own python) the workspace goes on sys.path as before."""
     cwd = os.getcwd()
     try:
         os.chdir(WORKSPACE)
-        if WORKSPACE not in sys.path:
-            sys.path.insert(0, WORKSPACE)
-        _drop_namespace_lib()
+        if not any(type(f).__name__ == "WorkspaceLibFinder" for f in sys.meta_path):
+            if WORKSPACE not in sys.path:
+                sys.path.append(WORKSPACE)
+            _drop_namespace_lib()
         return fn(*a, **kw)
     finally:
         try:
@@ -510,11 +537,374 @@ def _in_workspace(fn, *a, **kw):
             pass
 
 
+# ── several exchange accounts on one machine (spec multi-account-per-host v3 §3.6, §5.4–§5.6) ──────────
+# Declared: this runtime takes the account commands below. web_bridge then writes state/runtime_caps.json
+# (Linux cloud only, portfolio_reporter.write_runtime_caps), manager/start_reconciler.sh starts one
+# reconciler per account, and account_reader reads every account (its ACCOUNTS_READ is this, as a bool).
+ACCOUNTS_CAPS = 1
+MAX_ACCOUNTS = 5   # = api openclaw/accounts.MAX_ACCOUNTS: the fuse until spec §4.5 is measured
+ACCOUNT_ADDED = "account_added"   # the HALT source of an account added and not started yet
+# An account's pause the whole-machine start leaves on (Wei 12-13, M5): the user's own and a new account's.
+# Every other source is an automatic pause, and goes with the machine's HALT.
+_ACCOUNT_PAUSE_KEPT = frozenset(("web", ACCOUNT_ADDED))
+_ACCOUNT_ARG_RE = re.compile(r"[a-z0-9]{2,20}(?:__a[0-9]{1,3})?")
+_SCOPED_ARG_RE = re.compile(r"([a-z0-9]{2,20})__a[0-9]{1,3}")
+# the crypto exchanges an account can be added on (spec §1; Hyperliquid too, Wei 12-13 second ruling). A TW
+# broker and paper take one each where the workspace lib rules it (lib/accounts.add_refusal, coexist spec);
+# an agent-built exchange never does (_new_account_refusal)
+_ACCOUNT_VENUES = frozenset(("binance", "bingx", "okx", "gateio", "bybit", "stockcoin", "bitget", "bitunix",
+                             "hyperliquid"))
+UPDATE_APP_REFUSAL = ("UPDATE_APP: 這台主機有好幾個交易所帳戶,這個版本的畫面存不了;請更新 app,或改用網頁的自動下單頁 "
+                      "(this machine has several exchange accounts — update the app or use the web page)")
+
+
+def _accounts_lib():
+    """The workspace's lib/accounts, or None (a lib from before accounts: every machine is one account)."""
+    def imp():
+        from lib import accounts
+        return accounts
+    try:
+        return _in_workspace(imp)
+    except ImportError:
+        return None
+
+
+def _multi_account():
+    """lib/accounts.multi_account's rule, read as files only (no workspace code runs on the save path):
+    an added account's key pair in .env, two accounts listed in manager/accounts.json, or `allocations`
+    saved (the valid UI mirror's, else the config's)."""
+    rows = _account_rows()
+    if any(_SCOPED_ARG_RE.fullmatch(a) and r.get("bound") for a, r in rows.items()) \
+            or sum(1 for r in rows.values() if r.get("listed")) >= 2:
+        return True
+    try:
+        ui = atomic_file.load_json(os.path.join(WORKSPACE, "manager", "amounts.ui.json"))
+    except (OSError, ValueError):
+        ui = None
+    if isinstance(ui, dict) and _mirror_valid(ui):   # = lib/accounts._config_allocations
+        return isinstance(ui.get("allocations"), dict) and bool(ui["allocations"])
+    try:
+        cfg = atomic_file.load_json(os.path.join(WORKSPACE, "manager", "portfolio_config.json"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(cfg, dict) and bool(cfg.get("allocations"))
+
+
+def _known_account_venues():
+    """= lib/accounts._known_venues: venue_traits' rows, every lib/account_<id>.py / order_<id>.py here, HL."""
+    known = set(venue_traits.TRAITS) | {HL, "paper"}
+    try:
+        for f in os.listdir(os.path.join(WORKSPACE, "lib")):
+            m = re.match(r"^(?:account|order)_([a-z0-9]+)\.py$", f)
+            if m and m.group(1) != "TEMPLATE":
+                known.add(m.group(1))
+    except OSError:
+        pass
+    return known
+
+
+def _mirror_valid(raw):
+    """= lib/accounts.mirror_valid: the UI mirror lib.portfolio takes (numeric amounts, well-formed keys)."""
+    try:
+        if not isinstance(raw.get("amounts"), dict) or not isinstance(raw.get("exchanges"), dict):
+            return False
+        [float(v) for v in raw["amounts"].values()]
+        if "contracts" in raw and not isinstance(raw.get("contracts"), dict):
+            return False
+        if "allocations" in raw:
+            rows = raw.get("allocations")
+            if not isinstance(rows, dict) or not all(isinstance(r, dict) for r in rows.values()):
+                return False
+            [float(v) for r in rows.values() for v in r.values()]
+        return True
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _unrunnable(ids):
+    """The ids no reconciler is started for (lib/accounts.unrunnable: a hand-edited second account of a
+    one-per-machine venue, a broker this OS cannot run, a second bare id); none with an older lib."""
+    acc = _accounts_lib()
+    if acc is None or not hasattr(acc, "unrunnable"):
+        return set()
+    try:
+        return set(_in_workspace(acc.unrunnable, sorted(ids)))
+    except Exception as e:
+        _log(f"unrunnable accounts not read ({type(e).__name__})")
+        return set()
+
+
+def _account_rows():
+    """{id: {venue, name, kind, bound, listed}}: manager/accounts.json's rows plus every key pair in .env
+    (lib/accounts.accounts as files: an added account's id is <venue>__a<n> of an exchange it may be on)."""
+    try:
+        doc = atomic_file.load_json(os.path.join(WORKSPACE, "manager", "accounts.json"))
+    except (OSError, ValueError):
+        doc = None
+    listed = doc.get("accounts") if isinstance(doc, dict) and isinstance(doc.get("accounts"), dict) else {}
+    try:
+        with open(os.path.join(WORKSPACE, ".env")) as f:
+            bound = {i.lower() for i in _venue_cred_ids(f.read().splitlines())}
+    except FileNotFoundError:
+        bound = set()   # a fresh machine: nothing bound
+    except OSError as e:
+        # fail-closed: read as "no account", an old-shape bind would evict every account here
+        raise RuntimeError(f".env unreadable ({type(e).__name__}) — nothing changed; try again") from None
+    known = _known_account_venues()
+    # a dormant venue's bare keys (永豐's odd-lot era, no futures bind here) are nobody's account:
+    # nothing reads, routes or flattens them (lib/accounts.asleep)
+    bound = {a for a in bound if _ACCOUNT_ARG_RE.fullmatch(a) and venue_traits.venue_of(a) in known}
+
+    def owner(a):
+        """A TW broker's fixed-name keys belong to the account listed for it (lib/accounts.owner_of):
+        the newest one, else the bare id."""
+        if _SCOPED_ARG_RE.fullmatch(a) or not _fixed_names(a):
+            return a
+        ids = [x for x in listed if venue_traits.venue_of(x) == a and _ACCOUNT_ARG_RE.fullmatch(str(x))]
+        return max(ids, key=lambda x: int(x.rsplit("__a", 1)[1]) if "__a" in x else 1) if ids else a
+    bound = {owner(a) for a in bound if _SCOPED_ARG_RE.fullmatch(a) is None or not _fixed_names(a)}
+    # still bare after that (no account listed for it) and dormant: not an account (lib/accounts.asleep)
+    asleep = venue_traits.dormant(WORKSPACE)
+    bound = {a for a in bound if _SCOPED_ARG_RE.fullmatch(a) or a not in asleep}
+    out = {}
+    for a in sorted(set(listed) | bound):
+        if not _ACCOUNT_ARG_RE.fullmatch(str(a)):
+            continue
+        r = listed.get(a) if isinstance(listed.get(a), dict) else {}
+        out[a] = {"venue": venue_traits.venue_of(a), "name": str(r.get("name") or ""),
+                  "kind": r.get("kind") if r.get("kind") in ("normal", "lead") else "normal",
+                  "bound": a in bound, "listed": a in listed}
+    return out
+
+
+def _multi_account_or_none():
+    """_multi_account, or None when .env cannot be read (a stop then stops the whole machine)."""
+    try:
+        return _multi_account()
+    except RuntimeError:
+        return None
+
+
+def _account_arg(value):
+    if not isinstance(value, str) or not _ACCOUNT_ARG_RE.fullmatch(value):
+        raise ValueError("bad account")
+    return value
+
+
+def _known_account(acct, bound=True):
+    """The account's row; ValueError NO_ACCOUNT when this machine has no such account (bound=True: with
+    its keys in .env)."""
+    row = _account_rows().get(acct)
+    if row is None or (bound and not row.get("bound")):
+        raise ValueError(f"NO_ACCOUNT: {acct} is not an account on this machine")
+    return row
+
+
+def _accounts_list_arg(args):
+    """`accounts` of resume / resume_wait: None (the whole machine) or the validated ids."""
+    ids = args.get("accounts")
+    if ids is None:
+        return None
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= 32 or len(set(ids)) != len(ids)
+            or not all(isinstance(a, str) and _ACCOUNT_ARG_RE.fullmatch(a) for a in ids)):
+        raise ValueError("bad accounts")
+    return ids
+
+
+def _only_account(acct):
+    """On a machine with one account, a command naming one acts as the machine's only for its id."""
+    bound = [a for a, r in _account_rows().items() if r.get("bound")]
+    if bound != [acct]:
+        raise ValueError(f"NO_ACCOUNT: {acct} is not an account on this machine")
+
+
+def _account_halt_path(acct):
+    """state/accounts/<id>/HALT — the legacy account's too (lib/guard.account_halt_path); never p()."""
+    return os.path.join(WORKSPACE_STATE, "accounts", acct, "HALT")
+
+
+def _account_halt_info(acct):
+    """None = not paused; {} = paused, content unreadable (it counts, as lib/guard reads it)."""
+    path = _account_halt_path(acct)
+    if not os.path.exists(path):
+        return None
+    try:
+        info = atomic_file.load_json(path)
+    except (OSError, ValueError):
+        return {}
+    return info if isinstance(info, dict) else {}
+
+
+def _guard_audit(event, **kw):
+    try:
+        _in_workspace(_hang_audit, event, **kw)
+    except Exception as e:
+        _log(f"audit {event} not written ({type(e).__name__})")
+
+
+def _user_pause_path(acct):
+    """state/accounts/<id>/USER_PAUSE: the user paused this account (or added it, not started yet). Its own
+    file, not a field of the HALT: the account's reconciler rewrites that HALT whole (lib/guard.trip_halt)
+    on an automatic pause and would drop it — then a whole-machine start would lift the user's (M5)."""
+    return os.path.join(WORKSPACE_STATE, "accounts", acct, "USER_PAUSE")
+
+
+def _trip_account_halt(acct, reason, source, keep=False, **extra):
+    """One account's pause (lib/guard's shape: ts, reason, source). The user's own (source web,
+    account_added) also writes USER_PAUSE first. keep=True: a pause already on stays as written (False
+    returned). Raises when a file cannot be written — nothing was paused then."""
+    path = _account_halt_path(acct)
+    if source in _ACCOUNT_PAUSE_KEPT:
+        _write_atomic(_user_pause_path(acct), json.dumps({"source": source, "at": int(_clock())}))
+    if keep and os.path.exists(path):
+        return False
+    from datetime import datetime, timezone
+    _write_atomic(path, json.dumps({**extra, "ts": datetime.now(timezone.utc).isoformat(),
+                                    "reason": reason, "source": source}))
+    _guard_audit("halt_tripped", reason=reason, source=source, account=acct)
+    return True
+
+
+def _clear_account_halt(acct, source):
+    try:
+        os.remove(_user_pause_path(acct))
+    except FileNotFoundError:
+        pass
+    try:
+        os.remove(_account_halt_path(acct))
+    except FileNotFoundError:
+        return False
+    _guard_audit("halt_cleared", source=source, account=acct)
+    return True
+
+
+def _account_book_hold(acct):
+    """The account's own unanswered book question (its state/…/venue_account.json `book_hold`)."""
+    path = os.path.join(WORKSPACE, hang_watch.p("state/venue_account.json", acct))
+    try:
+        hold = (atomic_file.load_json(path) or {}).get("book_hold")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return hold if isinstance(hold, dict) and hold.get("ask") and hold.get("venue") else None
+
+
+def _account_halt_dirs():
+    try:
+        return sorted(a for a in os.listdir(os.path.join(WORKSPACE_STATE, "accounts"))
+                      if _ACCOUNT_ARG_RE.fullmatch(a))
+    except OSError:
+        return []
+
+
+def _resume_auto_paused_accounts():
+    """The whole-machine start (Wei 12-13, M5): every account's automatic pause goes with state/HALT.
+    Kept: the user's own pause of an account, an account added and not started (_ACCOUNT_PAUSE_KEPT), one
+    whose content cannot be read (whose it is cannot be told), one asking its book question. Returns
+    the ids whose pause was lifted."""
+    return [a for a in _account_halt_dirs() if _auto_paused(a) and _clear_account_halt(a, "web")]
+
+
+def _auto_paused(acct):
+    """The account's pause is one a whole-machine start lifts (_resume_auto_paused_accounts)."""
+    info = _account_halt_info(acct)
+    m = _read_unbind_marker()
+    return (bool(info) and info.get("source") not in _ACCOUNT_PAUSE_KEPT and not os.path.exists(_user_pause_path(acct))
+            and not _account_book_hold(acct) and not (m and m.get("account") == acct))
+
+
+def _gate_path(acct):
+    """An account's signal gate (state/signal_gate.json for the legacy account, as lib/accounts.p)."""
+    return os.path.join(WORKSPACE, hang_watch.p("state/signal_gate.json", acct))
+
+
+def _scoped_trading():
+    """The added accounts bound here with no pause of their own: what a whole-machine start sets trading."""
+    return sorted(a for a, r in _account_rows().items()
+                  if r.get("bound") and _SCOPED_ARG_RE.fullmatch(a) and _account_halt_info(a) is None)
+
+
+def _resume_accounts(ids, wait):
+    """啟動這個帳戶: `resume {accounts}` / `resume_wait {accounts}` — only these accounts' pauses go,
+    whatever their source. The machine's own stop is the whole-machine start's: refused while state/HALT
+    or the restart record is on. An account asking its book question is held as the machine is."""
+    if not _multi_account():
+        raise ValueError("NOT_MULTI_ACCOUNT: this machine has one exchange account — use the machine's 啟動下單")
+    if os.path.exists(os.path.join(WORKSPACE_STATE, "HALT")):
+        raise RuntimeError("MACHINE_HALTED: the whole machine is paused — start it with 啟動下單 first")
+    if os.path.exists(RESTART_STOP_PATH):
+        raise RuntimeError("RESTART_STOPPED: the machine restarted — start it with 啟動下單 first")
+    for acct in ids:
+        _known_account(acct)
+    off = _unrunnable([a for a, r in _account_rows().items() if r.get("bound")]) & set(ids)
+    if off:   # no reconciler runs for them (a hand edit of .env): starting them would start nothing
+        _log(f"resume: {','.join(sorted(off))} skipped — no reconciler runs for them")
+        ids = [a for a in ids if a not in off]
+        if not ids:
+            return f"resumed accounts= (skipped {','.join(sorted(off))}: no reconciler)"
+    m = _read_unbind_marker()
+    if m and not m.get("held") and m.get("account") in ids:
+        raise RuntimeError(f"close_then_unbind is closing {m['account']} — resume once it finishes or stops")
+    held = [a for a in ids if _account_book_hold(a)]
+    if held:
+        return f"held: {','.join(held)} await book_account_confirm"
+    # gate first, then the pause: a round landing between the two must see the gate (as _cmd_resume_wait)
+    gate = _signal_gate_baseline() if wait else None
+    for acct in ids:
+        path = _gate_path(acct)
+        if wait:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with atomic_file.replacing(path) as f:
+                json.dump(gate, f, indent=2)
+        else:
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+    done = [a for a in ids if _clear_account_halt(a, "web")]
+    for a in ids:
+        _kick_reconciler(a)
+    return f"{'resumed_wait' if wait else 'resumed'} accounts={','.join(ids)}" + ("" if done else " (none paused)")
+
+
+def _cmd_account_halt(acct, reason):
+    """暫停這個帳戶: its own pause, source web (the user's — the whole-machine start leaves it on)."""
+    _known_account(acct, bound=False)
+    _trip_account_halt(acct, reason, "web", keep=True)
+    return f"halted account={acct}"
+
+
+def _cmd_account_rename(args):
+    """{account, name}: accounts.json only — no order, no key, no pause (spec §3.6)."""
+    acct = _account_arg(args.get("account"))
+    acc = _accounts_lib()
+    if acc is None:
+        raise ValueError("UPDATE_WORKSPACE: this workspace lib keeps no account list — update blave agent first")
+    if acct not in _account_rows():
+        raise ValueError(f"NO_ACCOUNT: {acct} is not an account on this machine")
+    try:
+        _in_workspace(acc.rename_account, acct, args.get("name"))
+    except ValueError as e:
+        raise ValueError(f"BAD_NAME: {e}") from None
+    return {"account": acct, "name": _account_rows().get(acct, {}).get("name")}
+
+
 # ── handlers ─────────────────────────────────────────────────────────────────
 
 def _cmd_halt(args):
+    """args.account: that account's pause only (multi-account machine). On a machine with one account
+    its pause is the machine's: state/HALT, as without it."""
     from lib.guard import trip_halt
 
+    if "account" in args:
+        acct = _account_arg(args.get("account"))
+        multi = _multi_account_or_none()
+        if multi:
+            return _cmd_account_halt(acct, args.get("reason") or "user request")
+        if multi is None:   # cannot tell whose it is: a stop never fails — the whole machine stops
+            _log(f"halt {acct}: .env unreadable — the whole machine is paused instead")
+            if os.path.exists(os.path.join(WORKSPACE_STATE, "HALT")):
+                _mark_halt_press(already_halted=True)   # paused already: kept as written (as _close_all)
+                return "halted"
     trip_halt(args.get("reason") or "user request", "web")
     return "halted"
 
@@ -541,22 +931,20 @@ _downtime_import_logged = False
 
 
 def _downtime_lib(optional=False):
-    """optional=True → None on a workspace that predates lib/downtime.py
-    (nothing there ever writes a pause, so there is nothing to honour). The
-    cause is logged once either way: a `lib` bound to the wrong directory reads
-    exactly like a missing module here (0.1.18 Windows), and that must show."""
+    """lib/downtime.py has never shipped: on every machine a file by that name
+    was written by the agent, and this runs inside the daemon that holds the
+    broker passwords (audit 2026-11-19 M-3) — so it is never imported.
+    optional=True → None (nothing ever wrote a pause, nothing to honour);
+    otherwise the RuntimeError a workspace without it always gave. Shipping it:
+    add it to agent_turn.SECRET_CODE_FILES first, then import it here. Logged
+    once."""
     global _downtime_import_logged
-    try:
-        from lib import downtime
-    except ImportError as e:
-        if not _downtime_import_logged:
-            _downtime_import_logged = True
-            _log(f"lib.downtime not importable: {type(e).__name__}: {e}")
-        if optional:
-            return None
-        raise RuntimeError("this workspace has no lib/downtime.py — "
-                           "run 更新 blave agent first") from None
-    return downtime
+    if not _downtime_import_logged:
+        _downtime_import_logged = True
+        _log("lib.downtime is not shipped — not imported")
+    if optional:
+        return None
+    raise RuntimeError("this workspace has no lib/downtime.py — run 更新 blave agent first")
 
 
 def _book_hold_asking():
@@ -564,8 +952,7 @@ def _book_hold_asking():
     could not match to the account Blave's positions are on, awaiting the
     user's book_account_confirm."""
     try:
-        with open(_ACCOUNT_GUARD_PATH) as f:
-            hold = (json.load(f) or {}).get("book_hold")
+        hold = (atomic_file.load_json(_ACCOUNT_GUARD_PATH) or {}).get("book_hold")
     except (OSError, ValueError, AttributeError):
         return None
     return hold if isinstance(hold, dict) and hold.get("ask") and hold.get("venue") else None
@@ -586,14 +973,48 @@ def _ack_bind_reset():
     confirmation. The reconciler still owes the notice (it sends it when it
     next takes the marker); the marker no longer holds anything."""
     try:
-        with open(_ACCOUNT_GUARD_PATH) as f:
-            state = json.load(f)
+        state = atomic_file.load_json(_ACCOUNT_GUARD_PATH)
     except (OSError, ValueError):
         return
     mark = state.get("bind_reset") if isinstance(state, dict) else None
     if isinstance(mark, dict) and not mark.get("acked"):
         mark["acked"] = True
         _write_atomic(_ACCOUNT_GUARD_PATH, json.dumps(state))
+
+
+def _routing_block():
+    """Why 啟動下單 must wait, or None: a venue is bound and a member (any amount, 0 too)
+    has no exchange routed — the state an unbind leaves (Wei 10-14: the portfolio is kept,
+    only the routing goes) until the next 下單設定 save routes it. Starting then would trade
+    nothing for those members (lib/portfolio holds their keys as they are); the user must
+    save first. The UI mirror's routing is what the reconciler uses when it exists."""
+    if not _bound_venue():
+        return None
+    try:
+        cfg = atomic_file.load_json(os.path.join(WORKSPACE, "manager", "portfolio_config.json"))
+    except (OSError, ValueError):
+        cfg = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    try:
+        mirror = atomic_file.load_json(os.path.join(WORKSPACE, "manager", "amounts.ui.json"))
+    except (OSError, ValueError):
+        mirror = None
+    src = mirror if isinstance(mirror, dict) and isinstance(mirror.get("amounts"), dict) else cfg
+    amounts = src.get("amounts") if isinstance(src.get("amounts"), dict) else {}
+    exchanges = src.get("exchanges") if isinstance(src.get("exchanges"), dict) else {}
+    # several accounts: a member with a cell on an added account is routed there (the cell is its route)
+    alloc = src.get("allocations") if isinstance(src.get("allocations"), dict) else {}
+    # every unrouted member, amount 0 included: lib/portfolio holds an unrouted member's key
+    # whole, so a 0-amount one sharing a key with a routed one would freeze that one's exit too
+    # — and one 下單設定 save routes them all
+    missing = [name for name in sorted(amounts) if not exchanges.get(name)
+               and not any(_SCOPED_ARG_RE.fullmatch(str(a)) for a in (alloc.get(name) or {}))]
+    if not missing:
+        return None
+    # the NOT_TXF shape (`CODE: 「name」…`, every name listed) — the pages match the first
+    return ("NEEDS_ROUTING: " + "、".join(f"「{n}」" for n in missing)
+            + " 還沒有對應的交易所——請先到策略組合存一次下單設定,再啟動下單")
 
 
 def _cmd_resume(args):
@@ -604,9 +1025,15 @@ def _cmd_resume(args):
         # one strategy's decision never touches the machine-wide HALT
         done = _downtime_lib().decide(names, "sync")
         return f"resumed strategies={len(done)}"
+    ids = _accounts_list_arg(args)
+    if ids is not None:
+        return _resume_accounts(ids, wait=False)
     hold = _book_hold_asking()
     if hold:
         return _held_for_book(hold)
+    block = _routing_block()   # before clearing HALT: a refused start leaves the machine stopped
+    if block:
+        raise RuntimeError(block)
     # 「啟動並補齊部位」must honor the choice: a signal gate left over from an
     # earlier resume_wait would silently keep excluding those strategies from
     # reconciling — remove it BEFORE clearing HALT (mirror of resume_wait's
@@ -622,8 +1049,16 @@ def _cmd_resume(args):
     if downtime is not None:
         downtime.clear_all()
     _ack_bind_reset()
+    # several accounts: the automatic pauses go with the machine's (M5), and the accounts left trading
+    # start without a gate of their own too — each account's reconciler reads its own (spec §5.5)
+    lifted = _resume_auto_paused_accounts()
+    for acct in _scoped_trading():
+        try:
+            os.remove(_gate_path(acct))
+        except FileNotFoundError:
+            pass
     clear_halt("web")
-    return "resumed"
+    return "resumed" + (f" accounts={','.join(lifted)}" if lifted else "")
 
 
 def _cmd_downtime_hold(args):
@@ -647,28 +1082,33 @@ def _cmd_resume_wait(args):
     landing between the two must see the gate already in place.
     An old workspace without gate support ignores the file entirely, which
     degrades to plain resume (catch-up) — the web only offers this option
-    when the reporter says the workspace supports it (can_wait_start)."""
-    import json as _json
-
+    when the reporter says the workspace supports it (can_wait_start).
+    Several accounts: each account's reconciler reads its own gate (spec §5.5) — the same baseline is
+    written for every account this start sets trading; `accounts` starts only those (_resume_accounts)."""
     from lib.guard import clear_halt
-    from lib.portfolio import load_portfolio_config, strategy_amounts
 
     names = _strategy_names_arg(args)
     if names is not None:
         done = _downtime_lib().decide(names, "wait")
         return f"resumed_wait strategies={len(done)}"
+    ids = _accounts_list_arg(args)
+    if ids is not None:
+        return _resume_accounts(ids, wait=True)
     hold = _book_hold_asking()
     if hold:
         return _held_for_book(hold)
-    cfg = load_portfolio_config()
-    amounts = strategy_amounts(cfg)
-    exchanges = cfg.get("exchanges", {})
+    block = _routing_block()
+    if block:
+        raise RuntimeError(block)
     downtime = _downtime_lib(optional=True)
     if downtime is not None:
         # A strategy paused by a stop still has its PRE-stop state.json: a
         # baseline taken now lifts on the first recompute and chases the stale
         # signal. lib/downtime marks those 'wait' and writes their baseline
         # after they recompute; everything else gets its baseline here, as ever.
+        from lib.portfolio import load_portfolio_config, strategy_amounts
+        cfg = load_portfolio_config()
+        amounts, exchanges = strategy_amounts(cfg), cfg.get("exchanges", {})
         funded = [n for n, amt in amounts.items()
                   if exchanges.get(n) and float(amt) != 0]
         try:
@@ -680,72 +1120,59 @@ def _cmd_resume_wait(args):
         _ack_bind_reset()
         clear_halt("web")
         return f"resumed_wait gated={gated} waiting={waiting}"
+    gate = _signal_gate_baseline()
+    # the automatic account pauses lifted only after every gate is down (M5); a failed write leaves
+    # them and the machine's HALT on, as a failed state.json read does
+    trading = [a for a, r in _account_rows().items() if r.get("bound") and _SCOPED_ARG_RE.fullmatch(a)
+               and (_account_halt_info(a) is None or _auto_paused(a))]
+    for path in [os.path.join("state", "signal_gate.json")] + [_gate_path(a) for a in sorted(trading)]:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with atomic_file.replacing(path) as f:
+            json.dump(gate, f, indent=2)
+    _ack_bind_reset()
+    lifted = _resume_auto_paused_accounts()
+    clear_halt("web")
+    return f"resumed_wait gated={len(gate)}" + (f" accounts={','.join(lifted)}" if lifted else "")
+
+
+def _signal_gate_baseline():
+    """{strategy: the value its signal must change from} for every strategy with money on any account
+    and a state.json (a Type C's rebalance_at, else its position). A state.json that cannot be read
+    raises: the start is refused, its HALT stays, the user presses start again — a strategy silently
+    left ungated would catch up at market against the user's choice. Run inside the workspace."""
+    from lib.portfolio import load_portfolio_config, strategy_amounts
+
+    cfg = load_portfolio_config()
+    amounts = strategy_amounts(cfg)   # no BLAVE_ACCOUNT here: every account's dollars summed
+    exchanges = cfg.get("exchanges", {})
+    allocations = cfg.get("allocations") if isinstance(cfg.get("allocations"), dict) else {}
     gate = {}
     for name, amt in amounts.items():
-        if not exchanges.get(name) or float(amt) == 0:
+        # routed = the legacy account's route, or a cell on an added account (its route is the cell)
+        row = allocations.get(name) if isinstance(allocations.get(name), dict) else {}
+        if not (exchanges.get(name) or any(_SCOPED_ARG_RE.fullmatch(str(a)) for a in row)) or float(amt) == 0:
             continue
         state_path = os.path.join("strategies", name, "state.json")
         if not os.path.exists(state_path):
             continue  # no state yet = nothing to gate; it trades on first signal
         try:
-            with open(state_path) as f:
-                st = _json.load(f)
+            st = atomic_file.load_json(state_path)
             # a portfolio (Type C, lib/runner.typec_live_state) has no single position:
             # its "new signal" is the next rebalance, so the baseline is the bar it
             # last rebalanced on (lib/portfolio.aggregate_portfolio compares it)
             gate[name] = float(st.get("rebalance_at") or 0) if isinstance(st.get("weights"), dict) \
                 else float(st.get("position", 0))
         except (ValueError, TypeError, OSError) as e:
-            # A CORRUPT/mid-write state.json is not "nothing to gate" — silently
-            # skipping would leave this strategy un-gated and it would catch up
-            # at market against the user's explicit choice. Fail the whole
-            # command loudly: HALT stays set, the user presses start again.
             raise RuntimeError(
                 f"resume_wait: could not read {state_path} ({e}) — not resuming; "
                 f"press start again in a few seconds") from e
-    gate_path = os.path.join("state", "signal_gate.json")
-    os.makedirs(os.path.dirname(gate_path), exist_ok=True)
-    with atomic_file.replacing(gate_path) as f:
-        _json.dump(gate, f, indent=2)
-    _ack_bind_reset()
-    clear_halt("web")
-    return f"resumed_wait gated={len(gate)}"
+    return gate
 
 
-_CRED_ENV_RE = re.compile(
-    r"^([A-Za-z0-9_]+)_(API_KEY|SECRET_KEY|PASSWORD|PASSPHRASE)$", re.IGNORECASE
+# credential-name parsing is shared with the reporter (save_routing; it must not import us)
+from save_routing import (  # noqa: E402
+    _CRED_ENV_RE, _CRED_KEEP_IDS, _DATA_CRED_PREFIX, _cred_match, _is_data_cred_id, _venue_cred_ids,
 )
-# Only the platform's own data-API keys survive a venue bind. TW brokers are
-# in the eviction pool like any exchange — one bound trading venue per
-# machine, TW included (2026-08-07 拍板). ADMIN added defensively after the
-# B6 PASSWORD-suffix fix made `admin_password` (RDP recovery cred on older
-# machines) match _CRED_ENV_RE for the first time: harmless today (no
-# admin_api_key sibling exists anywhere), but one future admin_api_key write
-# away from being read as a "bound venue" and silently evicted by an unrelated
-# rebind — see the RDP Password Incident this fleet already had.
-_CRED_KEEP_IDS = {"BLAVE", "ADMIN"}
-# Data-source credentials are named DATA_<SOURCE>_<FIELD> (BYO Data). A
-# DATA_POLYGON_API_KEY + DATA_POLYGON_SECRET_KEY pair has the exact shape of a
-# bound venue, and read as one it gets evicted by the next exchange bind — with
-# a HALT for a venue that never existed. A prefix, not a _CRED_KEEP_IDS entry:
-# the source list is open-ended and that set is an exact match.
-_DATA_CRED_PREFIX = "DATA_"
-
-
-def _cred_match(name):
-    """(ID, SUFFIX) of a credential env name, or None. A venue's own names
-    (venue_traits cred_env — 統一's president_account is its API_KEY-role key)
-    are read first: through the pair regex alone 統一 never looks bound, and
-    president_ca_password reads as a phantom PRESIDENT_CA venue."""
-    own = venue_traits.cred_env(name)
-    if own:
-        return own
-    m = _CRED_ENV_RE.match(name)
-    return (m.group(1).upper(), m.group(2).upper()) if m else None
-
-
-def _is_data_cred_id(cred_id):
-    return cred_id.upper().startswith(_DATA_CRED_PREFIX)
 
 
 @contextlib.contextmanager
@@ -800,31 +1227,8 @@ def _env_lock_nt():
         os.close(fd)
 
 
-def _venue_cred_ids(lines, skip_ids=frozenset()):
-    """IDs holding a complete credential pair ({ID}_API_KEY + one of
-    {ID}_SECRET_KEY / {ID}_PASSWORD / {ID}_PASSPHRASE) in these .env lines —
-    the pair IS a bound venue, TW brokers same pool; a lone key with no
-    secret-shaped sibling is a service key (OPENAI_API_KEY), not a venue.
-    Single source for both the eviction sweep and bound/unbound checks — so
-    DATA_* ids (data sources, never a venue) are dropped here, once, for the
-    eviction sweep, the bind manifest, routing inheritance and the scheduler's
-    bound check alike.
-    Capital's shape is {ID}_API_KEY + {ID}_PASSWORD (canonical env names
-    decided 2026-08-14, references/capital-broker.md) — PASSWORD joined the
-    accepted secret suffixes for this (fixes audit B6: capital never read as
-    bound, so every 下單設定 save wiped its `exchanges` routing)."""
-    suffixes = {}
-    for l in lines:
-        m = _cred_match(l.split("=", 1)[0].strip())
-        if m and m[0] not in _CRED_KEEP_IDS | skip_ids and not _is_data_cred_id(m[0]):
-            suffixes.setdefault(m[0], set()).add(m[1])
-    return {
-        i for i, s in suffixes.items()
-        if "API_KEY" in s and s & {"SECRET_KEY", "PASSWORD", "PASSPHRASE"}
-    }
-
-
-def _write_ui_amounts_mirror(amounts, exchanges, only_if_present=False):
+def _write_ui_amounts_mirror(amounts, exchanges, only_if_present=False, contracts=None, strict=False,
+                             allocations=None):
     """manager/amounts.ui.json — the LAST UI-confirmed amounts/exchanges
     (deployment redline L2, spec §3.1). lib/portfolio's load_portfolio_config
     prefers this file over portfolio_config.json when it exists, so an agent
@@ -833,7 +1237,8 @@ def _write_ui_amounts_mirror(amounts, exchanges, only_if_present=False):
     credential-evict routing clear via _clear_evicted_in_ui_mirror, the
     full-unbind membership clear — the only three writers, audited
     2026-08-24), and always BEFORE the corresponding portfolio_config write
-    (audit P2-2): the reconciler mtime-watches the CONFIG, so mirror-first
+    (audit P2-2; _cmd_amounts no longer — it writes config first, mirror last, all or
+    nothing, see _save_amounts_all_or_nothing): the reconciler mtime-watches the CONFIG, so mirror-first
     means the round the config write triggers already sees the new
     authoritative values — the reverse order left a window that traded old
     values and burned the mismatch alert's 24h cooldown on a false positive.
@@ -841,7 +1246,11 @@ def _write_ui_amounts_mirror(amounts, exchanges, only_if_present=False):
     mirror — they must never be the FIRST writer, or a legacy weights-only
     machine would get its amounts frozen to {} before the user ever saved
     下單設定 (the guard is fail-open until that first save). Best-effort but
-    loud: a failed mirror leaves the guard reading stale values."""
+    loud: a failed mirror leaves the guard reading stale values.
+    contracts: {strategy: TXF|MXF|TMF} (_cmd_amounts); None leaves the key out,
+    which lib/portfolio reads as "keep the config's" — never as {}.
+    allocations: {strategy: {account id: dollars}} on a machine with several accounts; None leaves the
+    key out — a one-account mirror, byte for byte as before (lib/accounts.mirror_valid: none here = none)."""
     path = os.path.join(WORKSPACE, "manager", "amounts.ui.json")
     if only_if_present and not os.path.isfile(path):
         return
@@ -850,10 +1259,16 @@ def _write_ui_amounts_mirror(amounts, exchanges, only_if_present=False):
         doc = {"amounts": amounts if isinstance(amounts, dict) else {},
                "exchanges": exchanges if isinstance(exchanges, dict) else {},
                "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())}
+        if isinstance(contracts, dict):
+            doc["contracts"] = contracts
+        if isinstance(allocations, dict):
+            doc["allocations"] = allocations
         with atomic_file.replacing(path) as f:  # atomic, same convention as portfolio_config
             json.dump(doc, f, indent=2)
     except OSError as e:
         _log(f"ui amounts mirror write failed: {type(e).__name__}: {e}")
+        if strict:   # _cmd_amounts: the save as a whole fails and is rolled back
+            raise
 
 
 def _fresh_portfolio_config():
@@ -919,8 +1334,8 @@ def _ledger_seeded():
     """ledger_seed.json carries a whole-account cutoff. A file with per-symbol
     rows only (lib zero_ledger_symbols after a flatten) is no baseline."""
     try:
-        with open(os.path.join(WORKSPACE, "manager", "ledger_seed.json")) as f:
-            return bool((json.load(f) or {}).get("seeded_at"))
+        seed = atomic_file.load_json(os.path.join(WORKSPACE, "manager", "ledger_seed.json"))
+        return bool((seed or {}).get("seeded_at"))
     except (OSError, ValueError, AttributeError):
         return False
 
@@ -933,6 +1348,16 @@ def _write_fresh_ledger_seed():
     seed_path = os.path.join(WORKSPACE, "manager", "ledger_seed.json")
     os.makedirs(os.path.dirname(seed_path), exist_ok=True)
     doc = {"seeded_at": datetime.utcnow().isoformat(), "symbols": {}}
+    try:
+        old = atomic_file.load_json_for_update(seed_path)
+    except OSError as e:
+        # written without it, the bind's account record is gone (lib book_account_check)
+        raise RuntimeError("SAVE_FAILED: 設定檔暫時讀不到（檔案正被占用），這次什麼都沒改——"
+                           "請再存一次") from e
+    # the bind's account record and an unbind's reset (lib book_account_check, reset_venue_book) stay
+    for k in ("venue_account", "venue_reset"):
+        if isinstance(old.get(k), dict) and old[k]:
+            doc[k] = old[k]
     with atomic_file.replacing(seed_path) as f:
         json.dump(doc, f, indent=2)
 
@@ -968,17 +1393,24 @@ def _ws_portfolio():
     return mod
 
 
+def _read_account_guard_for_update():
+    """state/venue_account.json for a read-modify-write: {} only when it does not exist yet."""
+    try:
+        state = atomic_file.load_json(_ACCOUNT_GUARD_PATH)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(state, dict):
+        raise ValueError(f"{_ACCOUNT_GUARD_PATH} is not a JSON object")
+    return state
+
+
 def _mark_book_hold(venue, reason):
     """state/venue_account.json `book_hold`, so the report asks the user at once
     even while no reconciler runs; a running one re-derives the same hold on
-    its next round (the key changed) and HALTs once."""
-    try:
-        with open(_ACCOUNT_GUARD_PATH) as f:
-            state = json.load(f)
-    except (OSError, ValueError):
-        state = {}
-    if not isinstance(state, dict):
-        state = {}
+    its next round (the key changed) and HALTs once. Raises (writes nothing) when the file is
+    there but unreadable: writing a fresh dict back would drop every venue's pending /
+    bind_reset / account_id."""
+    state = _read_account_guard_for_update()
     held = state.get("book_hold") if isinstance(state.get("book_hold"), dict) else {}
     since = held.get("since") if held.get("venue") == venue else None
     state["book_hold"] = {"venue": venue, "reason": str(reason or "")[:300],
@@ -997,15 +1429,43 @@ def _mark_bind_account_change(venue, reason):
     from lib.guard import trip_halt
 
     trip_halt(reason, "reconciler")
-    try:
-        with open(_ACCOUNT_GUARD_PATH) as f:
-            state = json.load(f)
-    except (OSError, ValueError):
-        state = {}
-    if not isinstance(state, dict):
-        state = {}
+    state = _read_account_guard_for_update()
     state["bind_reset"] = {"venue": venue, "at": int(_clock())}
     _write_atomic(_ACCOUNT_GUARD_PATH, json.dumps(state))
+
+
+_ACCOUNT_ID_MARK = "@@BLAVE_ACCOUNT_IDS@@ "
+_ACCOUNT_ID_PY = (
+    "import json, sys\n"
+    "from lib.portfolio import _read_account_id\n"
+    "from lib.venue_wiring import read_env\n"
+    "env = read_env('.env')\n"
+    "out = {}\n"
+    "for v in sys.argv[1:]:\n"
+    "    try:\n"
+    "        out[v] = list(_read_account_id(v, env))\n"
+    "    except Exception as e:\n"
+    "        out[v] = type(e).__name__\n"
+    f"print({_ACCOUNT_ID_MARK!r} + json.dumps(out))\n"
+)
+_ACCOUNT_ID_TIMEOUT_S = 90
+
+
+def _read_bind_account_ids(venues):
+    """{venue: [id, error, transient] | exception class name}, read by the workspace interpreter
+    (as _tick_one runs wait_for_bar), for the venues whose account lib this process cannot
+    import. The libs need `requests`, which the cloud bridge's own venv lacks: read in-process,
+    _read_account_id took the ImportError for "no account lib" and no bind on a cloud box ever
+    recorded the account id. The keys stay in .env — the child reads them there, never argv."""
+    r = subprocess.run([_workspace_python(), "-c", _ACCOUNT_ID_PY, *venues], cwd=WORKSPACE,
+                       env=_strategy_subprocess_env(), capture_output=True, encoding="utf-8",
+                       errors="replace", timeout=_ACCOUNT_ID_TIMEOUT_S, **_child_kw())
+    line = next((x for x in reversed((r.stdout or "").splitlines())
+                 if x.startswith(_ACCOUNT_ID_MARK)), None)
+    out = json.loads(line[len(_ACCOUNT_ID_MARK):]) if line else None
+    if not isinstance(out, dict):
+        raise RuntimeError(f"account id read exited {r.returncode}")
+    return out
 
 
 def _bind_book_accounts(venue_ids):
@@ -1026,12 +1486,33 @@ def _bind_book_accounts(venue_ids):
         pf = _ws_portfolio()
         from lib.venue_wiring import read_env
         env = read_env(os.path.join(WORKSPACE, ".env"))
+        import importlib
+        need_child = []
+        for v in ids:
+            try:
+                importlib.import_module(f"lib.account_{venue_traits.venue_of(v)}")
+            except ImportError:
+                need_child.append(v)
+            except Exception:
+                pass  # the in-process read below reports it per venue, as before
     except Exception as e:
         _log(f"book account not recorded ({type(e).__name__})")
         return out
+    read = {}
+    if need_child:
+        try:
+            read = _read_bind_account_ids(need_child)
+        except Exception as e:
+            _log(f"book account not read for {'/'.join(need_child)} ({type(e).__name__}: {str(e)[:120]})")
     for v in ids:
         try:
-            acct = pf._read_account_id(v, env)
+            if v in need_child:
+                acct = read.get(v)
+                if not (isinstance(acct, list) and len(acct) == 3):
+                    raise RuntimeError(f"account id read: {str(acct)[:80]}")
+                acct = tuple(acct)
+            else:
+                acct = pf._read_account_id(v, env)
             if acct[0] is None and acct[1] is None:
                 continue
             rec_id = ((pf._load_ledger_seed().get("venue_account") or {}).get(v) or {}).get("id")
@@ -1047,7 +1528,7 @@ def _bind_book_accounts(venue_ids):
         if verdict == "unreadable":
             try:
                 _mark_book_hold(v, detail)
-            except OSError as e:
+            except (OSError, ValueError) as e:
                 _log(f"book hold not recorded for {v} ({type(e).__name__})")
     return out
 
@@ -1060,7 +1541,10 @@ def _cmd_book_account_confirm(args):
     Never places or cancels an order; idempotent; audited
     (lib.portfolio.book_account_confirm). Clears the hold and kicks a running
     reconciler so it re-checks now; a HALT stays for the user's 啟動下單."""
-    venue = str(args.get("venue") or "").strip().lower()
+    # the account pages send {account, same} (spec §5.4 S1); the original account's id is its venue
+    venue = str(args.get("account", args.get("venue")) or "").strip().lower()
+    if _SCOPED_ARG_RE.fullmatch(venue):
+        return _account_book_confirm(venue, args.get("same"))
     if not re.fullmatch(r"[a-z0-9]{2,20}", venue):
         raise ValueError("bad venue")
     same = args.get("same")
@@ -1073,8 +1557,7 @@ def _cmd_book_account_confirm(args):
         venue, same, env=read_env(os.path.join(WORKSPACE, ".env")))
     if outcome in ("kept", "reset"):
         try:
-            with open(_ACCOUNT_GUARD_PATH) as f:
-                state = json.load(f)
+            state = atomic_file.load_json(_ACCOUNT_GUARD_PATH)
             hold = state.get("book_hold") if isinstance(state, dict) else None
             if isinstance(hold, dict) and hold.get("venue") == venue:
                 state.pop("book_hold")
@@ -1088,11 +1571,12 @@ def _cmd_book_account_confirm(args):
     return {"venue": venue, "same": same, "outcome": outcome}
 
 
-def _kick_reconciler():
+def _kick_reconciler(account=None):
     """Touch state/execution/kick (a mtime the reconciler watches): a round
-    follows within one poll instead of at the 5-minute heartbeat. Best-effort."""
+    follows within one poll instead of at the 5-minute heartbeat. Best-effort.
+    `account`: that account's reconciler's (an added one's under state/accounts/<id>/)."""
     try:
-        kick = os.path.join(WORKSPACE, "state", "execution", "kick")
+        kick = os.path.join(WORKSPACE, hang_watch.p("state/execution/kick", account))
         os.makedirs(os.path.dirname(kick), exist_ok=True)
         atomic_file.touch(kick)
     except OSError:
@@ -1121,16 +1605,7 @@ def _write_ui_cred_manifest(lines):
 
 
 def _ui_manifest_ids():
-    """Lowercased ids from manager/credentials.ui.json, or None when
-    absent/invalid — mirrors lib/venue_wiring's fail-open reader."""
-    try:
-        with open(os.path.join(WORKSPACE, "manager", "credentials.ui.json")) as f:
-            ids = json.load(f).get("ids")
-        if not isinstance(ids, list):
-            return None
-        return {str(i).lower() for i in ids}
-    except (OSError, ValueError, AttributeError):
-        return None
+    return save_routing.manifest_ids(WORKSPACE)
 
 
 def _clear_evicted_in_ui_mirror(evicted_ids):
@@ -1143,8 +1618,7 @@ def _clear_evicted_in_ui_mirror(evicted_ids):
     save); unreadable mirror = leave it alone, loudly."""
     path = os.path.join(WORKSPACE, "manager", "amounts.ui.json")
     try:
-        with open(path) as f:
-            mirror = json.load(f)
+        mirror = atomic_file.load_json(path)
     except FileNotFoundError:
         return
     except (OSError, ValueError) as e:
@@ -1155,10 +1629,11 @@ def _clear_evicted_in_ui_mirror(evicted_ids):
     cleared = {k: ("" if v in evicted_ids else v)
                for k, v in mirror["exchanges"].items()}
     if cleared != mirror["exchanges"]:
-        _write_ui_amounts_mirror(mirror.get("amounts"), cleared)
+        _write_ui_amounts_mirror(mirror.get("amounts"), cleared,
+                                 contracts=mirror.get("contracts"))
 
 
-def _cmd_credentials(args):
+def _cmd_credentials(args, _channel=False):
     """Write exchange keys into the workspace .env.
 
     Merge for everything EXCEPT other venues' credentials: .env also holds
@@ -1187,14 +1662,16 @@ def _cmd_credentials(args):
     wrote whatever it was handed: a key with no trading permission is now
     refused, and a bind fails when Binance cannot be reached from the machine
     (fail-closed — the user retries). Everything that is not Binance (paper,
-    OKX, Gate.io, Bybit, BingX, the TW brokers, data-source keys) is untouched:
-    no call, same behaviour as before — except OKX, BingX and Bybit, whose
-    key's withdrawal permission is refused in every mode (_withdraw_gate), and
-    the desktop, where those plus Gate.io first pass _local_real_key_gate.
+    OKX, Gate.io, Bybit, BingX, StockCoin, the TW brokers, data-source keys) is
+    untouched: no call, same behaviour as before — except the desktop, where OKX,
+    BingX, Bybit, Gate.io and StockCoin first pass _local_real_key_gate (an
+    account read).
+    Withdrawal permission is not gated anywhere (Wei 2026-10-15).
 
     Ack shape (`_send_ack`). Success: `result` = {"credentials": N, "binance":
-    {"checked": true, "code": "OK"|"NO_IP_RESTRICT", "ipRestrict", "spot",
-    "futures"} | null, "book_account"?: {venue: "ok"|"reset"|"unreadable"|
+    {"checked": true, "code": "OK"|"NO_IP_RESTRICT"|"FUTURES_ONLY", "ipRestrict", "spot",
+    "futures"} | null (FUTURES_ONLY: /sapi refused the key and the futures account
+    says it can trade — a lead portfolio's key; ipRestrict null = not readable), "book_account"?: {venue: "ok"|"reset"|"unreadable"|
     "transient"}} — `book_account` = what the bind-time account-id read decided
     for each venue's book (_bind_book_accounts; absent when nothing was read);
     `binance` is null when the payload was not a Binance
@@ -1204,7 +1681,7 @@ def _cmd_credentials(args):
     verdict it never got). `ipRestrict` is reported, never enforced: a key with
     no whitelist binds, the caller only warns. Refusal: `ok:false` and `error`
     = "ValueError: <CODE>: <text>", CODE being
-    WITHDRAW_ENABLED, TRADING_DISABLED, INCOMPLETE_PAIR, or one of binance_check.js's
+    TRADING_DISABLED, INCOMPLETE_PAIR, or one of binance_check.js's
     inconclusive codes (NETWORK, RATE_LIMITED, IP_OR_KEY, BAD_KEY_FORMAT,
     BAD_SECRET, CLOCK, UNKNOWN) — nothing was written in any of those cases.
     """
@@ -1220,12 +1697,22 @@ def _cmd_credentials(args):
         # here (e.g. a fresh BLAVE_API_KEY= line)
         if not isinstance(v, str) or "\n" in v or "\r" in v:
             raise ValueError("bad env value")
+    # several accounts (spec §3.6): a command naming one goes its own way; the old shape on a machine
+    # with several would evict every other account and pause the whole machine — refused
+    if "account" in args:
+        return _cmd_account_credentials(args, env, _channel)
+    if _multi_account():
+        raise ValueError(UPDATE_APP_REFUSAL)
     writing = {m[0] for k in env if (m := _cred_match(k))}
     # the remove side refuses to drop BLAVE_*; the write side must refuse to
     # overwrite it too, or a custom exchange named "Blave" clobbers the
     # platform keys
     if writing & _CRED_KEEP_IDS:
         raise ValueError("platform credentials are not writable here")
+    # 永豐: its values never travel in this command — only the connect flow's store (sinopac_service.store)
+    # writes its sentinels, in every mode; any other sinopac_* line (chat bind, web plain values) is refused
+    if any(k.casefold().startswith("sinopac_") for k in env):
+        sinopac_service.bind_gate(env)
     # DATA_* ids are invisible to every venue check (_venue_cred_ids), so a
     # custom exchange the web slugs to DATA_MARKET would bind without eviction,
     # never reach the manifest, never schedule — all silently. Refuse loudly;
@@ -1243,14 +1730,15 @@ def _cmd_credentials(args):
                 # no account read to gate on: for 統一 that read IS a login (three
                 # wrong ones lock the account) — the certificate opening locally is
                 president_connect.local_bind_gate(env)
+            elif vid == "CAPITAL":
+                # same reason as 統一: an account read is a login; only the app's bind step writes it
+                capital_local.local_bind_gate(env)
+            elif vid == "SINOPAC":
+                pass  # sinopac_service.bind_gate above: an account read is a login there too
             else:
                 _local_real_key_gate(vid, env)  # raises = nothing written
-    else:
-        # cloud box (and so the web connect flow): no account read, but a key
-        # that can withdraw is refused here too — one request to the venue
-        got = {k.upper(): v for k, v in env.items()}
-        for vid in sorted(writing & _WITHDRAW_CHECKED):
-            _withdraw_gate(vid, got, {**_env_flags(), **got})
+    # cloud box (and so the web connect flow): no venue call before the write —
+    # withdrawal permission is not gated (Wei 2026-10-15)
     # Binance permission gate, every mode. Last thing before the write and
     # nothing has been read or mutated yet, so a refusal leaves the machine
     # exactly as it was — no half-written .env, no eviction of the venue the
@@ -1275,6 +1763,12 @@ def _cmd_credentials(args):
             # fail-closed like _cmd_amounts: rebuilding from just this payload
             # would silently drop the BLAVE data-API keys. A retry costs nothing.
             raise RuntimeError(f".env unreadable ({type(e).__name__}) — try again")
+        # nothing was ever bound here: every UI bind / unbind writes the manifest, and only an
+        # unbind leaves a stop mark or a parked account — a blank routing then is the 下單設定
+        # saved before any account existed (onboarding ③ before ④), never an unbind's
+        first_bind = not (os.path.exists(os.path.join(WORKSPACE, "manager", "credentials.ui.json"))
+                          or os.path.exists(RECONCILER_STOP_MARK)
+                          or os.path.exists(PARKED_ACCOUNT_STATE) or _venue_cred_ids(lines))
         # casefold: an agent-hand-written lowercase twin of the same key must be
         # replaced, not left to coexist with the new line
         keys_cf = {k.casefold() for k in env}
@@ -1296,6 +1790,18 @@ def _cmd_credentials(args):
 
                 kept = [l for l in kept if not _stale_cred(l)]
                 evicted_ids = {i.lower() for i in evict}
+                # eviction == unbind for the old venue: HALT before the new keys land. The
+                # reconciler re-reads .env every round and sends an unbound routing label to the
+                # detected venue, so a round between write and HALT trades the whole target on the
+                # new account. No HALT on disk = no bind; a failed write below keeps the HALT.
+                try:
+                    from lib.guard import trip_halt
+                    trip_halt(f"venue rebind ({'/'.join(sorted(evicted_ids))} evicted)", "web")
+                    if not os.path.exists(os.path.join(WORKSPACE_STATE, "HALT")):
+                        raise OSError("HALT not in the workspace")  # a cwd outside it
+                except Exception as e:
+                    raise RuntimeError(f"rebind halt not set ({type(e).__name__}) — "
+                                       f".env unchanged, the current account stays bound") from e
         kept += [f"{k}={env[k]}" for k in env]
         # atomic — a torn .env would strand the machine keyless. 0600 is POSIX only; Windows gets its ACL in prepare
         with atomic_file.replacing(path, perm=0o600, prepare=_env_acl) as f:
@@ -1307,17 +1813,10 @@ def _cmd_credentials(args):
         _unpark_account_state(_account_identity(kept))
         book_account = _bind_book_accounts(binding)
     if evicted_ids:
-        # eviction == unbind for the old venue: halt like credentials_remove
-        # does, or strategies still routed there run blind until auto-halt
-        # trips (~15 min)
-        try:
-            from lib.guard import trip_halt
-            trip_halt(f"venue rebind ({'/'.join(sorted(evicted_ids))} evicted)", "web")
-        except Exception as e:
-            print(f"[credentials] rebind-halt failed: {e}", file=sys.stderr)
-        # …and the evicted venue must not linger as a routing target (audit
-        # B2): empty those exchanges values, same as _cmd_amounts does for
-        # unbound venues. Best-effort like the halt — the keys are already
+        # the HALT went on under the .env lock above; the evicted venue must
+        # not linger as a routing target either (audit B2): empty those
+        # exchanges values, same as _cmd_amounts does for unbound venues.
+        # Best-effort — the keys are already
         # swapped, failing the whole command here helps nobody. Mirror FIRST,
         # then config (P2-2 write order — see _write_ui_amounts_mirror), and
         # the mirror update sources from the mirror itself, never the config
@@ -1333,10 +1832,15 @@ def _cmd_credentials(args):
                 president_connect.drop_vault()
             except Exception as e:
                 _log(f"president vault drop failed: {type(e).__name__}")
+        if venue_traits.SINOPAC in evicted_ids:  # its sentinels are gone: the vault and certificate go too
+            try:
+                sinopac_local.drop_local(None)
+                sinopac_service.drop(workspace=WORKSPACE)
+            except Exception as e:
+                _log(f"sinopac vault drop failed: {type(e).__name__}")
         cpath = os.path.join(WORKSPACE, "manager", "portfolio_config.json")
         try:
-            with open(cpath) as f:
-                cfg = json.load(f)
+            cfg = atomic_file.load_json(cpath)
             if isinstance(cfg, dict) and isinstance(cfg.get("exchanges"), dict):
                 cleared = {k: ("" if v in evicted_ids else v)
                            for k, v in cfg["exchanges"].items()}
@@ -1346,23 +1850,334 @@ def _cmd_credentials(args):
                         json.dump(cfg, f, indent=2)
         except (OSError, ValueError) as e:
             _log(f"evicted-venue routing clear failed: {type(e).__name__}: {e}")
+        # its book is never emptied here (Wei 2026-11-06, canon unbind-positions: a rebind does not
+        # clear): no page says so on a bind, so a `clear_book` sent with one is ignored
     # rebind restores the signal schedules the unbind cleared (audit: without
     # this, 解除→重綁→啟動下單 trades real money on signals frozen at unbind
     # time — the exact quiet failure scheduled_strategies() exists to surface).
     # Gated on a venue actually being bound now (pair rule): a service-key
     # write on an unbound machine must not wake the schedules back up.
     try:
-        with open(os.path.join(WORKSPACE, "manager", "portfolio_config.json"),
-                  encoding="utf-8") as f:
-            amounts = json.load(f).get("amounts") or {}
+        amounts = atomic_file.load_json(os.path.join(WORKSPACE, "manager", "portfolio_config.json"),
+                                        encoding="utf-8").get("amounts") or {}
         if amounts and _venue_cred_ids(kept):
             _sync_strategy_crons(set(amounts))
     except (OSError, ValueError, AttributeError):
         pass
+    if first_bind and len(binding) == 1 and not evicted_ids:
+        _route_first_bind()
     # count only — never the keys or values
     out = {"credentials": len(env), "binance": binance}
     if book_account:
         out["book_account"] = book_account
+    return out
+
+
+def _route_first_bind():
+    """The first bind routes what the user saved before it, by making the 下單設定 save they
+    would otherwise be sent back to make: same amounts (from the mirror, never the config —
+    P1-3), same inheritance of the one bound venue, every refusal of that save (MARKET_VENUE,
+    NOT_TXF, TYPE_B…). A refused save writes nothing and leaves the page asking for it. Rebinds
+    never get here (see first_bind): an unbind's blank routing waits for the user's save.
+    Not with a reconciler alive — routing would let it trade before 啟動下單."""
+    try:
+        mirror = atomic_file.load_json(os.path.join(WORKSPACE, "manager", "amounts.ui.json"),
+                                       encoding="utf-8")
+        amounts, exchanges = mirror.get("amounts"), mirror.get("exchanges")
+    except (OSError, ValueError, AttributeError):
+        return
+    if not isinstance(amounts, dict) or not amounts or not isinstance(exchanges, dict):
+        return
+    if any(exchanges.get(n) for n in amounts) or not reconciler_absent():
+        return
+    try:
+        _cmd_amounts({"amounts": amounts})
+    except Exception as e:
+        # a refusal writes nothing; a raise after the save (crons, kickoff) leaves it written
+        _log(f"first-bind save raised: {type(e).__name__}: {str(e)[:200]}")
+
+
+# A key's exchange account id, read by the workspace interpreter from keys that are not in .env yet (the
+# bind refuses SAME_ACCOUNT / ACCOUNT_ID_UNREADABLE before anything is written). The keys come on stdin,
+# never argv. Then the same child shape records the book's account id under the account's own key (as its
+# reconciler would: BLAVE_ACCOUNT set, lib.portfolio keys the seed by the account).
+_ACCOUNT_KEY_ID_PY = (
+    "import json, sys\n"
+    "from lib.portfolio import _read_account_id\n"
+    "req = json.loads(sys.stdin.readline())\n"
+    "try:\n"
+    "    out = list(_read_account_id(req['venue'], req['env']))\n"
+    "except Exception as e:\n"
+    "    out = type(e).__name__\n"
+    f"print({_ACCOUNT_ID_MARK!r} + json.dumps(out))\n"
+)
+_ACCOUNT_BOOK_PY = (
+    "import json, sys\n"
+    "from lib.portfolio import book_account_check\n"
+    "from lib.venue_wiring import read_env\n"
+    "req = json.loads(sys.stdin.readline())\n"
+    "try:\n"
+    "    out = list(book_account_check(read_env('.env'), req['venue'], account=tuple(req['read'])))\n"
+    "except Exception as e:\n"
+    "    out = type(e).__name__\n"
+    f"print({_ACCOUNT_ID_MARK!r} + json.dumps(out))\n"
+)
+
+
+def _account_child(code, stdin_doc, account=None):
+    """Run `code` under the workspace interpreter (cwd = workspace) with `stdin_doc` as one JSON line;
+    its marked result, or RuntimeError. `account` = BLAVE_ACCOUNT for it (that account's .env view)."""
+    env = _strategy_subprocess_env()
+    if account:
+        env["BLAVE_ACCOUNT"] = account
+    r = subprocess.run([_workspace_python(), "-c", code], cwd=WORKSPACE, env=env, capture_output=True,
+                       encoding="utf-8", errors="replace", timeout=_ACCOUNT_ID_TIMEOUT_S,
+                       **_child_kw(input=json.dumps(stdin_doc) + "\n"))
+    line = next((x for x in reversed((r.stdout or "").splitlines()) if x.startswith(_ACCOUNT_ID_MARK)), None)
+    if line is None:
+        raise RuntimeError(f"account child exited {r.returncode}")
+    return json.loads(line[len(_ACCOUNT_ID_MARK):])
+
+
+def _fixed_names(venue):
+    """A TW broker: its keys keep their fixed names (`sinopac_api_key`) whichever account owns them
+    (lib/accounts._fixed_names) — its worker, vault and connect flow resolve them by that name."""
+    return venue_traits.has(venue_traits.venue_of(venue), "hand_wired")
+
+
+def _one_per_machine(venue):
+    """= lib/accounts.one_per_machine: a TW broker or paper."""
+    return venue == "paper" or _fixed_names(venue)
+
+
+def broker_store_args(venue, env, account=None):
+    """The credentials args a TW broker's connect flow binds with (runtime/sinopac_service.store).
+    `account` = the command's (api feat/multi-account-tw-api): "new" adds the broker as an account of its own
+    beside whatever is bound, one account or several (coexist spec S2: Binance stays as it is); its own id
+    replaces its key, and an id that is not the broker's account here is refused (ACCOUNT_MISMATCH). None
+    (an app from before accounts): the bind as before on a machine with one account, UPDATE_APP on several."""
+    bound = [a for a, r in _account_rows().items() if r.get("bound") and venue_traits.venue_of(a) == venue]
+    if account is None:
+        if _multi_account():
+            raise ValueError(UPDATE_APP_REFUSAL)
+        return {"env": env}
+    if account == "new":
+        return {"env": env, "venue": venue, "account": "new"}
+    if bound != [account]:
+        raise ValueError(f"ACCOUNT_MISMATCH: {account} is not this machine's {venue} account"
+                         f" ({bound[0] if bound else 'none bound'})")
+    return {"env": env, "venue": venue, "account": account}
+
+
+def _new_account_refusal(venue, rows):
+    """Why an account cannot be added on `venue` here, or None. SINGLE_ONLY: an exchange no account is
+    added on (an agent-built one, a venue not shipped); then the workspace lib's own rule
+    (lib/accounts.add_refusal: ONE_PER_MACHINE — a TW broker or paper already here; OS_UNSUPPORTED — a
+    broker this OS cannot run). add_account asks it again under its lock."""
+    tw = {venue_traits.CAPITAL, venue_traits.PRESIDENT, venue_traits.SINOPAC}
+    acc = _accounts_lib()
+    if acc is None or not hasattr(acc, "add_refusal"):
+        # a workspace lib from before TW brokers and paper may sit beside others (this runtime ships first):
+        # crypto only, and never beside a TW broker — that lib's reconcilers would read the broker for all
+        legacy = [r.get("venue") for a, r in rows.items() if r.get("bound") and not _SCOPED_ARG_RE.fullmatch(a)]
+        if venue not in _ACCOUNT_VENUES or any(_fixed_names(v) for v in legacy):
+            return f"SINGLE_ONLY: {venue} cannot be added here until blave agent is updated"
+        return None
+    if venue not in _ACCOUNT_VENUES | tw | {"paper"}:
+        return f"SINGLE_ONLY: {venue} stays the only account on its machine in this version"
+    code = _in_workspace(acc.add_refusal, venue)
+    return f"{code}: {venue}" if code else None
+
+
+HL = "hyperliquid"
+
+
+def _hyperliquid_bind_check(env):
+    """Hyperliquid's bind gate (spec hyperliquid v8 §3.2: a main-wallet private key is refused, MAIN_KEY).
+    TODO(hyperliquid C batch): the gate itself lands with that batch; this is its call point for an added
+    account, beside the original account's in _cmd_credentials. Raises ValueError to refuse."""
+    return None
+
+
+def _same_account_peer(venue, kind, uid, key, others, self_id):
+    """The account the refused key or uid is already bound as (lib/accounts.bind_refusal's rule)."""
+    for a, o in sorted(others.items()):
+        if a == self_id or venue_traits.venue_of(a) != venue:
+            continue
+        if key and o.get("key") and (str(o["key"]).lower() == str(key).lower() if venue == HL
+                                     else str(o["key"]) == str(key)):   # = lib/accounts.same_key
+            return a
+    for a, o in sorted(others.items()):
+        if a == self_id or venue_traits.venue_of(a) != venue or kind == "lead":
+            continue
+        if (o.get("kind") or "normal") == "normal" and o.get("uid") is not None and str(o["uid"]) == str(uid):
+            return a
+    return None
+
+
+def _keys_landed(lines_in):
+    """Any of these names in .env now (read again: a failure after the replace leaves them there, and then
+    the account stays listed and paused, as written). Unreadable counts as landed — nothing is undone."""
+    try:
+        with open(os.path.join(WORKSPACE, ".env")) as f:
+            have = {l.split("=", 1)[0].strip().casefold() for l in f.read().splitlines() if "=" in l}
+    except OSError:
+        return True
+    return any(k.casefold() in have for k in lines_in)
+
+
+def _write_account_env(lines_in):
+    """These lines replace their names in .env (nothing else moves); the new lines returned. Raises with
+    .env as it was."""
+    path = os.path.join(WORKSPACE, ".env")
+    with _env_lock():
+        try:
+            with open(path) as f:
+                lines = f.read().splitlines()
+        except OSError as e:
+            raise RuntimeError(f".env unreadable ({type(e).__name__}) — try again")
+        keys_cf = {k.casefold() for k in lines_in}
+        kept = [l for l in lines if l.split("=", 1)[0].strip().casefold() not in keys_cf]
+        kept += [f"{k}={v}" for k, v in lines_in.items()]
+        with atomic_file.replacing(path, perm=0o600, prepare=_env_acl) as f:
+            f.write("\n".join(kept) + "\n")
+        _sweep_env_temps()
+    return kept
+
+
+def _cmd_account_credentials(args, env, channel):
+    """credentials {venue, env (standard names), account: "new" | <id>, name?, kind?} (spec §3.6, §3.7).
+
+    "new": the next id (lib/accounts.add_account) on this venue, its keys under that id in .env, its own
+    pause (source account_added) on before they land — nothing trades it until the user starts it; no
+    other account is touched, no machine HALT. A machine with no account at all binds as before (the
+    original account). <id>: only that account's keys are replaced, nothing evicted.
+    Refused, with .env, the manifest and accounts.json untouched: SINGLE_ONLY (_new_account_refusal),
+    ACCOUNT_LIMIT, SAME_ACCOUNT: <id> (its key, or a normal account's uid, is that account's),
+    ACCOUNT_ID_UNREADABLE (a normal account whose uid did not read), NO_ACCOUNT (no such id here — an id
+    is never made from this command), and the bind's own (Binance's permission check). An added account
+    and an added one's keys come only through the command channel (dispatch); lib.venue.bind reaches
+    the original account only.
+    Ack: {"credentials": n, "binance", "account": <id>, "book_account"?: {<id>: verdict}}."""
+    account = args.get("account")
+    if account != "new":
+        _account_arg(account)
+        # an id is never made here: one this machine does not have is refused before anything else
+        if account not in _account_rows() or not _account_rows()[account].get("bound"):
+            raise ValueError(f"NO_ACCOUNT: {account} is not an account on this machine — add it as a new one")
+    if account != "new" and not _multi_account():
+        # one account here: replacing its key is the bind as before (its own venue's names only)
+        if any((m := _cred_match(k)) is None or m[0] != venue_traits.venue_of(account).upper() for k in env):
+            raise ValueError("bad venue")
+        out = _cmd_credentials({"env": env})
+        return {**out, "account": account} if isinstance(out, dict) else out
+    if (account == "new" or _SCOPED_ARG_RE.fullmatch(account)) and not channel:
+        raise ValueError("an exchange account is added (or an added one's keys replaced) only on the "
+                         "自動下單 page — not from chat or a script")
+    if _local_mode() or platform.system() == "Windows":
+        # one reconciler per account is Linux cloud only (spec §4.2): the desktop and Windows keep one
+        raise ValueError("SINGLE_ONLY: this machine keeps one exchange account in this version")
+    acc = _accounts_lib()
+    if acc is None:
+        raise ValueError("UPDATE_WORKSPACE: this workspace lib keeps no exchange accounts — update blave agent first")
+    venue = str(args.get("venue") or (venue_traits.venue_of(account) if account != "new" else "")).lower()
+    if not re.fullmatch(r"[a-z0-9]{2,20}", venue) or (account != "new" and venue_traits.venue_of(account) != venue):
+        raise ValueError("bad venue")
+    up = venue.upper()
+    fixed = _fixed_names(venue)
+    if fixed:   # its values come only from its own connect flow (sinopac_service.store), every mode
+        if any(not k.casefold().startswith(venue + "_") for k in env):
+            raise ValueError(f"credentials for {venue} take its own key names only")
+        if venue == venue_traits.SINOPAC:
+            sinopac_service.bind_gate(env)
+    elif any((m := _cred_match(k)) is None or m[0] != up for k in env):
+        raise ValueError(f"credentials for {venue} take its own key names only ({up}_API_KEY …)")
+    kind = args.get("kind") or "normal"
+    if kind not in ("normal", "lead"):
+        raise ValueError("bad kind")
+    rows = _account_rows()
+    if account == "new":
+        if not any(r.get("bound") for r in rows.values()):
+            # nothing bound here: the first bind is the original account, as before (spec §3.1)
+            out = _cmd_credentials({"env": env})
+            return {**out, "account": venue} if isinstance(out, dict) else out
+        why = _new_account_refusal(venue, rows)
+        if why:
+            raise ValueError(why)
+        if sum(1 for r in rows.values() if r.get("bound")) >= MAX_ACCOUNTS:
+            raise ValueError(f"ACCOUNT_LIMIT: {MAX_ACCOUNTS} accounts is this machine's limit")
+        if "name" in args:
+            try:
+                _in_workspace(acc.clean_name, args.get("name"), rows)
+            except ValueError as e:
+                raise ValueError(f"BAD_NAME: {e}") from None
+    else:
+        kind = rows[account].get("kind") or "normal"
+    if not _venue_cred_ids([k + "=" for k in env]) & {up}:
+        raise ValueError(f"INCOMPLETE_PAIR: {venue} needs its key and secret together — not saved")
+    binance = _binance_bind_check(env) if venue == "binance" else None
+    if venue == HL:
+        _hyperliquid_bind_check(env)   # before any read or write: an added account refuses a main-wallet key too
+    others, code = {}, None
+    if _one_per_machine(venue):
+        # one per machine (ONE_PER_MACHINE above): no other account of it to tell apart — and a TW
+        # broker's account read is a login, never made from here
+        read = [None, None, False]
+    else:
+        read = _account_child(_ACCOUNT_KEY_ID_PY, {"venue": venue, "env": env})
+        if not (isinstance(read, list) and len(read) == 3):
+            read = [None, f"account id read: {str(read)[:80]}", False]
+        others = _in_workspace(acc.bind_others)
+        probe = account if account != "new" else f"{venue}__a0"   # no account is ever a0: next_seq starts at 2
+        code = _in_workspace(acc.bind_refusal, probe, kind, read[0], env.get(f"{up}_API_KEY"), others)
+    if code == "SAME_ACCOUNT":
+        peer = _same_account_peer(venue, kind, read[0], env.get(f"{up}_API_KEY"), others, probe)
+        raise ValueError(f"SAME_ACCOUNT: {peer} — this exchange account is bound here already" if peer
+                         else "SAME_ACCOUNT: this exchange account is bound here already")
+    if code:
+        raise ValueError(f"{code}: the exchange account id did not read ({read[1] or 'no id'}) — not saved")
+    new = account == "new"
+    if new:
+        try:
+            account = _in_workspace(acc.add_account, venue, args.get("name"), kind)
+        except getattr(acc, "AccountRefused", ()) as e:   # its rule under the list's lock
+            raise ValueError(f"{e.code}: {venue}") from None
+        except ValueError as e:
+            raise ValueError(f"BAD_NAME: {e}") from None
+        try:
+            # paused before its keys exist: the watchdog starts its reconciler halted
+            _trip_account_halt(account, "added — not started yet", ACCOUNT_ADDED)
+        except Exception:
+            _in_workspace(getattr(acc, "remove_account", lambda a: None), account)
+            raise
+    else:
+        rec = (others.get(account) or {}).get("uid")
+        if read[0] is not None and rec not in (None, "") and str(rec) != str(read[0]):
+            # another exchange account under this id: paused before the key lands, its book restarts
+            # below (book_account_check 'reset') — nothing trades the new account on it before 啟動
+            _trip_account_halt(account, f"{account}: the new key opens another exchange account — its "
+                                        "positions start empty; start it again to trade", "reconciler", keep=True)
+    prefix = account.upper() if _SCOPED_ARG_RE.fullmatch(account) else up
+    lines_in = dict(env) if fixed else {f"{prefix}{k[len(up):]}": v for k, v in env.items()}
+    try:
+        kept = _write_account_env(lines_in)
+    except BaseException:
+        if new and not _keys_landed(lines_in):
+            # no keys landed: the listed row and its pause go too — a retry starts clean (same name)
+            _in_workspace(getattr(acc, "remove_account", lambda a: None), account)
+            _clear_account_halt(account, "web")
+        raise
+    _write_ui_cred_manifest(kept)
+    out = {"credentials": len(env), "binance": binance, "account": account}
+    try:   # as its reconciler would (BLAVE_ACCOUNT): its own book and seed record, the legacy one's too
+        # (not a TW broker's: its account read is a login — its reconciler records it)
+        verdict = None if fixed else _account_child(_ACCOUNT_BOOK_PY, {"venue": venue, "read": read}, account=account)
+        verdict = verdict[0] if isinstance(verdict, list) and verdict else None
+        if verdict:
+            out["book_account"] = {account: verdict}
+    except Exception as e:
+        _log(f"book account not recorded for {account} ({type(e).__name__})")
+    _kick_reconciler()
     return out
 
 
@@ -1650,15 +2465,205 @@ def _sync_strategy_crons(names):
 # down with it).
 
 SCHEDULER_INTERVAL_SECONDS = 60  # matches wait_for_bar.py's own cron cadence
+# Cycles fire at :05 of every minute by the wall clock. A fixed 60 s wait after the cycle's own
+# work drifted ~1.7 s a minute, so the start walked through the whole minute; started in its
+# last ~15 s, wait_for_bar judged bar M-1 while the strategy fetched after M closed and computed
+# M — M-1 was never computed as the latest bar (5% of 1m bars on the 10-22 Windows run). Not at
+# :00: a fetch in the first seconds can find bar M-1 not served yet (fewer ticks ran at :01–:02
+# than at :03+ on that run). BLAVE_SCHEDULER_PHASE=off restores the fixed 60 s wait; <n> (0–14)
+# moves the phase.
+SCHEDULER_PHASE_SECONDS = 5
+PHASE_ENV = "BLAVE_SCHEDULER_PHASE"
+# A fixed phase turns a feed that is always later than it into a strategy that never computes:
+# a <5m tick not-ready at :05 is judged again next minute against the NEXT bar. So those
+# strategies get another look at :20 and :35 (phase + these) — only the ones whose wait_for_bar
+# state went not-ready this minute; the rest are not started at all.
+SCHEDULER_RETRY_OFFSETS = (15, 30)
 # Generous: fetch_data() can legitimately take minutes (wait_for_bar.py's own
-# cost-note docstring) on top of the strategy run's own 600s budget inside
-# it — 1200 would be tight. Matches wait_for_bar.py's LOCK_STALE_SECONDS, so
+# cost-note docstring) on top of the strategy run's own 1200s budget inside
+# it (wait_for_bar.py trims that budget to what the probe left of this one,
+# its TICK_BUDGET_SECONDS). Matches wait_for_bar.py's LOCK_STALE_SECONDS, so
 # by the time this would actually fire, that file's own stale-lock recovery
 # is already the active safety net, not this timeout.
 SCHEDULER_TICK_TIMEOUT_SECONDS = 1800
 
 _scheduler_wake = threading.Event()  # lets a fresh 下單設定 save skip the wait
+_tick_gate = None
+_tick_gate_read = False
+_retry_minutes = {}       # <5m Type A/C name -> INTERVAL minutes, from the last full cycle
+_queued_logged = {}       # name -> when its last "queued" line was written
+# A gated tick's wait_for_bar gets BLAVE_TICK_SLOT = the earliest cycle its name was due in since
+# its last launch. The gate holds a tick up to MAX_WAIT_SECONDS and skips the cycles that come
+# while it waits or runs, so a tick due at :14 that launches at :18 also stands for :15–:18;
+# wait_for_bar's stall throttle polls when one of its minutes falls in that span, and times its
+# poll gaps from it. Gate off: nothing is held back, no slot. Thread-local so _tick_one keeps its
+# one-argument shape (tests and the gate-off spawn use it as the thread target).
+TICK_SLOT_ENV = "BLAVE_TICK_SLOT"
+_tick_due = {}            # name -> wall time of the earliest cycle it was due in, not yet launched
+_tick_ctx = threading.local()
+LATE_LAUNCH_SECOND = 45   # a <5m tick launched past this in its minute may compute the next bar
+EARLY_TIMER_TOLERANCE = 1  # a timer may fire this early (Windows: a few ms) and still be its slot
+
+
+def _scheduler_delay(now, phase=SCHEDULER_PHASE_SECONDS):
+    """Seconds from wall-clock `now` to the next :`phase`, in (0, 60]."""
+    return SCHEDULER_INTERVAL_SECONDS - (now - phase) % SCHEDULER_INTERVAL_SECONDS
+
+
+def _next_slot(t, phase=SCHEDULER_PHASE_SECONDS):
+    """(time, is_full_cycle) of the first slot after `t`: :phase runs the cycle, :phase+15 and
+    :phase+30 only the not-ready retries."""
+    base = t - t % SCHEDULER_INTERVAL_SECONDS
+    for m in (base - SCHEDULER_INTERVAL_SECONDS, base, base + SCHEDULER_INTERVAL_SECONDS):
+        for off in (0,) + SCHEDULER_RETRY_OFFSETS:
+            if m + phase + off > t:
+                return m + phase + off, off == 0
+    return t + _scheduler_delay(t, phase), True
+
+
+def _scheduler_phase():
+    """Seconds past the minute the cycle fires at; None = off (the fixed 60 s wait)."""
+    v = (os.environ.get(PHASE_ENV) or "").strip().lower()
+    if v == "off":
+        return None
+    if v:
+        try:
+            n = int(v)
+        except ValueError:
+            n = -1
+        if 0 <= n <= 14:   # the last retry (+30) must stay before LATE_LAUNCH_SECOND
+            return n
+        _log(f"scheduler: {PHASE_ENV}={v!r} not understood — using :{SCHEDULER_PHASE_SECONDS:02d}")
+    return SCHEDULER_PHASE_SECONDS
+
+
+def _get_tick_gate():
+    global _tick_gate, _tick_gate_read
+    if not _tick_gate_read:
+        try:
+            limit, note = tick_gate.configured_limit(os.environ.get(tick_gate.ENV))
+            if note:
+                _log(f"scheduler: {note}")
+            _tick_gate = tick_gate.TickGate(limit) if limit else None
+        except Exception as e:   # the gate only saves CPU: failing it must not stop the ticks
+            _log(f"scheduler: tick gate unavailable ({type(e).__name__}: {e}) — gate off")
+            limit, _tick_gate = None, None
+        _tick_gate_read = True
+        _log(f"scheduler: live ticks {'at most %d at once' % limit if limit else 'all at once (gate off)'}")
+    return _tick_gate
+
+
+def _gated_tick(gate, name, interval_min):
+    launched = []
+
+    def body():
+        launched.append(time.time())
+        _tick_ctx.slot = _tick_due.pop(name, None)
+        _tick_one(name)
+
+    release = None
+    if interval_min < 5:
+        now = time.time()
+        release = now - now % SCHEDULER_INTERVAL_SECONDS + LATE_LAUNCH_SECOND
+    waited = gate.run(name, body, release_at=release)
+    second = launched[0] % SCHEDULER_INTERVAL_SECONDS
+    if waited >= 10 or (waited >= 1 and interval_min < 5 and second >= LATE_LAUNCH_SECOND):
+        if launched[0] - _queued_logged.get(name, 0) >= 3600:
+            _queued_logged[name] = launched[0]
+            _log(f"scheduler tick {name}: queued {waited:.1f}s for a slot (limit {gate.limit}), "
+                 f"launched at :{int(second):02d} (at most one such line an hour per strategy)")
+
+
+def _start_ticks(minutes):
+    """One tick thread per name in `minutes` ({name: INTERVAL minutes})."""
+    gate = _get_tick_gate()
+    if gate is None:
+        for name in sorted(minutes):
+            threading.Thread(target=_tick_one, args=(name,),
+                             daemon=True, name=f"strategy-tick-{name}").start()
+        return
+    now = time.time()
+    for name in minutes:   # the waiting / running ones too: their next launch stands for this cycle
+        _tick_due.setdefault(name, now)
+    queued = gate.enqueue(list(minutes.items()))
+    for i, name in enumerate(queued):
+        try:
+            threading.Thread(target=_gated_tick, args=(gate, name, minutes[name]),
+                             daemon=True, name=f"strategy-tick-{name}").start()
+        except Exception:
+            for n in queued[i:]:
+                gate.cancel(n)   # a queued name with no thread would block everyone behind it
+            raise
+
+
+def _not_ready_this_minute(name, now):
+    """This minute's tick found the bar not ready, read off wait_for_bar's state file: written
+    this minute with pending_since set and no stall alerted. A computed bar clears pending_since;
+    fast path, throttle and a busy lock do not write. A fetch_error, a failed run or a wrapper
+    error also save and keep pending_since: those get one retry, which wait_for_bar's own
+    RETRY_BACKOFF_SECONDS turns away at once — at most two cheap extra starts a minute while
+    the backoff lasts. pending_since is NOT compared with this minute: it is written once when a
+    wait begins and kept until a bar computes, so after one bar landing past :35 it stays in
+    that minute while every later minute still needs its retry. A row due later than now
+    (an align_feed wait) is not retried — nothing can land before it is due."""
+    from datetime import datetime, timezone
+    path = os.path.join(WORKSPACE, "state", "bar_wait", f"{name}.json")
+    try:
+        if os.path.getmtime(path) < now - now % SCHEDULER_INTERVAL_SECONDS:
+            return False
+        st = atomic_file.load_json(path, encoding="utf-8")
+        if not isinstance(st, dict):
+            return False
+    except (OSError, ValueError):
+        return False
+    since = st.get("pending_since")
+    if since is None or st.get("stall_alert_at") is not None:
+        return False
+    try:
+        if datetime.fromisoformat(since).replace(tzinfo=timezone.utc).timestamp() > now:
+            return False
+    except (TypeError, ValueError):
+        pass   # not an ISO string: the mtime and the two fields above already decided
+    return True
+
+
+def _run_retry_cycle():
+    if not _retry_minutes or _signals_frozen() or _downtime_pending():
+        return
+    now = time.time()
+    due = {n: m for n, m in _retry_minutes.items() if _not_ready_this_minute(n, now)}
+    if due:
+        _start_ticks(due)
+
+
 _ac_migration_done = False  # see _run_scheduler_cycle's transition handling
+
+
+def _tw_broker_flag():
+    """BLAVE_TW_BROKER=<venue id> for a desktop live tick on a machine bound to a TW
+    broker (lib/venue_wiring.hand_wired_venue): lib/data's 統一 quote-feed branch reads
+    the flag instead of asking venue_wiring itself — importing that module from lib/data
+    would pull every strategy's data import into the scheduled-run bash guard's closure
+    of money modules (tests/check_sched_bash_guard.py ③). Nothing bound → no flag."""
+    import importlib
+    try:
+        # the call too, not only the import: hand_wired_venue reads two files by relative path
+        v = _in_workspace(lambda: importlib.import_module("lib.venue_wiring").hand_wired_venue())
+    except Exception:
+        return {}
+    return {"BLAVE_TW_BROKER": v} if isinstance(v, str) and v else {}
+
+
+def _tw_quote_flag():
+    """BLAVE_TW_QUOTE=touchance for a Windows desktop live tick once the user connected 達錢 there
+    (state/touchance_connect.json `wanted`, runtime/touchance_local.py): lib/data then reads that snapshot first,
+    before the bound broker's. lib/data never reads the connect file itself, for the same reason as
+    _tw_broker_flag. Cloud machines never get it."""
+    try:
+        on = _local_mode() and touchance_local.IS_WINDOWS and touchance_local.wanted()
+    except Exception:
+        return {}
+    return {"BLAVE_TW_QUOTE": "touchance"} if on else {}
 
 
 def _strategy_subprocess_env(mode="live", **extra):
@@ -1676,10 +2681,17 @@ def _strategy_subprocess_env(mode="live", **extra):
     (state/timezone, contract §2b) while the scheduler does not.
     `mode` / `extra`: a restore's background re-run is a quiet BACKTEST (BLAVE_MODE=backtest,
     BLAVE_QUIET=1) under the same allowlist — passed explicitly, since the Windows local
-    denylist strips every inherited BLAVE_*."""
+    denylist strips every inherited BLAVE_*.
+    BLAVE_EXEC_TEST is always set, "0" unless the caller says "1" (the 成交測試 button's
+    stats_refresh): lib/runner computes exec_test when it is unset, which only an old runtime does."""
+    extra = {EXEC_TEST_ENV: "0", **extra}
     if _local_mode():
+        if mode == "live":
+            extra = {**_tw_broker_flag(), **_tw_quote_flag(), **extra}
         return _local_child_env(BLAVE_MODE=mode, **extra)
     if platform.system() == "Windows":
+        if mode == "live":  # a cloud 群益 machine's tick reads the worker's quote feed too (lib/data)
+            extra = {**_tw_broker_flag(), **extra}
         env = {k: v for k, v in os.environ.items()
                if not k.startswith("BLAVE_") and k != "TZ"}
         env["BLAVE_MODE"] = mode
@@ -1719,6 +2731,7 @@ DOWNTIME_REPORT_TRIES = 15
 _downtime_lock = threading.Lock()
 _downtime_last = None  # wall clock at the previous check, this process
 _downtime_failures = 0
+_downtime_gap_seen = None  # time.monotonic() of the last gap noticed, bound or not (_signals_frozen)
 
 
 def _downtime_read_stamp():
@@ -1765,13 +2778,14 @@ def _downtime_check(now=None):
     """Called by the watch thread AND at the top of every scheduler cycle, so
     whichever wakes first after a sleep settles it before a strategy is ticked.
     Returns the gap it reported, or None."""
-    global _downtime_last, _downtime_failures
+    global _downtime_last, _downtime_failures, _downtime_gap_seen
     with _downtime_lock:
         now = time.time() if now is None else now
         prev = _downtime_last if _downtime_last is not None else _downtime_read_stamp()
         gap = None
         if prev is not None and now - prev >= DOWNTIME_MIN_GAP_S:
             gap = (prev, now)
+            _downtime_gap_seen = time.monotonic()
             if _bound_venue() and not _downtime_report(prev, now):
                 _downtime_failures += 1
                 if _downtime_failures < DOWNTIME_REPORT_TRIES:
@@ -1823,7 +2837,7 @@ def _downtime_watch_loop():
 
 # ── machine restart = trading stopped (Wei 2026-09-22) ───────────────────────
 # After an OS boot (reboot, VM stop/start, maintenance) the reconciler stays
-# down — not HALT, which still lets closes out — until the user presses
+# down — not HALT, which on a lib before the 0.1.27 freeze still lets closes out — until the user presses
 # 啟動下單. A runtime release restarts this process but not the OS, so the boot
 # id is unchanged and nothing happens; a dropped connection is not a boot at
 # all. The cloud reconciler already has no boot persistence (no [Install] /
@@ -1848,8 +2862,35 @@ STRAY_RESULT = "reconciler running outside the supervisor — not started again"
 # than this is the stopped one's, however fresh (TC-28: unbind → rebind → start
 # inside RECONCILER_RUNNING_S read the dead daemon as running).
 RECONCILER_STOP_MARK = os.path.join(WORKSPACE_STATE, "reconciler_stop_mark")
-# A full unbind parks the old account's snapshot and guard state here; the
-# rebind restores them only for the same account (TC-13).
+# Held by everything here that stops, starts or kills the reconciler — start, stop, the
+# whole-machine start, the unbind (its stop through the membership clear) and the hang watch's
+# check-and-kill — so the watch never kills in a stop's or an unbind's window, nor a stop lands
+# between its check and its kill. Reentrant: _ensure_reconciler_running calls _restart_reconciler.
+# This process only: a chat bind runs its own copy of this file (the watch only ever kills).
+_reconciler_ctl_lock = threading.RLock()
+
+
+def _ctl_locked(fn):
+    @functools.wraps(fn)
+    def run(*a, **kw):
+        with _reconciler_ctl_lock:
+            return fn(*a, **kw)
+    return run
+
+
+def _reconciler_life():
+    """reconciler_presence.last_sign_of_life on this file's paths: heartbeat or progress stamp."""
+    hb_dirs = [os.path.dirname(RECONCILER_HEARTBEAT)] + [
+        os.path.join(WORKSPACE_STATE, "accounts", a, "heartbeat") for a in _account_halt_dirs()]
+    # several accounts: the unit is alive while any account's reconciler is — restarting it for the original
+    # account alone (deleted, or not running) would cut every other account's orders in flight
+    t = [x for d in hb_dirs for x in (_mtime_or_none(os.path.join(d, os.path.basename(RECONCILER_HEARTBEAT))),
+                                      _mtime_or_none(os.path.join(d, "reconciler_progress")))
+         if x is not None]
+    return max(t) if t else None
+# A full unbind on a workspace lib without reset_venue_book parks the old
+# account's snapshot and guard state here (and runtimes before this change always
+# did); the rebind restores them only for the same account (TC-13).
 PARKED_ACCOUNT_STATE = os.path.join(WORKSPACE_STATE, "unbound_account_state.json")
 _SNAPSHOT_PATH = os.path.join(WORKSPACE, "manager", "last_reconcile.json")
 _ACCOUNT_GUARD_PATH = os.path.join(WORKSPACE_STATE, "venue_account.json")
@@ -2003,8 +3044,8 @@ def _stop_after_restart():
     autostarted one that survives the kill still sends nothing, closes
     included. Then whatever came up on this boot is stopped. The record is for
     a machine whose reconciler was alive when it went down — halted included
-    (HALT left as it is): halted, it was still running closes and stops, which
-    this boot no longer does, and the pages must not keep saying it does. A
+    (HALT left as it is): halted on a pre-0.1.27 lib, it was still running closes
+    and stops, which this boot no longer does, and the pages must not keep saying it does. A
     reconciler already dead stays dead, without a record."""
     last_up = _downtime_read_stamp()
     try:
@@ -2022,6 +3063,8 @@ def _stop_after_restart():
         except OSError as e:
             _log(f"!!! restart stop record NOT written ({type(e).__name__}: {e}) — "
                  "the reconciler is not gated; relying on the kill alone")
+    if info is not None:
+        _stamp_tw_close_restart(info["at"])
     failed_sent = False
     if not (_stop_reconciler() or _stop_reconciler()):
         failed_sent = _restart_stop_failed(last_up)
@@ -2044,6 +3087,25 @@ def _stop_after_restart():
     _log(f"machine restarted after {info['down_to'] - info['down_from']}s — "
          "reconciler kept stopped until 啟動下單")
     return info
+
+
+# lib/portfolio._PAPER_TW_CLOSE_PATH: paper TW closes flatten deferred to the open
+PAPER_TW_CLOSE_PATH = os.path.join(WORKSPACE_STATE, "paper_tw_close.json")
+
+
+def _stamp_tw_close_restart(at):
+    """A deferred paper TW close outlives this restart only until 啟動下單 —
+    the press that lifts the stop also cancels it (lib/portfolio
+    _paper_tw_deferred). Stamped here, while the restart is still known: by
+    the reconciler's next round the record is gone, and its cancel line would
+    read as if the user had resumed early on purpose."""
+    try:
+        rec = atomic_file.load_json(PAPER_TW_CLOSE_PATH, encoding="utf-8")
+        if not isinstance(rec, dict) or not rec.get("keys"):
+            return
+        _write_atomic(PAPER_TW_CLOSE_PATH, json.dumps({**rec, "restart_at": int(at)}))
+    except (OSError, ValueError):
+        pass
 
 
 RECONCILER_GATED_MARKER = os.path.join(WORKSPACE_STATE, "heartbeat", "reconciler.gated")
@@ -2072,8 +3134,7 @@ def _reconciler_gated():
     running: the next start loads the file on disk, so the file decides."""
     hb = _mtime_or_none(RECONCILER_HEARTBEAT)
     try:
-        with open(RESTART_STOP_PATH) as f:
-            rec = json.load(f)
+        rec = atomic_file.load_json(RESTART_STOP_PATH)
         since = rec.get("stopped_at", rec.get("down_to")) if isinstance(rec, dict) else None
     except (OSError, ValueError):
         since = None
@@ -2133,8 +3194,7 @@ def _ensure_demand_start():
         _log(f"start-type correction failed: {type(e).__name__}: {e}")
         ok = False
     try:
-        with open(os.path.join(WORKSPACE, "state", "deployments.json")) as f:
-            known = "reconciler" in json.load(f)
+        known = "reconciler" in atomic_file.load_json(os.path.join(WORKSPACE, "state", "deployments.json"))
     except (OSError, ValueError, TypeError):
         known = False
     if known:  # never register a stopped daemon (healthcheck would call it dead)
@@ -2174,8 +3234,7 @@ def _start_after_restart_stop():
     # restarting it would cut its first round, so the web's follow-up
     # restart_reconciler is swallowed as for a start.
     try:
-        with open(RESTART_STOP_PATH) as f:
-            rec = json.load(f)
+        rec = atomic_file.load_json(RESTART_STOP_PATH)
         since = rec.get("stopped_at", rec.get("down_to"))
         hb = os.path.getmtime(RECONCILER_HEARTBEAT)
         # int(hb): the record holds whole seconds, and a heartbeat in that same
@@ -2241,150 +3300,79 @@ def _reconciler_supervised():
         return None
 
 
-def _reconciler_script(argv):
-    """The reconciler path this argv RUNS, or None. A run is `python [options]
-    <script>` or the desktop daemon's `local_daemon.py --run-reconciler
-    <script>`; -m / -c (py_compile, a one-liner) only read the file."""
-    if len(argv) < 2 or not os.path.basename(argv[0].replace("\\", "/")).lower().startswith("python"):
-        return None
-    i = 1
-    while i < len(argv) and argv[i].startswith("-") and argv[i] != "-":
-        opt = argv[i]
-        i += 1
-        if opt == "--":
-            break
-        if opt.startswith("--"):
-            continue
-        for k, ch in enumerate(opt[1:], 1):
-            if ch in "cm":
-                return None
-            if ch in "WX":
-                if k == len(opt) - 1:
-                    i += 1  # its value is the next word
-                break
-    if i >= len(argv):
-        return None
-    script = argv[i]
-    name = os.path.basename(script.replace("\\", "/"))
-    if name == "reconciler.py":
-        return script
-    if name == "local_daemon.py" and argv[i + 1:i + 2] == ["--run-reconciler"] and len(argv) > i + 2:
-        return argv[i + 2] if os.path.basename(argv[i + 2].replace("\\", "/")) == "reconciler.py" else None
-    return None
+# Reconciler presence lives in reconciler_presence (stdlib only): the portfolio
+# reporter's can_switch_contract needs it, and the reporter must not import this
+# file (tests/check_sched_bash_guard.py ③: whatever imports command_listener is
+# in the "can place orders / change keys" closure). Re-exported for this file's
+# callers and the tests that patch the scan here.
+from reconciler_presence import (  # noqa: E402
+    RECONCILER_SINGLETON, UPDATE_HOLD_STALE_S, _parse_windows_unsupervised, _proc_supervised,
+    _reconciler_script, _runs_reconciler, _windows_unsupervised_pids, lock_file_free,
+    update_hold_fresh,
+)
+import reconciler_presence  # noqa: E402
 
 
-def _runs_reconciler(argv, cwd, target):
-    """argv runs this workspace's manager/reconciler.py. A relative path is
-    resolved against the process's cwd; with no cwd (unreadable, or Windows,
-    where target is None too) naming manager/reconciler.py is enough: one
-    workspace per machine."""
-    script = _reconciler_script(argv)
-    if script is None:
-        return False
-    norm = script.replace("\\", "/")
-    if target is None or (cwd is None and not os.path.isabs(script)):
-        return norm.endswith("manager/reconciler.py")
-    if os.path.isabs(script):
-        return os.path.realpath(script) == target
-    return os.path.realpath(os.path.join(cwd, script)) == target
+def _unsupervised_reconciler_pids(proc="/proc", all_=False):
+    return reconciler_presence.unsupervised_reconciler_pids(proc, all_, WORKSPACE)
 
 
-def _proc_supervised(proc, pid):
-    """Linux: will _restart_reconciler replace this process? Yes when it runs in
-    the systemd unit's cgroup (systemctl restart) or under tmux (kill-session)."""
+def reconciler_absent():
+    """reconciler_presence.absent with this process's local host and the scan
+    above (patchable here)."""
+    return reconciler_presence.absent(
+        local=_local_mode(), host=_LOCAL_HOST,
+        pids=lambda: _unsupervised_reconciler_pids(all_=True), workspace=WORKSPACE)
+
+
+def _contracts_start_block():
+    """Why a reconciler must not start, or None: a contract switch with lots on
+    it is in force and the lib on disk would ignore it (a rolled-back lib/):
+    that reconciler would trade 20 TMF as 20 TXF. Runs before every start the
+    runtime makes (resume / restart / boot, the desktop daemon's spawn and
+    crash respawn)."""
+    path = os.path.join(WORKSPACE, "manager", "portfolio_config.json")
     try:
-        with open(os.path.join(proc, str(pid), "cgroup")) as f:
-            if RECONCILER_UNIT in f.read():
-                return True
-    except OSError:
-        pass
-    seen = set()
-    while pid > 1 and pid not in seen and len(seen) < 32:
-        seen.add(pid)
-        try:
-            with open(os.path.join(proc, str(pid), "stat")) as f:
-                pid = int(f.read().rsplit(")", 1)[1].split()[1])
-            with open(os.path.join(proc, str(pid), "cmdline"), "rb") as f:
-                arg0 = f.read().split(b"\0", 1)[0].decode("utf-8", "replace")
-        except (OSError, ValueError, IndexError):
-            return False
-        # the tmux server retitles itself "tmux: server (/tmp/tmux-N/default)"
-        if os.path.basename(arg0.split(" ", 1)[0]).startswith("tmux"):
-            return True
-    return False
-
-
-def _unsupervised_reconciler_pids(proc="/proc"):
-    """pids running this workspace's reconciler that no supervisor restart would
-    replace (ours excluded), or None when the process list cannot be read.
-    /proc is read directly, not pgrep -f: a pattern on a command line also
-    matches whatever runs the pattern."""
-    target = os.path.realpath(os.path.join(WORKSPACE, "manager", "reconciler.py"))
-    me = os.getpid()
-    if platform.system() == "Windows":
-        return _windows_unsupervised_pids(me)
+        cfg = atomic_file.load_json(path)
+    except (OSError, ValueError):
+        cfg = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    if os.path.exists(os.path.join(WORKSPACE_STATE, "HALT")):
+        # a start that keeps HALT (restart_reconciler, boot) with a rollover open:
+        # code without the freeze would close the old contract and open nothing
+        recs = _read_state_json(ROLLOVER_PATH_NAME)
+        done = _rollover_done() or {}
+        rolling = recs is None or any(
+            isinstance(r, dict) and r.get("to") and done.get(n) != r.get("id", r.get("at"))
+            for n, r in recs.items())
+        import portfolio_reporter  # same runtime dir
+        if rolling and not portfolio_reporter._ws_lib_rollover_halt_freeze():
+            return ("CONTRACT_NEEDS_UPDATE: 停止中有換倉在等,這台機器的下單程式不支援停止中暫緩換倉——"
+                    "請先更新 blave agent 再啟動下單")
+    contracts = _saved_contracts(cfg)
+    if not contracts:
+        return None
     try:
-        entries = os.listdir(proc)
-    except OSError:
-        return None
-    pids = []
-    for d in entries:
-        if not d.isdigit() or int(d) == me:
-            continue
+        amounts = atomic_file.load_json(os.path.join(WORKSPACE, "manager", "amounts.ui.json")).get("amounts")
+    except (OSError, ValueError, AttributeError):
+        amounts = None
+    if not isinstance(amounts, dict):
+        amounts = cfg.get("amounts") if isinstance(cfg.get("amounts"), dict) else {}
+    funded = []
+    for n in contracts:
         try:
-            with open(os.path.join(proc, d, "cmdline"), "rb") as f:
-                argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
-        except OSError:
-            continue  # gone meanwhile
-        try:
-            cwd = os.readlink(os.path.join(proc, d, "cwd"))
-        except OSError:
-            cwd = None
-        if _runs_reconciler(argv, cwd, target) and not _proc_supervised(proc, int(d)):
-            pids.append(int(d))
-    return pids
-
-
-def _windows_unsupervised_pids(me):
-    ps = ("Get-CimInstance Win32_Process | ForEach-Object { "
-          "\"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.Name)`t$($_.CommandLine)\" }")
-    try:
-        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                             capture_output=True, text=True, timeout=30, **_child_kw())
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if out.returncode != 0:
-        return None
-    return _parse_windows_unsupervised(out.stdout, me)
-
-
-def _parse_windows_unsupervised(text, me):
-    """Win32_Process rows `pid<TAB>ppid<TAB>name<TAB>cmdline`. There is no cwd:
-    a python whose command line runs manager\\reconciler.py counts (one
-    workspace per machine). Supervised = an nssm.exe ancestor (the service
-    that nssm stop/start replaces)."""
-    rows = {}
-    for line in (text or "").splitlines():
-        parts = line.split("\t", 3)
-        if len(parts) == 4 and parts[0].strip().isdigit() and parts[1].strip().isdigit():
-            rows[int(parts[0])] = (int(parts[1]), parts[2].strip().lower(), parts[3])
-    pids = []
-    for pid, (ppid, _, cmdline) in rows.items():
-        if pid == me:
+            if float(amounts.get(n, 0)) > 0:
+                funded.append(n)
+        except (TypeError, ValueError):
             continue
-        argv = [q or u for q, u in re.findall(r'"([^"]*)"|(\S+)', cmdline)]
-        if not _runs_reconciler(argv, None, None):
-            continue
-        seen, up, supervised = {pid}, ppid, False
-        while up in rows and up not in seen:
-            seen.add(up)
-            if rows[up][1] == "nssm.exe":
-                supervised = True
-                break
-            up = rows[up][0]
-        if not supervised:
-            pids.append(pid)
-    return pids
+    if not funded:
+        return None
+    import portfolio_reporter  # same runtime dir
+    if portfolio_reporter._ws_lib_contract_override():
+        return None
+    return (f"CONTRACT_NEEDS_UPDATE: 「{funded[0]}」設定了換合約,但這台機器的下單程式不支援——"
+            "請先更新 blave agent 再啟動下單")
 
 
 def _stray_reconciler_pids():
@@ -2400,6 +3388,7 @@ def _stray_reconciler_pids():
     return pids
 
 
+@_ctl_locked
 def _ensure_reconciler_running():
     """The whole-machine start with no restart record: a machine whose
     reconciler never ran (a fresh box) or was stopped without a record (an
@@ -2417,7 +3406,7 @@ def _ensure_reconciler_running():
     cleared, but with nothing running nothing trades, and the ack is what
     tells the page."""
     global _resume_started_at
-    hb = _mtime_or_none(RECONCILER_HEARTBEAT)
+    hb = _reconciler_life()  # a long round's legs keep it fresh between loop tops
     stopped = _mtime_or_none(RECONCILER_STOP_MARK)
     if hb is not None and stopped is not None and hb <= stopped:
         hb = None  # the beat of the daemon an unbind stopped, not of a live one
@@ -2474,16 +3463,84 @@ def _account_identity(lines):
     return h.hexdigest() if any_cred else None
 
 
+def _read_text(path):
+    with open(path) as f:
+        return f.read()
+
+
+def _reset_unbound_books(venues):
+    """An unbind (or a bind that evicted these venues) empties their books
+    (Wei 2026-11-06): lib.portfolio.reset_venue_book. A reset that returns has
+    committed (cleanup it could not finish is owed and retried by the lib before
+    that book is read again); one that raises wrote nothing. False = the workspace
+    lib predates it, or a reset raised — the caller keeps the old behaviour (park
+    on a full unbind) so the snapshot never goes without its book."""
+    if not venues:
+        return False
+    try:
+        pf = _in_workspace(_ws_portfolio)
+    except Exception as e:
+        _log(f"unbound books not reset ({type(e).__name__})")
+        return False
+    if not hasattr(pf, "reset_venue_book"):
+        _log("workspace lib has no reset_venue_book — unbound books kept")
+        return False
+    done = True
+    for vid in sorted(venues):
+        try:
+            _in_workspace(pf.reset_venue_book, vid, "unbound")
+        except Exception as e:
+            done = False
+            _log(f"{vid} book not reset ({type(e).__name__}: {str(e)[:120]})")
+    return done
+
+
+def _drop_account_state(venues, whole):
+    """After the books of `venues` were emptied: the snapshot goes (it names no
+    venue, and its positions would trip the empty-read guard on a rebind), and
+    the account-guard state goes with it — whole when no venue is left, else only
+    what names these venues. A running reconciler rewrites both from memory; it
+    rereads the seed every round, so the book reset holds either way."""
+    for path in (_SNAPSHOT_PATH,) + ((_ACCOUNT_GUARD_PATH,) if whole else ()):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            _log(f"account state not cleared ({type(e).__name__}): {os.path.basename(path)}")
+    if whole:
+        return
+    try:
+        state = _read_account_guard_for_update()
+    except (OSError, ValueError) as e:
+        _log(f"account guard not pruned ({type(e).__name__})")
+        return
+    changed = False
+    for key in ("pending", "book_hold", "bind_reset"):
+        if isinstance(state.get(key), dict) and state[key].get("venue") in venues:
+            state.pop(key)
+            changed = True
+    if state.get("venue") in venues:
+        state.pop("venue")
+        state.pop("account_id", None)
+        changed = True
+    if changed:
+        try:
+            _write_atomic(_ACCOUNT_GUARD_PATH, json.dumps(state))
+        except OSError as e:
+            _log(f"account guard not pruned ({type(e).__name__})")
+
+
 def _park_account_state(identity):
-    """Full unbind: the old account's last snapshot and account-guard state go
-    aside, so a rebind to another account starts fresh instead of tripping the
-    guard on the old account's positions (TC-13). Parked first, removed
-    second: a failed park leaves both in place (today's behaviour)."""
+    """Full unbind on a workspace lib without reset_venue_book: the old
+    account's last snapshot and account-guard state go aside, so a rebind to
+    another account starts fresh instead of tripping the guard on the old
+    account's positions (TC-13). Parked first, removed second: a failed park
+    leaves both in place."""
     parked = {"identity": identity, "files": {}}
     for path in (_SNAPSHOT_PATH, _ACCOUNT_GUARD_PATH):
         try:
-            with open(path) as f:
-                parked["files"][path] = f.read()
+            parked["files"][path] = atomic_file.read_retry(_read_text, path)
         except FileNotFoundError:
             pass
     if not parked["files"]:
@@ -2502,10 +3559,11 @@ def _park_account_state(identity):
 
 def _unpark_account_state(identity):
     """Rebind: the same account gets its parked state back (the guard judges it
-    as before the unbind); any other account drops it."""
+    as before the unbind); any other account drops it. Parked files left by an
+    older unbind are restored as they were, never emptied for the user: that
+    unbind never told them their positions would stop being the bot's."""
     try:
-        with open(PARKED_ACCOUNT_STATE) as f:
-            parked = json.load(f)
+        parked = atomic_file.load_json(PARKED_ACCOUNT_STATE)
     except FileNotFoundError:
         return
     except (OSError, ValueError):
@@ -2525,15 +3583,13 @@ def _unpark_account_state(identity):
 
 
 def _bound_venue():
-    """True if ANY exchange is bound on this machine right now. Gates the
-    whole scheduler cycle: after a full unbind, _cmd_credentials_remove may
-    deliberately KEEP `amounts` non-empty while stopping every schedule (Wei
-    2026-08-05 — see that function's own comment, "membership kept") because
-    the reconciler couldn't be confirmed stopped. A scheduler keyed on
-    `amounts` alone would re-animate those signals on an unbound machine —
-    exactly the "still looks like it's trading" failure that rule exists to
-    prevent. A rebind (_cmd_credentials) or unpick-then-repick naturally
-    resumes it — no separate resume path needed."""
+    """True if ANY exchange is bound on this machine right now (.env pair rule,
+    _venue_cred_ids). Gates what needs a venue — the downtime pause, the
+    pre-report performance sweep, the desktop account read. It does NOT gate
+    the Type A/C scheduler (Wei 2026-10-13): the 策略組合 page shows the latest
+    target positions with no venue bound, so signals are computed either way
+    and an unbound machine simply has nothing that turns them into orders —
+    see _signals_frozen for the one unbound case that still must not tick."""
     try:
         with open(os.path.join(WORKSPACE, ".env")) as f:
             return bool(_venue_cred_ids(f.read().splitlines()))
@@ -2541,11 +3597,65 @@ def _bound_venue():
         return False
 
 
+SIGNALS_FROZEN_PATH = os.path.join(WORKSPACE_STATE, "signals_frozen.json")  # portfolio_reporter reads it
+# After a sleep or a forward clock jump every heartbeat looks stale at once, the
+# survivor's included — it was asleep too and beats again within seconds. For
+# this long after a gap a heartbeat of any age still counts as alive.
+SIGNALS_GAP_GRACE_S = 2 * SCHEDULER_INTERVAL_SECONDS
+
+
+def _signals_frozen():
+    """No venue bound AND a reconciler may still be alive: its heartbeat is
+    newer than the last confirmed stop and younger than RECONCILER_ALIVE_S.
+    That is the full unbind whose stop could not be confirmed
+    (_cmd_credentials_remove, "membership kept"): the survivor still holds the
+    routing, HALT on a pre-0.1.27 lib lets its reduce legs through, and a TW broker's cached login
+    outlives the wiped keys — a target that moved would be traded. Its own idle
+    gate (manager/reconciler._venue_bound) fails closed, but a daemon still
+    running code from before that workspace update fails OPEN on an unreadable
+    bind manifest, so the signals stay where the unbind left them until the
+    daemon is gone. It beats while idling and systemd keeps it up, so in practice the
+    way out is what it always was — rebind and 啟動下單; the heartbeat only
+    goes stale when the process really died. A machine that never started a
+    reconciler has no heartbeat and is never frozen.
+
+    The verdict is mirrored to SIGNALS_FROZEN_PATH ({"since": epoch} while
+    frozen, absent otherwise) so the report can tell "frozen" from "the
+    signal really is 0". Synced against the file, not process memory: a
+    restart neither leaves a stale marker nor rewrites `since`."""
+    frozen = False
+    if not _bound_venue():
+        hb = _reconciler_life()
+        stopped = _mtime_or_none(RECONCILER_STOP_MARK)
+        gap = _downtime_gap_seen
+        just_woke = gap is not None and time.monotonic() - gap < SIGNALS_GAP_GRACE_S
+        frozen = (hb is not None and not (stopped is not None and hb <= stopped)
+                  and (_clock() - hb < RECONCILER_ALIVE_S or just_woke))
+    marked = os.path.exists(SIGNALS_FROZEN_PATH)
+    if frozen and not marked:
+        try:
+            _write_atomic(SIGNALS_FROZEN_PATH, json.dumps({"since": int(_clock())}))
+        except OSError as e:
+            _log(f"signals_frozen marker not written: {type(e).__name__}")
+        _log("scheduler: no venue bound but a reconciler may still be running — "
+             "signals not recomputed until it is gone")
+    elif marked and not frozen:
+        try:
+            os.remove(SIGNALS_FROZEN_PATH)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            _log(f"signals_frozen marker not removed: {type(e).__name__}")
+        _log("scheduler: signals recomputing again")
+    return frozen
+
+
 _AC_DEPLOY_TYPE = "wait_for_bar"
 
 
-def _sync_deployment_registry(ac_names):
-    """Upsert state/deployments.json entries for Type A/C names so
+def _sync_deployment_registry(minutes):
+    """`minutes`: {Type A/C name: INTERVAL minutes} (_strategy_interval_minutes, read once per
+    cycle by the caller). Upsert state/deployments.json entries for Type A/C names so
     manager/healthcheck.py keeps monitoring them even though they now have no
     crontab line — that file's own auto-registration only fires from a LIVE
     crontab scan (see its _autoregister), so a Type A/C strategy that's never
@@ -2562,17 +3672,14 @@ def _sync_deployment_registry(ac_names):
     accepted for portfolio_config.json elsewhere in this file."""
     path = os.path.join(WORKSPACE, "state", "deployments.json")
     try:
-        with open(path) as f:
-            deps = json.load(f)
-    except (OSError, ValueError):
-        deps = {}
-    if not isinstance(deps, dict):
-        deps = {}
+        deps = atomic_file.load_json_for_update(path)
+    except OSError as e:  # still locked: never write a fresh dict over entries we could not read
+        _log(f"deployment registry sync skipped: {type(e).__name__}: {e}")
+        return
     changed = False
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
-    for n in ac_names:
+    for n, expect in minutes.items():
         cur = deps.get(n)
-        expect = _strategy_interval_minutes(n)
         if not (isinstance(cur, dict) and cur.get("type") == _AC_DEPLOY_TYPE
                 and cur.get("expect_every_minutes") == expect):
             deps[n] = {
@@ -2605,8 +3712,7 @@ def _prune_deployment_registry(ac_names):
     reconciler's `type: "daemon"` are untouched either way."""
     path = os.path.join(WORKSPACE, "state", "deployments.json")
     try:
-        with open(path) as f:
-            deps = json.load(f)
+        deps = atomic_file.load_json(path)
     except (OSError, ValueError):
         return
     if not isinstance(deps, dict):
@@ -2650,10 +3756,11 @@ def _tick_one(name):
     to prevent recurring — a wrong subprocess env the interpreter can't even
     boot under). That failure mode is otherwise silent, so it's logged here,
     not swallowed as a bare last-resort net for "failed to start"."""
+    slot = getattr(_tick_ctx, "slot", None)
     try:
         r = subprocess.run(
             [_workspace_python(), os.path.join("manager", "wait_for_bar.py"), name],
-            cwd=WORKSPACE, env=_strategy_subprocess_env(),
+            cwd=WORKSPACE, env=_strategy_subprocess_env(**({TICK_SLOT_ENV: f"{slot:.3f}"} if slot else {})),
             capture_output=True, text=True,
             timeout=SCHEDULER_TICK_TIMEOUT_SECONDS, **_child_kw()
         )
@@ -2685,10 +3792,11 @@ def _run_scheduler_cycle():
     exit) and N is small (a user's whole portfolio, not a fleet) — one spawn
     per name per minute is cheap, and per-strategy overlap is already
     prevented by wait_for_bar.py's own file lock (state/bar_wait/<name>.lock),
-    not by anything in this loop."""
-    if not _bound_venue():
-        return  # see _bound_venue — unbound is a deliberate "stay quiet" state
-    global _ac_migration_done
+    not by anything in this loop. How many of those threads run their tick at
+    once: runtime/tick_gate.py (BLAVE_TICK_CONCURRENCY=off spawns as before)."""
+    if _signals_frozen():
+        return
+    global _ac_migration_done, _retry_minutes
     if _wait_for_bar_available() and not _ac_migration_done:
         # Runs once per process, but not necessarily on the FIRST cycle: a
         # workspace can update (git pull bringing in wait_for_bar.py for the
@@ -2701,8 +3809,8 @@ def _run_scheduler_cycle():
         _migrate_legacy_ac_crons()
         _ac_migration_done = True
     try:
-        with open(os.path.join(WORKSPACE, "manager", "portfolio_config.json")) as f:
-            amounts = json.load(f).get("amounts") or {}
+        amounts = atomic_file.load_json(
+            os.path.join(WORKSPACE, "manager", "portfolio_config.json")).get("amounts") or {}
     except (OSError, ValueError):
         return  # no portfolio yet, or manager.py mid-write — next cycle retries
     if not isinstance(amounts, dict):
@@ -2727,11 +3835,12 @@ def _run_scheduler_cycle():
     # before the ac_names-empty early return, not after it.
     _prune_deployment_registry(ac_names)
     if not ac_names:
+        _retry_minutes = {}
         return
-    _sync_deployment_registry(ac_names)
-    for name in sorted(ac_names):
-        threading.Thread(target=_tick_one, args=(name,),
-                         daemon=True, name=f"strategy-tick-{name}").start()
+    minutes = {n: _strategy_interval_minutes(n) for n in ac_names}
+    _sync_deployment_registry(minutes)
+    _retry_minutes = {n: m for n, m in minutes.items() if m < 5}
+    _start_ticks(minutes)
 
 
 def _migrate_legacy_ac_crons():
@@ -2794,34 +3903,196 @@ def _migrate_legacy_ac_crons():
         _log(f"cron migration failed: {type(e).__name__}: {e}")
 
 
-def _scheduler_loop():
+# ── Hang watch (cloud; desktop 0.1.58 spec §2.3) ──────────────────────────────────────────────
+# Its own thread, not the downtime loop: nssm / systemctl calls here can take a minute. Kills only
+# the pid the service runs (SIGKILL / TerminateProcess) and leaves the respawn to the wrapper loop
+# under systemd / NSSM — never _restart_reconciler, which would start a stopped service.
+HANG_WATCH_TICK_S = 5
+_hang_watch = None
+
+
+def _hang_watch_loop():
+    global _hang_watch
+    _hang_watch = hang_watch.Watch(WORKSPACE)
+    while True:
+        try:
+            _hang_watch_tick(_hang_watch)
+        except Exception as e:
+            _log(f"hang watch failed: {type(e).__name__}: {e}")
+        time.sleep(HANG_WATCH_TICK_S)
+
+
+def _reconciler_service_active():
+    """The service runs the reconciler right now (strict: a transition or an unreadable answer is no)."""
+    if platform.system() == "Windows":
+        st = subprocess.run(["nssm", "status", "blaveclaw-reconciler"],
+                            capture_output=True, timeout=30, **_child_kw())
+        return st.returncode == 0 and b"SERVICE_RUNNING" in (st.stdout or b"").replace(b"\x00", b"")
+    if not os.path.isfile(RECONCILER_UNIT_PATH):
+        return False  # tmux-supervised (pre-systemd) machine: not watched, as before
+    st = subprocess.run(["systemctl", "is-active", RECONCILER_UNIT],
+                        capture_output=True, text=True, timeout=15, **_child_kw())
+    return st.stdout.strip() == "active"
+
+
+def _hang_target_ok(pid, stamp_mtime):
+    """Everything that must hold before `pid` may be killed (called under the ctl lock)."""
+    if os.path.exists(RESTART_STOP_PATH) or update_hold_fresh(WORKSPACE_STATE):
+        return False
+    mark = _mtime_or_none(RECONCILER_STOP_MARK)
+    if mark is not None and mark >= stamp_mtime:
+        return False
+    if not _reconciler_service_active():
+        return False
+    try:
+        if atomic_file.read_bytes(os.path.join(WORKSPACE, RECONCILER_SINGLETON)).decode("ascii", "replace").strip() != str(pid):
+            return False
+    except OSError:
+        # Windows: reconciler.py keeps byte 0 of its singleton file locked, so it cannot be read
+        # here — the process list below (a reconciler.py with that pid) is the identity there
+        if platform.system() != "Windows":
+            return False
+    pids = _unsupervised_reconciler_pids(all_=True)
+    return bool(pids) and pid in pids
+
+
+def _kill_hung(pid):
+    # SIGKILL: a Python handler would not run inside the C call it is stuck in. Windows: TerminateProcess
+    os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+
+
+def _trip_hang_halt():
+    from lib import guard
+    if os.path.exists(guard.HALT_PATH):  # a pause already on (the user's) keeps its source and reason
+        return False
+    guard.trip_halt(hang_watch.HALT_REASON, hang_watch.HALT_SOURCE)
+    return True
+
+
+def _hang_audit(event, **kw):
+    from lib import guard
+    guard.audit(event, **kw)
+
+
+def _hang_watch_tick(w):
+    st = hang_watch.stamp(WORKSPACE)
+    if st is None:
+        return  # no reconciler, or one from before the stamp: never watched
+    if w.left_alone(st[0]):
+        return
+    stall = w.stall(st[0])
+    if stall is None or stall < hang_watch.HANG_STALL_S:
+        return
+    with _reconciler_ctl_lock:
+        st = hang_watch.stamp(WORKSPACE)  # a stop or start may have run while we waited
+        stall = w.stall(st[0]) if st else None
+        if stall is None or stall < hang_watch.HANG_STALL_S or not _hang_target_ok(st[0], st[1]):
+            return
+        if w.left_alone(st[0]):
+            return
+        done = hang_watch.act(WORKSPACE, st[0], _kill_hung, lambda: _in_workspace(_trip_hang_halt), _log,
+                              now=w.clock(), audit=lambda e, **kw: _in_workspace(_hang_audit, e, **kw))
+        w.handled(st[0], done)
+
+
+def _scheduler_loop(restart=False):
     """The Type A/C migration sweep is NOT called here unconditionally — it runs
     from inside _run_scheduler_cycle, gated on wait_for_bar.py actually being
     present in THIS workspace (see _wait_for_bar_available), because that can
     become true at any point after this runtime already started, not only at
     process startup. The report sweep below has no such gate: the stale crontab
     lines it removes exist whatever the workspace looks like, and every one of
-    them would double-fire a job from this release onwards."""
-    _sweep_legacy_report_schedules()
-    # Before the first tick, synchronously: a strategy recomputed ahead of the
-    # pause is exactly the stale-signal chase the pause exists to stop.
-    try:
-        _downtime_check()
-    except Exception as e:
-        _log(f"downtime startup check failed: {type(e).__name__}: {e}")
-    threading.Thread(target=_downtime_watch_loop, daemon=True, name="downtime-watch").start()
-    while True:
+    them would double-fire a job from this release onwards.
+
+    restart=True: the desktop daemon's supervisor bringing the loop back after it died —
+    the one-time startup work (sweep, downtime and hang watch threads) is not repeated."""
+    if not restart:
+        _sweep_legacy_report_schedules()
+        # Before the first tick, synchronously: a strategy recomputed ahead of the
+        # pause is exactly the stale-signal chase the pause exists to stop.
         try:
             _downtime_check()
-            if _downtime_pending():
-                _log("scheduler cycle skipped — a downtime gap is not settled yet")
-            else:
-                _run_scheduler_cycle()
         except Exception as e:
-            _log(f"scheduler cycle failed: {type(e).__name__}: {e}")
-        _fire_due_reports()  # independent of venue binding — reports run unbound too
-        _scheduler_wake.wait(timeout=SCHEDULER_INTERVAL_SECONDS)
-        _scheduler_wake.clear()
+            _log(f"downtime startup check failed: {type(e).__name__}: {e}")
+        threading.Thread(target=_downtime_watch_loop, daemon=True, name="downtime-watch").start()
+        threading.Thread(target=_auto_bt_loop, daemon=True, name="auto-rebacktest").start()
+        # The desktop's watch is its daemon's supervisor tick: never two. Cloud Windows stays off until
+        # the uid=1 canary shows LocalSystem can terminate the NSSM reconciler (spec §2.3, audit 0.1.57)
+        if not _local_mode() and platform.system() != "Windows":
+            threading.Thread(target=_hang_watch_loop, daemon=True, name="hang-watch").start()
+    phase = _scheduler_phase()
+    # Started late in a minute (the same K3 window as a late wake): the first cycle waits for :phase.
+    full = phase is None or time.time() % SCHEDULER_INTERVAL_SECONDS < LATE_LAUNCH_SECOND
+    if not full:
+        # Arms the report jobs now (a first sight only arms, never fires): armed at :05 instead,
+        # a job due at the coming :00 would be skipped — on desktop logged as missed, app closed.
+        try:
+            _fire_due_reports()
+        except Exception as e:
+            _log(f"report trigger at startup failed: {type(e).__name__}: {e}")
+        try:
+            _fire_due_collects()
+        except Exception as e:
+            _log(f"collect trigger at startup failed: {type(e).__name__}: {e}")
+    target = None
+    while True:
+        if full:
+            try:
+                _downtime_check()
+                if _downtime_pending():
+                    _log("scheduler cycle skipped — a downtime gap is not settled yet")
+                else:
+                    _run_scheduler_cycle()
+            except Exception as e:
+                _log(f"scheduler cycle failed: {type(e).__name__}: {e}")
+            # independent of venue binding — reports and collection scripts run unbound too. Each in its
+            # own try: a job.json the agent can write must never end this thread (audit M6)
+            try:
+                _fire_due_reports()
+            except Exception as e:
+                _log(f"report trigger failed: {type(e).__name__}: {e}")
+            try:
+                _fire_due_collects()
+            except Exception as e:
+                _log(f"collect trigger failed: {type(e).__name__}: {e}")
+        else:
+            try:
+                _run_retry_cycle()
+            except Exception as e:
+                _log(f"scheduler retry failed: {type(e).__name__}: {e}")
+        if phase is None:
+            _scheduler_wake.wait(timeout=SCHEDULER_INTERVAL_SECONDS)
+            _scheduler_wake.clear()
+            continue
+        while True:
+            now = time.time()
+            # Overran the slot, or the clock moved: back onto the grid from now. Otherwise the
+            # next slot follows the last one, so a timer firing a few ms early (Windows) cannot
+            # make two cycles in one minute.
+            if target is None or target <= now or target - now > SCHEDULER_INTERVAL_SECONDS:
+                target, is_full = _next_slot(now, phase)
+            woke = _scheduler_wake.wait(timeout=target - now)
+            _scheduler_wake.clear()
+            if not woke:
+                # A late timer (sleep, a clock jump, a starved thread) still runs: until :45 a 1m
+                # tick judges the same bar the :phase one would. Past :45 it waits for the next
+                # :phase, like a late save or start. Landing in a later minute than its slot, that
+                # minute has had no full cycle yet, so this is one.
+                late = time.time()
+                if late < target - EARLY_TIMER_TOLERANCE:   # the clock went back: re-align from now
+                    target = None
+                    continue
+                if late % SCHEDULER_INTERVAL_SECONDS >= LATE_LAUNCH_SECOND:
+                    target = None
+                    continue
+                full = is_full or late // SCHEDULER_INTERVAL_SECONDS != target // SCHEDULER_INTERVAL_SECONDS
+                target, is_full = _next_slot(target, phase)
+                break
+            # A 下單設定 save. Late in the minute a 1m tick would judge one bar and fetch the
+            # next, so that save waits for the :phase cycle instead.
+            if time.time() % SCHEDULER_INTERVAL_SECONDS < LATE_LAUNCH_SECOND:
+                full = True
+                break
 
 
 # ── 定期報告排程(.claude/docs/report-schedules.md §3、§6)────────────────────
@@ -2873,6 +4144,43 @@ def _report_jobs_wanted():
 # not made up (cron semantics), and after a restart every job is re-armed from now.
 _report_next = {}
 _report_fire_lock = threading.Lock()  # scheduler thread + dispatch thread both call
+# Runs this process started and has not seen end: the desktop app's 06:00 update must not restart
+# the machine under one (spawned runners die with the app). A start thread still in its
+# performance sweep counts too — its runner is seconds or minutes away. Runs started by anyone
+# else (a turn's own Bash) are not tracked; the desktop update also waits for no turn.
+_report_children = []
+_report_starting = 0
+_report_children_lock = threading.Lock()
+
+
+def _report_spawn(job_id):
+    proc = subprocess.Popen(_report_runner_cmd(job_id), cwd=WORKSPACE,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_child_kw())
+    with _report_children_lock:
+        _report_children.append(proc)
+    return proc
+
+
+def report_activity():
+    """{running, next_due_at} for the desktop status file's daemon block. next_due_at = the
+    earliest coming slot across enabled jobs as UTC ISO, None when nothing is scheduled. An armed
+    slot already past (the 60 s tick has not fired it yet) counts: it is about to start.
+    A collection run counts as running (the update waits it out, at most 180 s); collection slots do
+    not count toward next_due_at — an hourly script would leave the update no gap, and a collection
+    cut short is caught up on the next app start (spec data-sources-scripts §8.2)."""
+    with _report_children_lock:
+        _report_children[:] = [p for p in _report_children if p.poll() is None]
+        running = bool(_report_children) or _report_starting > 0
+    running = running or collect_running()
+    now = int(time.time())
+    report_runner = _report_runner_mod()
+    wanted = _report_jobs_wanted()
+    slots = [report_runner.cron_next(cron, now, tz) for cron, tz in wanted.values()]
+    with _report_fire_lock:
+        slots += [v[2] for k, v in _report_next.items() if k in wanted]
+    slots = [x for x in slots if x is not None]
+    iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(min(slots))) if slots else None
+    return {"running": running, "next_due_at": iso}
 
 
 def _fire_due_reports():
@@ -2915,13 +4223,212 @@ def _fire_due_reports():
             _report_next[job_id] = (cron, tz, nxt)
             if not due:
                 continue
+            # off this thread: the performance sweep in front of the job can take minutes. Counted
+            # before start(): _report_next already points at the next slot, so a status write in
+            # between would otherwise read "nothing running, nothing due" for one round.
+            _report_count_start(1)
             try:
-                subprocess.Popen(_report_runner_cmd(job_id), cwd=WORKSPACE,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 **_child_kw())
-                _log(f"report trigger: started {job_id}")
+                threading.Thread(target=_start_report_job, args=(job_id, True), daemon=True,
+                                 name=f"report-start-{job_id}").start()
+            except Exception:
+                _report_count_start(-1)
+                raise
+
+
+# ── collection scripts (desktop; spec data-sources-scripts-2026-12-03 §8) ──────────────────
+# userdata/<id>/job.json, written by lib.collect enable / reconfirm / pause / resume (the agent can write
+# that folder too, so every field is checked here before use and every job is read in its own try).
+# Same thread, tick and cron_next as the reports; tz is always Asia/Taipei. One run at a time: due jobs
+# queue in memory, the next starts when the last one ends or is killed at 180 s. Unlike reports, a slot
+# missed while the app was closed is caught up once on first sight (Wei 12-03).
+_COLLECT_ID_RE = re.compile(r"^ud_[a-z0-9]{8}$")
+_COLLECT_CRON_RE = re.compile(r"^[0-9*,/ -]+$")
+_COLLECT_TZ = "Asia/Taipei"
+COLLECT_RUN_MAX_S = 180
+_COLLECT_PY = ("import sys; sys.path.insert(0, sys.argv[1]); from lib.collect import main; "
+               "sys.exit(main(['run', sys.argv[2], '--trigger', sys.argv[3]]))")
+_collect_next = {}          # {id: (cron, next fire)}
+_collect_seen = set()       # ids this process has decided the catch-up for
+_collect_queue = []         # [(id, trigger)]
+_collect_child = None       # the running Popen
+_collect_lock = threading.Lock()
+_collect_worker_on = False
+
+
+def _collect_switch_on():
+    """The user-data switch: BLAVE_USER_DATA=1 in this daemon's own environment, set by the desktop app
+    (shell/main.js USER_DATA_ON), the same variable lib/userdata.py reads. Unset (cloud, an older app) = off."""
+    return os.environ.get("BLAVE_USER_DATA") == "1"
+
+
+def _collect_cron_ok(cron):
+    if not isinstance(cron, str) or not cron.isascii() or not _COLLECT_CRON_RE.match(cron):
+        return False
+    parts = cron.split()
+    return len(parts) == 5 and re.fullmatch(r"\d{1,2}", parts[0]) is not None and int(parts[0]) <= 59
+
+
+def _collect_jobs():
+    """{id: (cron, job)} for every enabled job whose fields check out; one bad file costs only itself."""
+    base = os.path.join(WORKSPACE, "userdata")
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return {}
+    out = {}
+    for n in names:
+        if not _COLLECT_ID_RE.match(n):
+            continue
+        try:
+            doc = atomic_file.load_json(os.path.join(base, n, "job.json"), encoding="utf-8")
+            if not isinstance(doc, dict) or not isinstance(doc.get("enabled"), bool) or not doc["enabled"]:
+                continue
+            sched = doc.get("schedule")
+            cron = sched.get("cron") if isinstance(sched, dict) else None
+            if _collect_cron_ok(cron):
+                out[n] = (cron, doc)
+        except Exception:
+            continue
+    return out
+
+
+def _collect_last_ref(data_id, doc):
+    """When this job last started (runs.jsonl), else when it was confirmed — the catch-up's starting point."""
+    try:   # lib.collect replaces runs.jsonl on every run: read through the retry
+        raw = atomic_file.read_bytes(os.path.join(WORKSPACE, "userdata", data_id, "runs.jsonl"))
+        lines = [l for l in raw[:1024 * 1024].decode("utf-8").splitlines() if l.strip()]
+        if lines:
+            t = json.loads(lines[-1]).get("started_at")
+            if isinstance(t, int) and not isinstance(t, bool) and t > 0:
+                return t
+    except (OSError, ValueError, AttributeError):
+        pass
+    c = doc.get("confirmed_at")
+    from datetime import datetime
+    try:
+        return int(datetime.fromisoformat(c).timestamp()) if isinstance(c, str) else None
+    except ValueError:
+        return None
+
+
+def collect_running():
+    with _collect_lock:
+        return _collect_child is not None and _collect_child.poll() is None
+
+
+def _collect_env(data_id):
+    """The collection parent writes through lib.userdata, so it alone gets the switch; strategy and report
+    children never do (_LOCAL_ENV_PASS leaves it out)."""
+    return _local_child_env(BLAVE_COLLECT_JOB=data_id, **({"BLAVE_USER_DATA": "1"} if _collect_switch_on() else {}))
+
+
+def _collect_spawn(data_id, trigger):
+    kw = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return subprocess.Popen([_workspace_python(), "-I", "-c", _COLLECT_PY, WORKSPACE, data_id, trigger],
+                            cwd=WORKSPACE, env=_collect_env(data_id),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_child_kw(**kw))
+
+
+def _collect_worker():
+    """Runs the queue one job at a time; a run past COLLECT_RUN_MAX_S is killed with its whole tree."""
+    global _collect_child, _collect_worker_on
+    while True:
+        with _collect_lock:
+            if not _collect_queue:
+                _collect_worker_on = False
+                return
+            data_id, trigger = _collect_queue.pop(0)
+        try:
+            proc = _collect_spawn(data_id, trigger)
+        except Exception as e:
+            _log(f"collect: {data_id} failed to start: {type(e).__name__}: {e}")
+            continue
+        with _collect_lock:
+            _collect_child = proc
+        try:
+            proc.wait(timeout=COLLECT_RUN_MAX_S)
+        except subprocess.TimeoutExpired:
+            _log(f"collect: {data_id} ran over {COLLECT_RUN_MAX_S} s — killed")
+            _kill_tree(proc.pid)
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
+        except Exception as e:
+            _log(f"collect: {data_id} wait failed: {type(e).__name__}: {e}")
+        with _collect_lock:
+            _collect_child = None
+
+
+def _fire_due_collects():
+    """Queue every collection job whose slot came due, and re-arm it. Desktop only; nothing at all while
+    the user-data switch is off. First sight of a job: caught up once if a slot came due since it last
+    ran (however many were missed), then armed. Each job in its own try."""
+    global _collect_worker_on
+    if not _local_mode() or not _collect_switch_on():
+        return
+    report_runner = _report_runner_mod()
+    now = int(time.time())
+    jobs = _collect_jobs()
+    with _collect_lock:
+        for gone in set(_collect_next) - set(jobs):
+            del _collect_next[gone]
+        queued = {j for j, _t in _collect_queue}
+        for data_id, (cron, doc) in jobs.items():
+            try:
+                armed = _collect_next.get(data_id)
+                if armed is not None and armed[0] == cron and armed[1] > now:
+                    continue
+                trigger = "sched" if armed is not None and armed[0] == cron else None
+                if armed is None and data_id not in _collect_seen:
+                    _collect_seen.add(data_id)
+                    ref = _collect_last_ref(data_id, doc)
+                    slot = report_runner.cron_next(cron, ref, _COLLECT_TZ) if ref else None
+                    if slot is not None and slot <= now:
+                        trigger = "catchup"
+                nxt = report_runner.cron_next(cron, now, _COLLECT_TZ)
+                if nxt is None:
+                    _collect_next.pop(data_id, None)
+                else:
+                    _collect_next[data_id] = (cron, nxt)
+                if trigger and data_id not in queued:
+                    _collect_queue.append((data_id, trigger))
+                    queued.add(data_id)
             except Exception as e:
-                _log(f"report trigger: {job_id} failed to start: {type(e).__name__}: {e}")
+                _log(f"collect trigger: {data_id} skipped: {type(e).__name__}: {e}")
+        start = bool(_collect_queue) and not _collect_worker_on
+        if start:
+            _collect_worker_on = True
+    if start:
+        threading.Thread(target=_collect_worker, daemon=True, name="collect-worker").start()
+
+
+def _report_count_start(n):
+    global _report_starting
+    with _report_children_lock:
+        _report_starting += n
+
+
+def _start_report_job(job_id, counted=False):
+    """A scheduled report's fire: refresh every live strategy's performance first (a live
+    tick no longer writes stats.json — the figures the report and the manager read would
+    otherwise stop at deploy time), then start the job. Best-effort: a failed sweep never
+    costs the report its run. Not for report_run_now — the user pressed that; a fresh
+    performance is the 更新績效 button."""
+    if not counted:
+        _report_count_start(1)
+    try:
+        try:
+            _refresh_live_stats(f"report {job_id}")
+        except Exception as e:
+            _log(f"report trigger: {job_id}: performance sweep skipped: {type(e).__name__}: {e}")
+        try:
+            _report_spawn(job_id)
+            _log(f"report trigger: started {job_id}")
+        except Exception as e:
+            _log(f"report trigger: {job_id} failed to start: {type(e).__name__}: {e}")
+    finally:
+        _report_count_start(-1)
 
 
 def _sweep_legacy_report_schedules():
@@ -2989,8 +4496,7 @@ def _rewrite_report_job(d, mutate):
     file still flips its flag, and the reporter keeps saying why it is broken."""
     path = os.path.join(d, "job.json")
     try:
-        with open(path, encoding="utf-8") as f:
-            doc = json.load(f)
+        doc = atomic_file.load_json(path, encoding="utf-8")
     except (OSError, ValueError) as e:
         raise RuntimeError(f"bad job.json ({type(e).__name__})")
     if not isinstance(doc, dict):
@@ -3023,8 +4529,7 @@ def _cmd_report_run_now(args):
     """Kick one run in the background; the ack says "started", the next report
     carries the outcome from runs.jsonl. A paused job may be run this way."""
     job_id, _d = _report_job(args)
-    subprocess.Popen(_report_runner_cmd(job_id), cwd=WORKSPACE,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_child_kw())
+    _report_spawn(job_id)
     return {"started": True}
 
 
@@ -3097,8 +4602,7 @@ def _strategy_futures_symbol(name):
     for fname in ("stats.json", "state.json"):
         path = os.path.join(WORKSPACE, "strategies", name, fname)
         try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
+            data = atomic_file.load_json(path, encoding="utf-8")
         except (OSError, ValueError):
             continue
         sym = data.get("symbol") if isinstance(data, dict) else None
@@ -3126,11 +4630,923 @@ def _strategy_is_portfolio(name):
 
     path = os.path.join(WORKSPACE, "strategies", name, "stats.json")
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
+        data = atomic_file.load_json(path, encoding="utf-8")
     except (OSError, ValueError):
         return False
     return strategy_reporter.is_portfolio_stats(data)
+
+
+def _txf_root(sym):
+    s = sym or ""
+    if s.endswith("R1") and len(s) > 2:
+        s = s[:-2]
+    return s if s in _TXF_ASSET_SPECS else None
+
+
+def _saved_contracts(cfg):
+    """The contracts in force: the UI mirror's when it carries the key (what
+    lib/portfolio.load_portfolio_config applies), else the config's."""
+    try:
+        mirror = atomic_file.load_json(os.path.join(WORKSPACE, "manager", "amounts.ui.json"))
+    except (OSError, ValueError):
+        mirror = None
+    src = mirror if isinstance(mirror, dict) and "contracts" in mirror else cfg
+    got = src.get("contracts") if isinstance(src, dict) else None
+    return {k: v for k, v in got.items() if v in _TXF_ASSET_SPECS} if isinstance(got, dict) else {}
+
+
+# = manager/reconciler PENDING_SENT_PATH / CAPITAL_PENDING_PATH / SINOPAC_PENDING_PATH
+_PARK_FILES = ("president_pending_sent.json", "capital_pending_sent.json", "sinopac_pending_sent.json")
+
+
+def _pending_sent_roots():
+    """Roots with 統一 / 群益 / 永豐 lots parked unclaimed (each broker's park file and its side
+    file, the rows a refused save left out of it — lib/president_vault.park_side);
+    None = any of the files is there but unreadable."""
+    roots = set()
+    for name in [f + side for f in _PARK_FILES for side in ("", ".unsaved")]:
+        try:
+            rows = atomic_file.load_json(os.path.join(WORKSPACE_STATE, name), encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return None
+        if not isinstance(rows, dict):
+            return None
+        # a side-file entry with no root is a settled mark, not a parked row
+        roots |= {r["root"] for r in rows.values() if isinstance(r, dict) and r.get("root")}
+    return roots
+
+
+_CONTRACT_CV = {"TXF": 200, "MXF": 50, "TMF": 10}
+
+
+def _lots_basis(lots, cv):
+    """[lo, hi) of the exposure (index points × TWD) a lot count can stand for
+    under the page's conversion: half-up to the nearest lot, at least 1."""
+    lo = 0.0 if lots == 1 else (lots - 0.5) * cv
+    return lo, (lots + 0.5) * cv
+
+
+def _check_contract_exposure(name, old_lots, old_root, new_lots, new_root, symbol_root):
+    """A switch keeps the exposure (design §契約 1): the new lots must be what
+    some exposure behind the old lots converts to — the page converts from the
+    last TYPED lots, so any basis that rounds to the stored count is valid.
+    Unconverted lots (20 TMF sent back as 20 TXF) are refused. Skipped when
+    either side is 0: nothing held or nothing to buy."""
+    try:
+        old_lots, new_lots = float(old_lots or 0), float(new_lots or 0)
+    except (TypeError, ValueError):
+        return
+    if old_lots <= 0 or new_lots <= 0:
+        return
+    old_root, new_root = old_root or symbol_root, new_root or symbol_root
+    if old_root not in _CONTRACT_CV or new_root not in _CONTRACT_CV:
+        return
+    a_lo, a_hi = _lots_basis(old_lots, _CONTRACT_CV[old_root])
+    b_lo, b_hi = _lots_basis(new_lots, _CONTRACT_CV[new_root])
+    if max(a_lo, b_lo) < min(a_hi, b_hi) and new_lots == int(new_lots):
+        return
+    raise ValueError(
+        f"CONTRACT_EXPOSURE_MISMATCH: 「{name}」從 {old_lots:g} 口 {old_root} 換成 {new_lots:g} 口 "
+        f"{new_root},曝險對不上(換合約不換曝險)——換合約和改口數請分兩次儲存")
+
+
+ROLLOVER_PATH_NAME = "contract_rollover.json"  # = lib/portfolio._ROLLOVER_PATH
+
+
+ROLLOVER_DONE_NAME = "contract_rollover_done.json"  # = lib/portfolio._ROLLOVER_DONE_PATH (lib writes it)
+
+
+def _read_state_json(name):
+    path = os.path.join(WORKSPACE_STATE, name)
+    try:
+        raw = atomic_file.load_json(path)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _rollover_done():
+    """{strategy: record id} of the switches finished — the lib's done-marks. One account: state/'s file.
+    Several (coexist spec §6 Q3): each account's process marks its own (state/accounts/<id>/, the
+    original account's too — an account that holds nothing of a strategy marks it at once), and a record
+    is finished when every bound account that can hold a TW futures family (a TW broker, paper) marks it;
+    with none such, every record is. None = a mark file unreadable."""
+    if not _multi_account():
+        return _read_state_json(ROLLOVER_DONE_NAME)
+    marks = []
+    # only the accounts that can hold a TW futures family (a TW broker, paper): a crypto account never
+    # trades one, and one not running would never mark it
+    rows = _account_rows()
+    off = _unrunnable([a for a, r in rows.items() if r.get("bound")])   # no reconciler marks for these
+    for acct in sorted(a for a, r in rows.items() if r.get("bound") and a not in off
+                       and _one_per_machine(venue_traits.venue_of(a))):
+        m = _read_state_json(os.path.join("accounts", acct, ROLLOVER_DONE_NAME))
+        if m is None:
+            return None
+        marks.append(m)
+    if not marks:   # no account here can hold one: every open record has nothing left to roll
+        recs = _read_state_json(ROLLOVER_PATH_NAME) or {}
+        return {n: r.get("id", r.get("at")) for n, r in recs.items() if isinstance(r, dict)}
+    return {n: v for n, v in marks[0].items() if all(m.get(n) == v for m in marks[1:])}
+
+
+def _record_rollovers(prev, new, clean, prev_amounts):
+    """state/contract_rollover.json = {strategy: {from, to, at}}: the switches
+    whose old contract may still hold the strategy's lots. This runtime is its
+    only writer; lib/portfolio marks a record finished in its own file
+    (contract_rollover_done.json, {strategy: record id}) once the round's config trades
+    the strategy where `to` says and the old contract has nothing left to close —
+    a finished record is treated as absent here and dropped. Rules:
+      - a switch with no open record: {from: old contract, to: new, at: now}
+      - a switch with one open: `from` stays (the middle contract's entry was
+        held, nothing reached it), `to` and `at` follow; back to `from` drops it
+      - unpicked: an open record keeps its `from` with `to` null (nothing to
+        open, the old contract still closing); a member that traded an override
+        gets {from: that contract, to: null} — so re-picking and switching
+        starts from where its lots are, not from its SYMBOL
+      - a save that changes nothing leaves it (`at` too)
+    Unreadable record or done file: refused, the files left as they are (the lib
+    holds every family entry meanwhile)."""
+    recs, done = _read_state_json(ROLLOVER_PATH_NAME), _rollover_done()
+    if recs is None or done is None:
+        touches = any((prev.get(n) or "") != (new.get(n) or "") for n in clean) or any(
+            n not in clean and prev.get(n) for n in prev_amounts)
+        if not touches:
+            return  # nothing for the record to say (an amount 0 to flatten always saves)
+        raise RuntimeError("CONTRACT_RECORD_UNREADABLE: 換倉紀錄讀不出來,這次換合約不儲存——請稍後再試")
+    open_recs = {n: r for n, r in recs.items() if isinstance(r, dict)
+                 and not (done.get(n) is not None and done.get(n) == r.get("id", r.get("at")))}
+    out = {n: dict(r) for n, r in open_recs.items()}
+    now = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+
+    def stamp(rec):  # `id` is what a done-mark matches; `at` is for people
+        return dict(rec, at=now, id=uuid.uuid4().hex)
+    for name in set(clean) | set(prev_amounts) | set(out):
+        root = _txf_root(_strategy_futures_symbol(name))
+        rec = out.get(name)
+        if name not in clean:
+            if rec is not None:
+                if rec.get("to") is not None:
+                    out[name] = stamp(dict(rec, to=None))
+            elif name in prev_amounts and root and prev.get(name) not in (None, root):
+                out[name] = stamp({"from": prev[name], "to": None})
+            continue
+        if root is None:
+            continue
+        cur = new.get(name) or root
+        if rec is not None:
+            if rec["from"] == cur:
+                out.pop(name)
+            elif rec.get("to") != cur:
+                out[name] = stamp(dict(rec, to=cur))
+            continue
+        old = prev.get(name) or root
+        if old != cur:
+            out[name] = stamp({"from": old, "to": cur})
+    if out == recs:
+        return
+    try:
+        os.makedirs(WORKSPACE_STATE, exist_ok=True)
+        with atomic_file.replacing(os.path.join(WORKSPACE_STATE, ROLLOVER_PATH_NAME)) as f:
+            json.dump(out, f, indent=2)
+    except OSError as e:
+        raise RuntimeError(f"contract rollover record not written ({type(e).__name__}) — try again")
+
+
+def _contracts_for_save(args, clean, prev_amounts, cfg):
+    """{strategy: TXF|MXF|TMF} to store with this amounts save — only entries
+    that differ from the strategy's SYMBOL. Raises ValueError("CODE: …") before
+    anything is written (amounts and contracts are one atomic save: a lot count
+    means nothing without its contract).
+
+    `contracts` absent (a client that predates it) keeps what is saved, pruned to
+    this save's members. Present = the whole map, validated per name. A change
+    reaches the account through the reconciler's rollover (lib/portfolio:
+    the old root's close first, the new root's entry the round after it
+    filled); the refusals below are the cases where that would not happen
+    cleanly."""
+    prev = _saved_contracts(cfg)
+    if "contracts" not in args:
+        out = {k: v for k, v in prev.items() if k in clean
+               and _txf_root(_strategy_futures_symbol(k)) not in (None, v)}
+    else:
+        raw = args.get("contracts")
+        if not isinstance(raw, dict) or len(raw) > 200:
+            raise ValueError("BAD_CONTRACT: contracts needs a {strategy: TXF|MXF|TMF} mapping")
+        out = {}
+        for k, v in raw.items():
+            if v not in _TXF_ASSET_SPECS:
+                raise ValueError(f"BAD_CONTRACT: 「{k}」的合約只能是 TXF／MXF／TMF")
+            if k not in clean:
+                raise ValueError(f"BAD_CONTRACT: 「{k}」不在這次儲存的策略裡")
+            root = _txf_root(_strategy_futures_symbol(k))
+            if root is None:
+                raise ValueError(f"NOT_TXF_FAMILY: 「{k}」不是台指期策略,不能換合約")
+            if root == v:
+                continue
+            if not _strategy_has_interval(k) or _strategy_is_portfolio(k):
+                raise ValueError(f"CONTRACT_TYPE: 「{k}」不是單一標的的訊號策略(Type A),不能換合約")
+            out[k] = v
+    changed = {k for k in set(out) | set(prev)
+               if k in clean and out.get(k) != prev.get(k)}
+    funded = {k for k in out if clean.get(k, 0) > 0}
+    if not changed and not funded:
+        return out
+    import portfolio_reporter  # same runtime dir
+    if changed and not portfolio_reporter.can_switch_contract():
+        raise ValueError("CONTRACT_NEEDS_UPDATE: 下單沒在跑,或這台機器的下單程式還不支援換合約——"
+                         "請先更新 blave agent 並啟動下單,再換合約")
+    if funded and portfolio_reporter.contract_override_broken():
+        raise ValueError("CONTRACT_NEEDS_UPDATE: 這台機器的下單程式不支援已設定的合約——"
+                         "請先更新 blave agent;更新完成、下單重新啟動後再儲存")
+    for k in sorted(changed):
+        _check_contract_exposure(k, prev_amounts.get(k), prev.get(k), clean.get(k),
+                                 out.get(k), _txf_root(_strategy_futures_symbol(k)))
+    # an entry on the new contract is due: it may still hold the old one (a
+    # previous amount 0 whose close has not filled counts too)
+    rolling = {k for k in changed if clean.get(k, 0) > 0}
+    if not rolling:
+        return out
+    # HALT (Wei 10-14): accepted when the code that trades freezes a rollover
+    # whole while halted — neither contract trades until 啟動下單 lifts HALT,
+    # then close first, open next. Older code would close the old one and deny
+    # the new one: refused there.
+    if (os.path.exists(os.path.join(WORKSPACE_STATE, "HALT"))
+            and not portfolio_reporter.can_hold_rollover_in_halt()):
+        raise ValueError("CONTRACT_HALTED: 下單已停止,這台機器的下單程式還不能在停止中暫緩換倉——"
+                         "請先更新 blave agent,或先啟動下單再換")
+    try:
+        gate = atomic_file.load_json(os.path.join(WORKSPACE_STATE, "signal_gate.json"))
+    except (OSError, ValueError):
+        gate = {}
+    def keys_of(name):
+        root = _txf_root(_strategy_futures_symbol(name))
+        return {prev.get(name) or root, out.get(name) or root} - {None}
+
+    # a waiting strategy holds its whole key as is (lib/portfolio signal gate):
+    # the rollover would open the new contract without closing the old one
+    waiting = sorted(n for n in (gate if isinstance(gate, dict) else {}) if n in clean)
+    for k in sorted(rolling):
+        hit = next((n for n in waiting if keys_of(n) & keys_of(k)), None)
+        if hit:
+            raise ValueError(f"CONTRACT_GATED: 「{hit}」在等新訊號才進場,同一個合約這時換不了——"
+                             "請等它進場後再換")
+    parked = _pending_sent_roots()
+    for k in sorted(rolling):
+        if parked is None or keys_of(k) & parked:
+            raise ValueError(f"CONTRACT_PARKED: 「{k}」的合約還有券商未回報成交的委託,"
+                             "請等對帳確認後再換")
+    return out
+
+
+_TW_MARKETS = {"tw_index_futures": "台指期", "tw_stock_futures": "個股期貨", "tw_stock": "台股"}
+_VENUE_NAMES = {"binance": "Binance", "bingx": "BingX", "okx": "OKX", "bybit": "Bybit",
+                "gateio": "Gate.io", "stockcoin": "StockCoin", "bitget": "Bitget",
+                "bitunix": "Bitunix"}
+
+
+def _strategy_source(name):
+    for path in (os.path.join(WORKSPACE, "strategies", name, "strategy.py"),
+                 os.path.join(WORKSPACE, "strategies", name + ".py")):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                return f.read()
+        except OSError:
+            continue
+    return None
+
+
+def _us_job(name, venue):
+    """(the US refusal decided from the source alone, or None; the US read the save's child
+    makes for it, or None) — see _us_signal_refusal."""
+    import strategy_reporter  # same runtime dir; reads the file, never runs it
+    src = _strategy_source(name)
+    if src is None:
+        return None, None
+    fetchers, symbol = strategy_reporter._referenced_fetchers(src)
+    if "fetch_usstock_price" not in fetchers:
+        return None, None
+    if _strategy_is_portfolio(name) or strategy_reporter.strategy_type(src) == "C":
+        return (f"US_SYMBOL: 「{name}」是投資組合(Type C)策略,美股訊號目前只能用單一標的策略下單"
+                "——請取消勾選後再儲存"), None
+    if not _strategy_has_interval(name):
+        # Type B runs from cron without lib.runner's us_live_strategy scope: every tick would be
+        # UsStockNotHere while the page shows it live
+        return (f"US_SYMBOL: 「{name}」是 Type B 策略,美股訊號只能用 Type A 單一標的策略下單"
+                "——請取消勾選後再儲存"), None
+    crypto = venue if venue and venue != "paper" and venue_traits.get(venue_traits.venue_of(venue), "perp") else None
+    return None, {"kind": "us", "key": name, "symbol": symbol, "venue": crypto,
+                  "tickers": sorted(strategy_reporter.usstock_tickers(src) or ())}
+
+
+def _us_signal_refusal(name, venue, reads):
+    """The save's half of the US-stock rule (lib.data._us_live_gate is the tick's): a strategy
+    whose prices include fetch_usstock_price trades (desktop or cloud) only as a Type A whose SYMBOL
+    is the ticker's Binance stock perp (lib.stock_perps.us_signal_refusal), and — routed to a
+    crypto exchange — only where that exchange lists the perp. The refusal sentence, or None.
+    Binance's list or the exchange's contract list unreadable, or the save's budget spent
+    (`reads`, _SaveReads) → that part is not judged (the order is refused later as
+    symbol_unavailable), like the TW checks' fail-open."""
+    why, job = _us_job(name, venue)
+    if why or job is None:
+        return why
+    r = reads.get(job) or {}
+    if isinstance(r.get("why"), str) and r["why"]:
+        return f"US_SYMBOL: 「{name}」{r['why']}——請改好後再儲存,或取消勾選"
+    sym = str(job["symbol"]).strip().upper()
+    label = _VENUE_NAMES.get(venue, venue)
+    if r.get("venue") == "unavailable":
+        return (f"US_VENUE: 「{name}」的下單標的 {sym} 在 {label} 沒有對應的股票永續——"
+                "請改綁有這檔的交易所,或取消勾選後再儲存")
+    if r.get("venue") == "crypto":
+        return (f"US_VENUE: 「{name}」的下單標的 {sym} 在 {label} 是加密幣、不是股票永續——"
+                "請改綁有這檔股票永續的交易所,或取消勾選後再儲存")
+    return None
+
+
+def _fx_refusal(name):
+    """Forex is backtest-only (lib.data.fetch_forex_price refuses every live tick): a picked
+    strategy whose prices include it — as a filter on another market too — is refused on any
+    venue, paper included, at any amount. The refusal sentence, or None."""
+    import strategy_reporter  # same runtime dir; reads the file, never runs it
+    src = _strategy_source(name)
+    if src is None:
+        return None
+    fetchers, _ = strategy_reporter._referenced_fetchers(src)
+    if "fetch_forex_price" not in fetchers:
+        return None
+    return f"FX_NO_LIVE: 「{name}」用到外匯日線,外匯目前只能回測、沒有下單管道——請取消勾選後再儲存"
+
+
+# lib/portfolio._MARKET_RE / strategy_market: the reconciler's spot-or-swap, off the source
+_MARKET_CONST_RE = re.compile(r'^\s*MARKET\s*=\s*["\']([a-z]+)["\']', re.M)
+# lib/stock_perps renames Binance stock perps on these; with Binance unreadable their lib falls
+# back to the plain name, which they do not list — a refusal there would be a false one
+_STOCK_RENAMING_VENUES = ("bybit", "bingx", "bitget")
+# one budget for the whole save's exchange reads (_SaveReads), US and listing together: the desktop
+# waits 20 s and the web 18 s for the ack, and the refusal reaches the user only through it
+_VENUE_SYMBOL_BUDGET_S = 5
+_VENUE_SYMBOL_SHOWN = 5
+
+
+def _venue_symbols(name):
+    """(symbols, 'swap' | 'spot') the strategy orders, read off disk: a Type C's latest weight
+    keys (state.json, else backtest_state.json), every key — a 0 weight today is a later entry
+    — or a Type A's SYMBOL. Dashless upper, as the reconciler orders them (lib/portfolio).
+    ((), None) = nothing to judge."""
+    src = _strategy_source(name)
+    if src is None:
+        return (), None
+    m = _MARKET_CONST_RE.search(src)
+    market = m.group(1) if m else "swap"
+    if not _strategy_is_portfolio(name):
+        sym = (_strategy_futures_symbol(name) or "").replace("-", "")
+        return ((sym,), market) if sym else ((), None)
+    for fname in ("state.json", "backtest_state.json"):
+        try:
+            doc = atomic_file.load_json(os.path.join(WORKSPACE, "strategies", name, fname), encoding="utf-8")
+        except (OSError, ValueError):
+            continue
+        w = doc.get("weights") if isinstance(doc, dict) else None
+        if isinstance(w, dict) and w:
+            keys = {str(s).strip().replace("-", "").upper() for s in w}
+            return sorted(keys - {""}), market
+    return (), None
+
+
+_SAVE_READS_MARK = "@@BLAVE_SAVE_READS@@ "
+_SAVE_READS_PY = (
+    "import importlib, json, sys\n"
+    "def fail(e):\n"
+    "    return f'{type(e).__name__}: {str(e)[:120]}'\n"
+    "def env():\n"
+    "    return importlib.import_module('lib.venue_wiring').read_env('.env')\n"
+    "def rules_of(venue, market):\n"
+    "    lib = importlib.import_module('lib.order_' + venue)\n"
+    "    return getattr(lib, 'get_contract_rules' if market == 'swap' else 'get_spot_rules', None)\n"
+    "def us(j, out):\n"
+    "    try:\n"
+    "        out['why'] = importlib.import_module('lib.stock_perps').us_signal_refusal(\n"
+    "            j['symbol'], j['tickers'])\n"
+    "    except Exception as e:\n"
+    "        out['notes'].append(['US mapping of ' + j['key'], fail(e)])\n"
+    "    if out['why'] or not j['venue']:\n"
+    "        return\n"
+    "    sym = str(j['symbol']).strip().upper()\n"
+    "    try:\n"
+    "        r = rules_of(j['venue'], 'swap')(env(), sym)\n"
+    "    except Exception as e:\n"
+    "        if '[order_reject:symbol_unavailable]' in str(e):\n"
+    "            out['venue'] = 'unavailable'\n"
+    "        else:\n"
+    "            out['notes'].append([sym + ' on ' + j['venue'], fail(e)])\n"
+    "        return\n"
+    "    if isinstance(r, dict) and r.get('equity') is False:\n"
+    "        out['venue'] = 'crypto'\n"
+    "def listing(j, out):\n"
+    "    rules, e = rules_of(j['venue'], j['market']), env()\n"
+    "    if rules is None:\n"
+    "        return\n"
+    "    if j['renaming'] and importlib.import_module('lib.stock_perps').binance_rows() is None:\n"
+    "        out['notes'].append([j['key'] + ' on ' + j['venue'], 'Binance list unreadable'])\n"
+    "        return\n"
+    "    for sym in j['symbols']:\n"
+    "        try:\n"
+    "            rules(e, sym)\n"
+    "        except Exception as x:\n"
+    "            if '[order_reject:symbol_unavailable]' in str(x):\n"
+    "                out['bad'].append(sym)\n"
+    "            else:\n"
+    "                out['notes'].append([sym + ' on ' + j['venue'], fail(x)])\n"
+    "for j in json.load(sys.stdin):\n"
+    "    out = {'kind': j['kind'], 'key': j['key'], 'why': None, 'venue': None, 'bad': [], 'notes': []}\n"
+    "    try:\n"
+    "        (us if j['kind'] == 'us' else listing)(j, out)\n"
+    "    except Exception as e:\n"
+    "        out['bad'] = []\n"
+    "        out['notes'].append([j['key'] + ' on ' + str(j.get('venue')), fail(e)])\n"
+    f"    print({_SAVE_READS_MARK!r} + json.dumps(out), flush=True)\n"
+)
+
+
+class _SaveReads:
+    """Every exchange read one 下單設定 save makes — the US mapping and venue
+    (_us_signal_refusal), the listings (_venue_symbol_refusal) — done by ONE child of the
+    workspace interpreter on the first ask, killed at the save's budget. Workspace interpreter,
+    as _read_bind_account_ids: the cloud bridge's venv has no `requests` (in-process, every cloud
+    save went unjudged), and a custom exchange's lib is agent code that must not run in the
+    process holding the keys. A read the child did not finish → None (not judged, logged)."""
+
+    def __init__(self, jobs, budget_s):
+        self._jobs = jobs  # callable → [job], built on the first ask
+        self._deadline = time.monotonic() + budget_s
+        self._got = None
+
+    def get(self, job):
+        if self._got is None:
+            self._got = self._read(self._jobs())
+        return self._got.get((job["kind"], job["key"]))
+
+    def _read(self, jobs):
+        if not jobs:
+            return {}
+        text, why = self._run(jobs)
+        got = {}
+        for line in text.splitlines():
+            if not line.startswith(_SAVE_READS_MARK):
+                continue
+            try:
+                d = _save_read_line(line[len(_SAVE_READS_MARK):])
+            except (TypeError, ValueError, AttributeError) as e:
+                _log(f"amounts: a save-read line dropped ({type(e).__name__}: {str(e)[:120]})")
+                continue
+            got[(d["kind"], d["key"])] = d
+            for subject, note in d["notes"]:
+                _log(f"amounts: {subject} not judged ({note[:160]})")
+        for j in jobs:
+            if (j["kind"], j["key"]) not in got:
+                _log(f"amounts: {j['key']} ({j['kind']}) not judged ({why or 'no answer'})")
+        return got
+
+    def _run(self, jobs):
+        """(the child's stdout so far, why it fell short or None). Killed with its whole tree at
+        the deadline (_kill_tree: on Windows the venv launcher's interpreter is a grandchild), and
+        what it printed by then is still read, one bounded second at most."""
+        try:
+            proc = subprocess.Popen(
+                [_workspace_python(), "-c", _SAVE_READS_PY], cwd=WORKSPACE,
+                env=_strategy_subprocess_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                encoding="utf-8", errors="replace", start_new_session=os.name != "nt",
+                **_child_kw(stdin=subprocess.PIPE))
+        except Exception as e:
+            return "", f"{type(e).__name__}: {str(e)[:120]}"
+        try:
+            out, err = proc.communicate(json.dumps(jobs),
+                                        timeout=max(0.1, self._deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc.pid)
+            try:
+                out, _ = proc.communicate(timeout=1)
+            except subprocess.TimeoutExpired as e:
+                proc.kill()
+                out = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            return out or "", "time budget"
+        except Exception as e:
+            proc.kill()
+            return "", f"{type(e).__name__}: {str(e)[:120]}"
+        if proc.returncode:
+            tail = ((err or "").strip().splitlines() or [""])[-1]
+            return out or "", f"child exited {proc.returncode}: {tail[:120]}"
+        return out or "", None
+
+
+def _save_read_line(raw):
+    """One result line of _SAVE_READS_PY, shape-checked: workspace code shares the child's
+    stdout, and a bad line must drop that read (not judged), never fail the save."""
+    d = json.loads(raw)
+    if not isinstance(d, dict) or d.get("kind") not in ("us", "listing") or not isinstance(d.get("key"), str):
+        raise ValueError("not a result")
+    why, venue, bad, notes = d.get("why"), d.get("venue"), d.get("bad", []), d.get("notes", [])
+    if not (why is None or isinstance(why, str)) or not (venue is None or isinstance(venue, str)):
+        raise TypeError("why / venue")
+    if not isinstance(bad, list) or not all(isinstance(x, str) for x in bad):
+        raise TypeError("bad")
+    if not isinstance(notes, list) or not all(
+            isinstance(n, list) and len(n) == 2 and all(isinstance(x, str) for x in n) for n in notes):
+        raise TypeError("notes")
+    return {"kind": d["kind"], "key": d["key"], "why": why, "venue": venue, "bad": bad, "notes": notes}
+
+
+def _listing_job(name, venue):
+    """The listing read _venue_symbol_refusal needs for a newly funded strategy, or None (paper,
+    no route, no symbols yet: nothing to judge)."""
+    if not venue or venue == "paper" or not venue_traits.get(venue_traits.venue_of(venue), "perp"):
+        return None
+    syms, market = _venue_symbols(name)
+    if not syms or market not in ("swap", "spot"):
+        return None
+    return {"kind": "listing", "key": name, "venue": venue, "market": market, "symbols": list(syms),
+            "renaming": market == "swap" and venue in _STOCK_RENAMING_VENUES}
+
+
+def _save_read_jobs(pairs, newly_funded):
+    """_SaveReads' job list for one save, `pairs` = [(strategy, venue)] (one per strategy unless it is
+    split across accounts): the US reads first (asked first), then the listings; each job once."""
+    us = [_us_job(k, v)[1] for k, v in pairs]
+    listing = [_listing_job(k, v) for k, v in sorted(pairs, key=lambda p: (p[0], str(p[1]))) if k in newly_funded]
+    out, seen = [], set()
+    for j in us + listing:
+        if j and (j["kind"], j["key"]) not in seen:
+            seen.add((j["kind"], j["key"]))
+            out.append(j)
+    return out
+
+
+def _venue_symbol_refusal(name, venue, reads):
+    """A newly funded strategy whose symbols the bound crypto exchange does not list — the
+    refusal sentence, or None. Only the lib's own [order_reject:symbol_unavailable] refuses;
+    paper, no route, no symbols yet, a list that cannot be read, Binance unreadable on a
+    renaming venue, or the save's budget (`reads`, _SaveReads) running out are not judged (the
+    tick's instrument checks and backoff still stand). No other name is suggested: XAUT and XAU
+    are different instruments."""
+    job = _listing_job(name, venue)
+    r = (reads.get(job) if job else None) or {}
+    bad = [s for s in r.get("bad") or () if isinstance(s, str)]
+    if not bad:
+        return None
+    market = job["market"]
+    label = _VENUE_NAMES.get(venue, venue)
+    shown = "、".join(bad[:_VENUE_SYMBOL_SHOWN]) + (f" 等 {len(bad)} 檔" if len(bad) > _VENUE_SYMBOL_SHOWN else "")
+    what = "現貨" if market == "spot" else "合約"
+    return (f"VENUE_SYMBOL: 「{name}」的下單標的 {shown} 在 {label} 沒有可下單的{what}。"
+            f"請 agent 改成 {label} 上有的標的，或取消勾選後再儲存。")
+
+
+def _strategy_market_of(name):
+    """strategy_reporter.strategy_market of the strategy's file (folder or single-file layout),
+    None when unreadable or not decidable."""
+    import strategy_reporter  # same runtime dir; reads the file, never runs it
+    for path in (os.path.join(WORKSPACE, "strategies", name, "strategy.py"),
+                 os.path.join(WORKSPACE, "strategies", name + ".py")):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                return strategy_reporter.strategy_market(f.read())
+        except OSError:
+            continue
+        except Exception:
+            return None
+    return None
+
+
+def _held_keys():
+    """Keys with a non-zero row in the last reconcile snapshot (`actual` and the bot's
+    `ledger`), or None when the snapshot cannot be read."""
+    try:
+        snap = atomic_file.load_json(os.path.join(WORKSPACE, "manager", "last_reconcile.json"))
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError):
+        return None
+    held = set()
+    for part in ("actual", "ledger"):
+        rows = snap.get(part) if isinstance(snap, dict) else None
+        for k, row in (rows or {}).items() if isinstance(rows, dict) else ():
+            try:
+                if isinstance(row, dict) and float(row.get("size") or 0):
+                    held.add(str(k))
+            except (TypeError, ValueError):
+                held.add(str(k))
+    return held
+
+
+def _prune_removed_specs(specs, members, contracts):
+    """Drop asset_specs of strategies no longer in the 下單設定 — but only once nothing is
+    held on the key they traded: the close-on-removal of a lot position is valued with the
+    removed strategy's spec (lib/portfolio.removed_asset_specs; paper refuses a lot fill
+    without contract_value), so while the snapshot still shows a position there, or cannot be
+    read, or the key cannot be told, the spec stays and a later save prunes it."""
+    held = _held_keys()
+    for name in [n for n in specs if n not in members]:
+        if held is None:
+            return
+        sym = None
+        for fname in ("state.json", "stats.json"):
+            try:
+                doc = atomic_file.load_json(os.path.join(WORKSPACE, "strategies", name, fname),
+                                            encoding="utf-8")
+                sym = (doc or {}).get("symbol")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if sym:
+                break
+        if not isinstance(sym, str) or not sym.strip():
+            if os.path.isdir(os.path.join(WORKSPACE, "strategies", name)):
+                continue   # a strategy whose key cannot be told: keep its spec
+            specs.pop(name, None)   # strategy deleted: nothing can trade under that name again
+            continue
+        sym = sym.replace("-", "").upper()
+        keys = {sym, sym + "@spot", (contracts or {}).get(name) or sym}
+        if not keys & held:
+            specs.pop(name, None)
+
+
+def _file_snapshot(path):
+    try:
+        return atomic_file.read_bytes(path)
+    except FileNotFoundError:
+        return None
+
+
+def _file_restore(path, data):
+    """Put `path` back as _file_snapshot saw it (None = it did not exist). The removal retries
+    like atomic_file.replace_retry (Windows: a reader holding the file is a transient
+    sharing violation); raises if it still cannot."""
+    if data is None:
+        for delay in atomic_file.REPLACE_RETRY_DELAYS:
+            try:
+                os.remove(path)
+                return
+            except FileNotFoundError:
+                return
+            except PermissionError:
+                time.sleep(delay)
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        return
+    with atomic_file.replacing(path, "wb") as f:
+        f.write(data)
+
+
+AMOUNTS_HOLD_NAME = "hold.amounts"   # state/execution/: manager/reconciler._update_hold reads hold*
+
+
+def _settings_alarm(unsafe, what, err):
+    """A failed save could not be rolled back. `unsafe` = the files now trade what the page
+    says was NOT saved (a first save's config left with no mirror): HALT (source settings —
+    the platform keeps that halt at P3, the event is the one P1) and a P1 event. Otherwise the
+    mirror, which is what trades, is still the old one: a P2 event — the config and mirror
+    disagree until the next save. Classes in .claude/docs/notifications.md."""
+    import events
+    if unsafe:
+        try:
+            from lib.guard import trip_halt
+            _in_workspace(trip_halt, f"settings save failed and could not be undone ({what})", "settings")
+        except Exception as e:
+            _log(f"settings-unsafe halt failed: {type(e).__name__}: {e}")
+    try:
+        events.append("settings_unsafe" if unsafe else "settings_rollback_failed",
+                      {"what": what, "error": f"{type(err).__name__}"})
+    except Exception as e:
+        _log(f"settings event not written: {type(e).__name__}: {e}")
+
+
+def _save_amounts_all_or_nothing(path, cfg, write_rollovers, write_mirror):
+    """A 下單設定 save lands whole or not at all (Windows e2e 10-14 C4: the config write hit
+    WinError 5 after the mirror had landed — the page said 沒有接受, the reconciler, which takes
+    amounts from the mirror, bought the new amounts anyway).
+
+    lib/portfolio.load_portfolio_config takes amounts / routing / contracts from the UI mirror
+    when it exists, so the MIRROR is what trades: it is written LAST — config first, then the
+    mirror (this replaces the old P2-2 order, mirror first, whose only reason was that a round
+    triggered by the config write would otherwise read the old mirror; the hold below covers
+    that). The rollover record goes first (a round that sees the new contract must find it).
+    Any failure restores what was already written (the record, then the config; a removal
+    retries like a replace) and raises SAVE_FAILED. A restore that still fails is an alarm:
+    a first save's config left without a mirror would trade on its own — HALT + P1; anything
+    else leaves the old mirror in charge — P2 (_settings_alarm).
+    While the writes run, state/execution/hold.amounts ("<pid> <epoch>") keeps the reconciler
+    from starting a round (manager/reconciler._update_hold reads every hold*; it removes one
+    whose pid is gone, so a listener killed mid-save does not stop trading for 15 minutes).
+    This file is ours alone — the workspace update's hold is another file. Best-effort (a
+    round in between would read the old mirror: old amounts)."""
+    rpath = os.path.join(WORKSPACE_STATE, ROLLOVER_PATH_NAME)
+    hold = os.path.join(WORKSPACE_STATE, "execution", AMOUNTS_HOLD_NAME)
+    made_hold = False
+    try:
+        os.makedirs(os.path.dirname(hold), exist_ok=True)
+        with open(hold, "w") as f:
+            f.write(f"{os.getpid()} {int(time.time())}")
+        made_hold = True
+    except OSError as e:
+        _log(f"amounts save: reconciler hold not written ({type(e).__name__}) — saving without it")
+    try:
+        r_before, c_before = _file_snapshot(rpath), _file_snapshot(path)
+        mirror_existed = os.path.exists(os.path.join(WORKSPACE, "manager", "amounts.ui.json"))
+        write_rollovers()   # one atomic write or none; its own refusals (CONTRACT_…) go out as they are
+        done = ["rollover"]
+        try:
+            with atomic_file.replacing(path) as f:  # atomic: the reconciler mtime-watches + json-loads this
+                json.dump(cfg, f, indent=2)
+            done.append("config")
+            write_mirror()
+        except Exception as e:
+            stuck, last = [], None
+            for what, p, before in (("config", path, c_before), ("rollover", rpath, r_before)):
+                if what not in done:
+                    continue
+                try:
+                    if _file_snapshot(p) == before:
+                        continue   # written back unchanged
+                    _file_restore(p, before)
+                except OSError as e2:
+                    _log(f"amounts save: {what} not rolled back ({type(e2).__name__}: {e2})")
+                    stuck.append(what)
+                    last = e2
+            if stuck:   # one alarm per save; only a config with no mirror beside it trades on its own
+                _settings_alarm("config" in stuck and not mirror_existed, "+".join(stuck), last)
+            _log(f"amounts save failed: {type(e).__name__}: {e}")
+            raise RuntimeError("SAVE_FAILED: 設定檔暫時寫不進去（檔案正被占用），這次什麼都沒改——"
+                               "請再存一次") from None
+    finally:
+        if made_hold:
+            try:
+                os.remove(hold)
+            except OSError:
+                pass
+
+
+def _prejoin_state_current(name, mtime, now):
+    """A Type A/C state.json written after its latest bar boundary (the bar wait_for_bar
+    expects, epoch-floored the same way) by the strategy.py on disk now: nothing newer to
+    compute. A Type B, an unreadable INTERVAL or strategy.py, or an older file: not current."""
+    import portfolio_reporter  # same runtime dir
+    td = portfolio_reporter._ac_interval(name)
+    if td is None:
+        return False
+    step = td.total_seconds()
+    try:
+        code = os.path.getmtime(os.path.join(WORKSPACE, "strategies", name, "strategy.py"))
+    except OSError:
+        return False
+    return mtime >= (now // step) * step and mtime >= code
+
+
+def _mirror_members():
+    """(valid, funded names) of the UI mirror, judged the way lib/portfolio._load_ui_mirror
+    judges it (runtime never imports the workspace lib): valid = the reconciler takes its
+    `amounts` over the config's; funded = names it trades there (amount > 0 — a $0 name holds
+    nothing, and setting its state aside closes nothing). Absent, corrupt or the wrong shape
+    is (False, set()) there and here; a file that cannot be opened refuses the save."""
+    try:
+        raw = atomic_file.load_json(os.path.join(WORKSPACE, "manager", "amounts.ui.json"), encoding="utf-8")
+    except FileNotFoundError:
+        return False, set()
+    except PermissionError as e:
+        raise RuntimeError("SAVE_FAILED: 設定檔暫時讀不到（檔案正被占用），這次什麼都沒改——"
+                           "請再存一次") from e
+    except (OSError, ValueError):
+        return False, set()
+    try:
+        amounts, exchanges = raw.get("amounts"), raw.get("exchanges")
+        if not isinstance(amounts, dict) or not isinstance(exchanges, dict):
+            return False, set()
+        amounts = {str(k): float(v) for k, v in amounts.items()}
+        if "contracts" in raw and not isinstance(raw.get("contracts"), dict):
+            return False, set()
+    except (AttributeError, TypeError, ValueError):
+        return False, set()
+    return True, {k for k, v in amounts.items() if v > 0}
+
+
+def _retire_prejoin_signals(joining):
+    """Outside `amounts` a strategy is not scheduled, so its state.json is whatever its last
+    run wrote — days old after an unpick, or an agent's one-off signal run. The save that adds
+    it back used to trade that position within one reconciler round, before any new signal
+    (audit B3: the 0.1.26 picker saves membership and amount together, so every re-add hit it).
+    Before the config write, a joining strategy whose state.json is not current moves it to
+    state.json.prejoin (no state = no target, lib/portfolio) and loses its wait_for_bar record,
+    so the scheduler computes the current bar within a minute. A current state keeps both: its
+    record either says this bar is done (the state is that run's) or lets the next tick run
+    anyway, and deleting it would recompute on data a member is not yet trading — on a TW daily
+    bar that closes after the epoch cut, an entry and its reversal minutes apart.
+    A state.json that cannot be read or moved refuses the save; nothing has been written yet."""
+    now = time.time()
+    for name in sorted(joining):
+        src = os.path.join(WORKSPACE, "strategies", name, "state.json")
+        try:
+            if _prejoin_state_current(name, os.path.getmtime(src), now):
+                continue
+            atomic_file.replace_retry(src, src + ".prejoin")
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            raise RuntimeError(
+                f"SAVE_FAILED: 「{name}」上一次的訊號檔暫時讀不到或移不開（檔案正被占用），"
+                "這次什麼都沒改——請再存一次") from e
+        try:
+            os.remove(os.path.join(WORKSPACE_STATE, "bar_wait", f"{name}.json"))
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            _log(f"prejoin: bar_wait record of {name} not removed ({type(e).__name__})")
+
+
+def _sinopac_trades():
+    """永豐 is a real TW futures route here: its futures gate open and bound through the connect
+    flow (sinopac_service.bound: the vault sentinels; the rule its worker starts by). The odd-lot
+    era left plain sinopac_* keys on some machines: they route but never trade (dormant), and their
+    saves must not be refused. Not venue_traits.dormant: its marker is written by the worker's first
+    start, after the connect flow's first save."""
+    if "futures" not in venue_traits.verified_modes(venue_traits.SINOPAC):
+        return False
+    try:
+        return sinopac_service.bound(WORKSPACE) is True
+    except Exception:
+        return False
+
+
+def _stale_backtest_refusal(name):
+    """STALE_BACKTEST: the strategy file is not the code of its last successful backtest. A refused backtest
+    (look-ahead, pinned END, settlement mask) leaves the previous stats.json in the picker; funding it would trade
+    the refused code. Compared against the versions index (a version is minted only by a successful backtest;
+    stats.json is rewritten by any 更新績效 of an unfunded member), read-only and without importing workspace
+    code (same reads as _refresh_plan / _file_is_version). Every venue, paper included. Not judged (fail-open):
+    never versioned, index unreadable, no stored hash to compare, Type B (no run(), no index). The comparison is
+    strategy_reporter.backtest_stale, the same one the report's stale_backtest list (the picker's mark) uses."""
+    import strategy_reporter
+    if not _strategy_has_interval(name) or not strategy_reporter.backtest_stale(name):
+        return None
+    return (f"STALE_BACKTEST: 「{name}」的程式在最後一次回測之後改過,要先回測成功才能自動下單"
+            "——到「選擇策略」取消勾選後再儲存,或請 agent 重跑回測")
+
+
+def _scoped_sum(allocations, name):
+    """The dollars `name` has on added accounts (`allocations` cells of a `<venue>__aN` id; bad = 0)."""
+    row = (allocations or {}).get(name) if isinstance(allocations, dict) else None
+    total = 0.0
+    for a, v in (row.items() if isinstance(row, dict) else ()):
+        if _SCOPED_ARG_RE.fullmatch(str(a)):
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                continue
+            total += f if f > 0 else 0.0
+    return total
+
+
+def _allocations_save(raw):
+    """`amounts {allocations}` → (amounts, exchanges, allocations | None) (spec §3.5). Every account named
+    must be bound here (NO_ACCOUNT otherwise). `amounts` = the original account's share (0 for a strategy
+    only other accounts trade, so it stays a member); `exchanges` = its venue, "" with no original
+    account. `allocations` is written only while an added account is bound: with one account left the
+    save is a one-account config, as before (the shape the pages send then too)."""
+    if not isinstance(raw, dict) or len(raw) > 200:
+        raise ValueError("allocations needs a {strategy: {account: dollars}} mapping")
+    rows = _account_rows()
+    bound = {a for a, r in rows.items() if r.get("bound")}
+    legacy = sorted(a for a in bound if not _SCOPED_ARG_RE.fullmatch(a))
+    if len(legacy) > 1:
+        raise ValueError("BAD_ROUTE: two exchanges are bound here as the original account "
+                         f"({', '.join(legacy)}) — remove one on the 自動下單 page first")
+    legacy = legacy[0] if legacy else None
+    amounts, exchanges, cells = {}, {}, {}
+    for name, row in raw.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+            raise ValueError("bad strategy name")
+        if not isinstance(row, dict) or len(row) > 32:
+            raise ValueError("allocations needs a {strategy: {account: dollars}} mapping")
+        clean_row = {}
+        for acct, v in row.items():
+            if acct not in bound:
+                raise ValueError(f"NO_ACCOUNT: {acct} is not an account on this machine")
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                raise ValueError("amounts must be numbers")
+            if isinstance(v, bool) or not (0 <= f < 1e12):
+                raise ValueError("amounts must be finite and >= 0")
+            clean_row[acct] = round(f, 2)
+        cells[name] = clean_row
+        amounts[name] = clean_row.get(legacy, 0.0) if legacy else 0.0
+        exchanges[name] = venue_traits.venue_of(legacy) if legacy else ""
+    keep = any(_SCOPED_ARG_RE.fullmatch(a) for a in bound)
+    return amounts, exchanges, (cells if keep else None)
 
 
 def _cmd_amounts(args):
@@ -3156,16 +5572,37 @@ def _cmd_amounts(args):
     the venue to even query/flatten the position it's supposed to zero out
     (bug hit 2026-08-14: pausing a strategy at amount=0 wiped `exchanges` and
     stranded the reconciler with no venue to reconcile against).
+
+    Several accounts (spec §3.5): `{"allocations": {strategy: {account: dollars}}}` instead — `amounts`
+    and `exchanges` are derived (_allocations_save: the original account's share and route, 0 / "" for
+    a strategy on other accounts only), every market rule runs once per (strategy, venue it trades on),
+    and funding is judged on the sum. The old `{"amounts"}` shape is refused there (UPDATE_APP).
+
+    `if_idle: true` (desktop auto-save after connecting, spec connect-autosave-2026-12-15 R1): with a
+    reconciler alive (_route_first_bind's test) the save is refused RECONCILER_ALIVE and writes nothing.
     """
-    amounts = args.get("amounts")
+    if_idle = args.get("if_idle", False)
+    if not isinstance(if_idle, bool):
+        raise ValueError("if_idle must be true or false")
+    alloc_in = args.get("allocations") if "allocations" in args else None
+    alloc_routes = allocations = None
+    if "allocations" in args:
+        amounts, alloc_routes, allocations = _allocations_save(alloc_in)
+    elif _multi_account():
+        raise ValueError(UPDATE_APP_REFUSAL)
+    else:
+        amounts = args.get("amounts")
+    if if_idle and not reconciler_absent():
+        raise ValueError("RECONCILER_ALIVE: 下單程式在跑,這次沒有自動儲存,什麼都沒改")
     # empty dict is legal: "the portfolio is empty" (every strategy unpicked)
     if not isinstance(amounts, dict):
         raise ValueError("amounts needs a {strategy: dollars} mapping")
-    prev_amounts = {}
+    prev_amounts, prev_alloc = {}, {}
     try:
-        with open(os.path.join(WORKSPACE, "manager", "portfolio_config.json")) as f:
-            a = json.load(f).get("amounts")
-            prev_amounts = a if isinstance(a, dict) else {}
+        _prev = atomic_file.load_json(os.path.join(WORKSPACE, "manager", "portfolio_config.json"))
+        a = _prev.get("amounts")
+        prev_amounts = a if isinstance(a, dict) else {}
+        prev_alloc = _prev.get("allocations") if isinstance(_prev.get("allocations"), dict) else {}
     except (OSError, ValueError, AttributeError):
         pass  # kickoff/guard detection only — the main read below fail-closes properly
     prev = set(prev_amounts)
@@ -3205,11 +5642,13 @@ def _cmd_amounts(args):
     # regardless — never lock a stock config out of its own save button — and
     # _strategy_is_portfolio fail-opens on anything ambiguous.
     newly_funded = set()  # unfunded→funded this save — the gate cleanup below reuses it
-    for k, amt in clean.items():
+    # funded = money on any account: the original one's `amounts` plus the added accounts' cells
+    totals = {k: v + _scoped_sum(allocations, k) for k, v in clean.items()}
+    for k, amt in totals.items():
         if amt <= 0:
             continue
         try:
-            was_funded = float(prev_amounts.get(k, 0)) > 0
+            was_funded = float(prev_amounts.get(k, 0)) + _scoped_sum(prev_alloc, k) > 0
         except (TypeError, ValueError):
             was_funded = False  # a garbage stored value is not a funded config
         if was_funded:
@@ -3220,13 +5659,27 @@ def _cmd_amounts(args):
                 f"請先更新 blave agent,或取消勾選這支策略後再儲存"
             )
         newly_funded.add(k)
+    # if_idle = the desktop/web auto-save after connecting (spec connect-autosave §2-4, audit S-W1): no
+    # confirm box. A strategy entering the portfolio here gets kicked off right away (the Popen below)
+    # and put on cron; a Type B places its own orders through lib/order_*, which never asks whether a
+    # reconciler is running. So an auto-save must not be the thing that starts one: refuse before any
+    # write, the app falls back to its ordinary save (with the box). Local mode already refused every
+    # Type B above (TYPE_B); this is the cloud host's guard.
+    if if_idle:
+        joining_b = sorted(k for k in (newly_funded | (set(clean) - prev)) if not _strategy_has_interval(k))
+        if joining_b:
+            raise ValueError(
+                f"TYPE_B_NEW: 「{joining_b[0]}」沒有合法的 INTERVAL(Type B),自動儲存不新增它——"
+                f"請按儲存,確認後再存")
 
     path = os.path.join(WORKSPACE, "manager", "portfolio_config.json")
     try:
-        with open(path) as f:
-            cfg = json.load(f)
+        cfg = atomic_file.load_json(path)
     except FileNotFoundError:
         cfg = _fresh_portfolio_config()  # fresh machine — first write creates the file
+    except PermissionError as e:
+        raise RuntimeError("SAVE_FAILED: 設定檔暫時讀不到（檔案正被占用），這次什麼都沒改——"
+                           "請再存一次") from e
     except (OSError, ValueError) as e:
         # fail-closed like _cmd_execution: unreadable can mean manager.py
         # mid-write — rebuilding from {} here would wipe keys this command
@@ -3237,51 +5690,107 @@ def _cmd_amounts(args):
     if not isinstance(cfg, dict):
         raise RuntimeError("portfolio config unreadable (not a dict) — try again")
     old_amounts = cfg.get("amounts") if isinstance(cfg.get("amounts"), dict) else {}
+    # 下單方式 is pinned off the membership BEFORE it changes (a config from
+    # before the global setting derives it from amounts), and the legacy map an
+    # older workspace lib reads is re-fanned so a new member trades the same style
+    cfg["execution_default"] = exec_style.settled_default(cfg)
+    cfg["execution"] = exec_style.fan_out(cfg["execution_default"], clean)
+    cfg["execution_fanned_from"] = exec_style.fanned_from(cfg["execution_default"])
+    # both from this fail-closed read, before `amounts` is replaced (after it, every save
+    # would read as configured and the MG-08 adoption save would hide its targets)
+    configured = isinstance(cfg.get("amounts"), dict)
+    # a member in either copy is not joining: the mirror is what the reconciler trades, the
+    # config what the scheduler runs — a save must not close what the user did not touch
+    joining = set(clean) - set(old_amounts)
+    if joining:
+        mirror_valid, mirror_funded = _mirror_members()
+        joining -= mirror_funded
+        # a valid mirror means a UI save has written `amounts` before: never the adoption save
+        configured = configured or mirror_valid
     cfg["amounts"] = clean
-    old = cfg.get("exchanges") or {}
-    # Only inherit venues that are STILL BOUND (keys in .env) — after 解除綁定
-    # +重連別家, the old routing would otherwise zombie back in (positions
-    # live on the account, not in this dict).
-    bound = set()
-    try:
-        with open(os.path.join(WORKSPACE, ".env")) as f:
-            # pair rule (_venue_cred_ids), same as everywhere else: a lone
-            # OPENAI_API_KEY must not get inferred as a venue and written
-            # into exchanges as a routing target
-            bound = {i.lower() for i in _venue_cred_ids(f.read().splitlines())}
-    except OSError:
-        pass
-    # P2-4: when the UI bind manifest exists, only UI-bound venues count as
-    # inheritable — keys an agent hand-wrote into .env don't route
-    # (lib/venue_wiring filters them), so inheriting one here would save a
-    # config that LOOKS deployed but never trades.
-    manifest = _ui_manifest_ids()
-    if manifest is not None:
-        bound &= manifest
-    old = {k: (v if v in bound else "") for k, v in old.items()}
-    venues = {v for v in old.values() if v}
-    default_venue = venues.pop() if len(venues) == 1 else ""
-    if not default_venue and len(bound) == 1:
-        # No routed member to inherit from (fresh portfolio, membership emptied,
-        # or old venue unbound): fall back to the machine's one bound exchange.
-        default_venue = next(iter(bound))
-    cfg["exchanges"] = {
-        n: (old.get(n) or default_venue) for n in clean
-    }
-    # 統一期貨 trades TW index futures only: a member routed there whose SYMBOL is
-    # anything else (BTCUSDT…) is refused at save time, by name, instead of
-    # blowing up in the reconciler's first round. Symbol unreadable = not
+    # routing inheritance (still-bound routes kept, the rest inherit one default) lives in
+    # save_routing so the report can show the pages the exact routes this save will write
+    # a hand-edited route that is not a venue id (list / dict): refuse, naming the strategy. Never let
+    # plan() read it as "no route" here — the strategy would inherit the default, a real-money venue
+    # the user never picked (稽核 v029-028bugs r3 P1-1); the mirror stays, the reconciler trades as before
+    bad = [k for k, v in (cfg.get("exchanges") or {}).items() if v is not None and not isinstance(v, str)] \
+        if isinstance(cfg.get("exchanges"), dict) and alloc_routes is None else []
+    if bad:
+        raise ValueError("BAD_ROUTE: " + "、".join(f"「{k}」" for k in sorted(map(str, bad)))
+                         + " 的交易所設定壞了(不是交易所代號),沒有儲存;請 agent 修好 manager/portfolio_config.json 的 exchanges")
+    if alloc_routes is not None:
+        cfg["exchanges"] = alloc_routes
+        if allocations is not None:
+            cfg["allocations"] = allocations
+        else:   # one account left: a one-account config again (lib/accounts.multi_account reads the key)
+            cfg.pop("allocations", None)
+    else:
+        bound = save_routing.bound_ids(WORKSPACE)
+        old, default_venue = save_routing.plan(cfg.get("exchanges") or {}, bound)
+        cfg["exchanges"] = {
+            n: (old.get(n) or default_venue) for n in clean
+        }
+    # (strategy, venue, dollars there): what every market rule below judges — one route per strategy on
+    # a machine with one account; on several, the original route and each added account's cell
+    routes = [(k, cfg["exchanges"].get(k), clean[k]) for k in clean] + [
+        (k, venue_traits.venue_of(a), v) for k in clean for a, v in sorted((allocations or {}).get(k, {}).items())
+        if _SCOPED_ARG_RE.fullmatch(a)]
+    # 統一 / 群益 / 永豐 trade TW index futures only (TXF / MXF / TMF): a member routed there whose
+    # SYMBOL is anything else (BTCUSDT…), or a portfolio (Type C, no symbol to judge), is
+    # refused at save time, by name, instead of blowing up in the reconciler's first round.
+    # 統一 and 永豐 say NOT_TXF (the pages already say it in a sentence); 群益 and the
+    # reverse direction — a TW futures / stock strategy routed to a crypto venue — are
+    # MARKET_VENUE. Paper takes any market (its own rules). Symbol / market unreadable = not
     # judged (same fail-open as the Type C check); the picker locks these too.
-    for k in clean:
-        if cfg["exchanges"].get(k) != venue_traits.PRESIDENT:
+    tw_brokers = {venue_traits.PRESIDENT: "統一期貨", venue_traits.CAPITAL: "群益期貨"}
+    if _sinopac_trades():
+        tw_brokers[venue_traits.SINOPAC] = "永豐期貨"
+    for k, venue, amt in routes:
+        if not venue or venue == "paper":
             continue
-        sym = _strategy_futures_symbol(k)
-        if sym and sym not in _TXF_ASSET_SPECS:
-            raise ValueError(
-                f"NOT_TXF: 「{k}」的標的是 {sym},統一期貨只能下台指期(TXF／MXF／TMF)"
-                "——請取消勾選後再儲存")
+        if venue in tw_brokers:
+            code = "MARKET_VENUE" if venue == venue_traits.CAPITAL else "NOT_TXF"
+            label = tw_brokers[venue]
+            if _strategy_is_portfolio(k):
+                raise ValueError(
+                    f"{code}: 「{k}」是投資組合(Type C)策略,{label}只能下台指期(TXF／MXF／TMF)單一合約"
+                    "——請取消勾選後再儲存")
+            sym = _strategy_futures_symbol(k)
+            if sym and sym not in _TXF_ASSET_SPECS:
+                raise ValueError(
+                    f"{code}: 「{k}」的標的是 {sym},{label}只能下台指期(TXF／MXF／TMF)"
+                    "——請取消勾選後再儲存")
+        elif venue_traits.get(venue_traits.venue_of(venue), "perp"):   # a crypto exchange
+            # amount 0 makes no reconcile row (lib skips it), so a parked TW member keeps its
+            # inherited route instead of failing the whole save; the TW broker branch above still refuses
+            if amt <= 0:
+                continue
+            market = _strategy_market_of(k)
+            if market in _TW_MARKETS:
+                raise ValueError(
+                    f"MARKET_VENUE: 「{k}」是{_TW_MARKETS[market]}策略,{venue} 是加密貨幣交易所、下不了"
+                    "——請改綁台灣期貨商,或取消勾選後再儲存")
+    pairs = list(dict.fromkeys((k, v) for k, v, _amt in routes))
+    reads = _SaveReads(lambda: _save_read_jobs(pairs, newly_funded), _VENUE_SYMBOL_BUDGET_S)
+    for k, venue in pairs:
+        why = _fx_refusal(k) or _us_signal_refusal(k, venue, reads)
+        if why:
+            raise ValueError(why)
+    for k in sorted(newly_funded):
+        why = _stale_backtest_refusal(k)
+        if why:
+            raise ValueError(why)
+    # only on unfunded→funded: a venue delisting a running member must not lock its config out of
+    # the save button (the tick's instrument_gate and backoff handle that one)
+    for k, venue in sorted((p for p in pairs if p[0] in newly_funded), key=lambda p: (p[0], str(p[1]))):
+        why = _venue_symbol_refusal(k, venue, reads)
+        if why:
+            raise ValueError(why)
+    prev_contracts = _saved_contracts(cfg)
+    contracts = _contracts_for_save(args, clean, prev_amounts, cfg)
     if not isinstance(cfg.get("asset_specs"), dict):
         cfg["asset_specs"] = {}
+    _prune_removed_specs(cfg["asset_specs"], clean, prev_contracts)
     # First-allocation TXF/MXF/TMF spec write (mirrors the frontend's own
     # handoff condition in workspace.html's save handler): previous amount
     # was 0/absent, this save makes it positive, and no spec is already
@@ -3293,10 +5802,10 @@ def _cmd_amounts(args):
     # and every order and margin check would be sized for the old one — any
     # funded save rewrites it (a manual margin edit on the right contract is
     # kept: only contract_value is compared).
-    for k, amt in clean.items():
+    for k, amt in totals.items():
         if amt <= 0:
             continue
-        sym = _strategy_futures_symbol(k)
+        sym = contracts.get(k) or _strategy_futures_symbol(k)  # the contract it trades
         spec = _TXF_ASSET_SPECS.get(sym) if sym else None
         if not spec:
             continue
@@ -3312,12 +5821,17 @@ def _cmd_amounts(args):
             prev_amt = 0.0
         if prev_amt <= 0:
             cfg["asset_specs"][k] = dict(spec)
+    if configured or not _traded_on_a_real_venue():
+        # the save that first writes `amounts` on a machine that has traded is the lib's
+        # adoption round: its strategies were running outside `amounts`, and hiding their
+        # targets then left the book empty and bought the held position again (MG-08)
+        _retire_prejoin_signals(joining)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    # 紅線 L2:UI 儲存=權威副本。鏡像先寫、config 後寫(P2-2)——reconciler
-    # mtime-watch 的是 config,這個順序讓它觸發的那一輪就讀到新權威值。
-    _write_ui_amounts_mirror(clean, cfg["exchanges"])
-    with atomic_file.replacing(path) as f:  # atomic: the reconciler mtime-watches + json-loads this
-        json.dump(cfg, f, indent=2)
+    cfg["contracts"] = contracts
+    _save_amounts_all_or_nothing(
+        path, cfg, lambda: _record_rollovers(prev_contracts, contracts, clean, prev_amounts),
+        lambda: _write_ui_amounts_mirror(clean, cfg["exchanges"], contracts=contracts, strict=True,
+                                         allocations=allocations))
     # signal_gate 殘留清理:resume_wait 寫下的 baseline 只有在「訊號變動」時由
     # lib/portfolio 的 lift 路徑清掉,但金額歸 0 / 取消勾選的策略在 aggregate
     # 提前 continue,永遠走不到那條路——之後重新 fund 會拿作廢的 baseline 誤
@@ -3331,20 +5845,23 @@ def _cmd_amounts(args):
     # the reconciler may lift an entry concurrently, so never write back a
     # copy that didn't change)。Best-effort:gate 是輔助狀態,清理失敗絕不能
     # 反過來讓 amounts 儲存 fail。
-    try:
-        gate_path = os.path.join(WORKSPACE_STATE, "signal_gate.json")
-        with open(gate_path, encoding="utf-8") as f:
-            gate = json.load(f)
-        if isinstance(gate, dict):
-            kept = {n: v for n, v in gate.items()
-                    if clean.get(n, 0) > 0 and n not in newly_funded}
-            if kept != gate:
-                with atomic_file.replacing(gate_path) as f:  # atomic, same convention as _cmd_resume_wait
-                    json.dump(kept, f, indent=2)
-    except FileNotFoundError:
-        pass  # no gate = nothing to clean
-    except (OSError, ValueError, TypeError) as e:
-        _log(f"signal_gate cleanup failed: {type(e).__name__}")
+    # each account's reconciler reads its own gate (spec §5.5): an added account's is cleaned on its cells
+    gates = [(os.path.join(WORKSPACE_STATE, "signal_gate.json"), clean)] + [
+        (_gate_path(a), {n: float(((allocations or {}).get(n) or {}).get(a) or 0) for n in clean})
+        for a in _account_halt_dirs() if _SCOPED_ARG_RE.fullmatch(a)]
+    for gate_path, share in gates:
+        try:
+            gate = atomic_file.load_json(gate_path, encoding="utf-8")
+            if isinstance(gate, dict):
+                kept = {n: v for n, v in gate.items()
+                        if share.get(n, 0) > 0 and n not in newly_funded}
+                if kept != gate:
+                    with atomic_file.replacing(gate_path) as f:  # atomic, same convention as _cmd_resume_wait
+                        json.dump(kept, f, indent=2)
+        except FileNotFoundError:
+            pass  # no gate = nothing to clean
+        except (OSError, ValueError, TypeError) as e:
+            _log(f"signal_gate cleanup failed: {type(e).__name__}")
     _sync_strategy_crons(set(clean))  # 選到就跑:picked = scheduled,不看金額
     # 勾好=在跑:新選入的立刻背景跑一次,不等下一個 cron 整點——訊號一分鐘
     # 內就新鮮,sidebar 的點跟著亮。detached + DEVNULL:跑多久、成敗都不能
@@ -3368,6 +5885,8 @@ def _cmd_amounts(args):
                 )
             except OSError as e:
                 _log(f"kickoff run failed for {n}: {type(e).__name__}")
+    if allocations is not None:
+        return {"amounts": len(clean), "allocations": allocations}
     return f"amounts={len(clean)}"
 
 
@@ -3385,73 +5904,99 @@ def _execution_engine_ready():
         return False
 
 
-def _cmd_execution(args):
-    """每策略下單方式 — the 下單設定 page's execution-style setting.
+def _exec_spec_strict(spec):
+    """One execution spec off the wire, canonical — ValueError when it is not one."""
+    if not isinstance(spec, dict):
+        raise ValueError("execution spec must be an object")
+    typ = spec.get("type")
+    if typ in ("market", "chase"):
+        return {"type": typ}
+    if typ == "twap":
+        dur = spec.get("duration_min")
+        # Mirror the machine-side consumer (lib/execute.py: int() + clamp to
+        # 1..1440) — an agent-hand-written config with 2000 or "30" must
+        # survive a client's re-save, not get silently dropped by a stricter
+        # gate here. bool is an int subclass — True would int() to 1.
+        if isinstance(dur, bool):
+            raise ValueError("twap duration_min must be a number")
+        try:
+            dur = int(dur)
+        except (TypeError, ValueError, OverflowError):  # Overflow: json Infinity
+            raise ValueError("twap duration_min must be a number")
+        return {"type": "twap", "duration_min": min(max(dur, 1), 1440)}
+    if typ == "custom":
+        module = spec.get("module")
+        if not isinstance(module, str) or not _EXEC_MODULE_RE.fullmatch(module):
+            raise ValueError("bad custom executor module name")
+        return {"type": "custom", "module": module}
+    raise ValueError("execution type must be market/twap/custom/chase")
 
-    Whole-map replace, like `amounts`: the web sends the complete non-market
-    list on every save, so an empty dict is legal ("everyone back to market")
-    and is written as {} rather than dropping the key — one shape, no
-    absent-vs-empty ambiguity downstream. Validation is all-or-nothing: one
-    bad spec rejects the whole payload, never a partial write. Whether a
-    custom module actually exists (manager/executors/<module>.py) is the
-    executor's problem at run time, not this write's.
+
+def _cmd_execution(args):
+    """下單方式 — one style for the whole portfolio.
+
+    `{"execution_default": spec}` is the setting. The older per-strategy
+    `{"execution": {strategy: spec}}` (web pages and agents from before the
+    global setting) is still accepted and turned into one spec by
+    exec_style.from_legacy_map; when both are sent (a current client talking
+    to either runtime) execution_default wins and the map is only validated.
+    Validation is all-or-nothing: one bad spec rejects the whole payload.
+    Writes `execution_default` plus the legacy map fanned out to every member
+    (exec_style.fan_out), so a workspace lib that still resolves per strategy
+    trades every order with the same style. Whether a custom module actually
+    exists (manager/executors/<module>.py) is the executor's problem at run
+    time, not this write's.
     """
+    has_default = "execution_default" in args
     execution = args.get("execution")
-    if not isinstance(execution, dict):
-        raise ValueError("execution needs a {strategy: spec} mapping")
-    if len(execution) > 200:
-        raise ValueError("too many execution entries")
-    clean = {}
-    for k, spec in execution.items():
-        # Same name rule as _cmd_amounts — these are strategy dir names, and
-        # the enqueue API passes args through unvalidated.
-        if not isinstance(k, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", k):
-            raise ValueError("bad strategy name")
-        if not isinstance(spec, dict):
-            raise ValueError("execution spec must be an object")
-        typ = spec.get("type")
-        if typ == "market":
-            clean[k] = {"type": "market"}
-        elif typ == "twap":
-            dur = spec.get("duration_min")
-            # Mirror the machine-side consumer (lib/execute.py: int() + clamp to
-            # 1..1440) — an agent-hand-written config with 2000 or "30" must
-            # survive the web's whole-map re-save, not get silently dropped by a
-            # stricter gate here. bool is an int subclass — True would int() to 1.
-            if isinstance(dur, bool):
-                raise ValueError("twap duration_min must be a number")
-            try:
-                dur = int(dur)
-            except (TypeError, ValueError, OverflowError):  # Overflow: json Infinity
-                raise ValueError("twap duration_min must be a number")
-            clean[k] = {"type": "twap", "duration_min": min(max(dur, 1), 1440)}
-        elif typ == "custom":
-            module = spec.get("module")
-            if not isinstance(module, str) or not _EXEC_MODULE_RE.fullmatch(module):
-                raise ValueError("bad custom executor module name")
-            clean[k] = {"type": "custom", "module": module}
-        elif typ == "chase":
-            clean[k] = {"type": "chase"}
-        else:
-            raise ValueError("execution type must be market/twap/custom/chase")
+    if not has_default and not isinstance(execution, dict):
+        raise ValueError("execution needs an execution_default spec")
+    legacy = None
+    if execution is not None:
+        if not isinstance(execution, dict):
+            raise ValueError("execution needs a {strategy: spec} mapping")
+        if len(execution) > 200:
+            raise ValueError("too many execution entries")
+        legacy = {}
+        for k, spec in execution.items():
+            # Same name rule as _cmd_amounts — these are strategy dir names, and
+            # the enqueue API passes args through unvalidated.
+            if not isinstance(k, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", k):
+                raise ValueError("bad strategy name")
+            legacy[k] = _exec_spec_strict(spec)
+    default = _exec_spec_strict(args["execution_default"]) if has_default else None
 
     path = os.path.join(WORKSPACE, "manager", "portfolio_config.json")
     try:
-        with open(path) as f:
-            cfg = json.load(f)
+        cfg = atomic_file.load_json(path)
     except FileNotFoundError:
         cfg = _fresh_portfolio_config()  # fresh machine — first write creates the file
     except (OSError, ValueError) as e:
         # fail-closed like _cmd_delete_strategy: manager.py writes this file
         # non-atomically, so unreadable can mean mid-write — falling back to {}
         # here would clobber amounts/exchanges, and this command owns only the
-        # `execution` key. A retry costs nothing.
+        # execution keys. A retry costs nothing.
         raise RuntimeError(
             f"portfolio config unreadable ({type(e).__name__}) — try again"
         )
     if not isinstance(cfg, dict):
         raise RuntimeError("portfolio config unreadable (not a dict) — try again")
-    cfg["execution"] = clean
+    # custom is set by the agent on the machine (references/lib.md), never from a
+    # page: a new one is refused; an older page re-sending the stored map as-is passes
+    stored = cfg.get("execution") if isinstance(cfg.get("execution"), dict) else {}
+    if (default or {}).get("type") == "custom" or any(
+            s["type"] == "custom" and s != exec_style._exec_spec_clean(stored.get(k))
+            for k, s in (legacy or {}).items()):
+        raise ValueError("custom execution styles are set by the agent, not from this command")
+    if default is None:
+        # fold a map edited outside the runtime in first (exec_style.settled_default),
+        # or an older page's as-is re-send would read it back as "unchanged" and wipe it
+        default = exec_style.from_legacy_map(
+            legacy, dict(cfg, execution_default=exec_style.settled_default(cfg)))
+    amounts = cfg.get("amounts") if isinstance(cfg.get("amounts"), dict) else {}
+    cfg["execution_default"] = default
+    cfg["execution"] = exec_style.fan_out(default, amounts)
+    cfg["execution_fanned_from"] = exec_style.fanned_from(default)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with atomic_file.replacing(path) as f:  # atomic: the reconciler mtime-watches + json-loads this
         json.dump(cfg, f, indent=2)
@@ -3459,8 +6004,7 @@ def _cmd_execution(args):
     # there ignores this config key entirely, so a non-market setting would
     # look saved yet trade as market, silently. The setting is still WRITTEN
     # (it activates the moment the workspace updates) — but the user gets told.
-    if any(s.get("type") != "market" for s in clean.values()) \
-            and not _execution_engine_ready():
+    if default.get("type") != "market" and not _execution_engine_ready():
         def _notice():
             from lib.notify import send_text
             send_text("此機器的執行引擎尚未更新,下單方式設定暫不會生效"
@@ -3469,10 +6013,11 @@ def _cmd_execution(args):
             _in_workspace(_notice)  # lib.notify resolves config relative to cwd
         except Exception as e:
             _log(f"engine-outdated notice failed: {type(e).__name__}")
-        return f"execution={len(clean)} engine_outdated"
-    return f"execution={len(clean)}"
+        return f"execution={default.get('type')} engine_outdated"
+    return f"execution={default.get('type')}"
 
 
+@_ctl_locked
 def _stop_reconciler():
     """True only when no reconciler daemon can still be watching the workspace
     (confirmed stopped, or provably never running). The full-unbind path gates
@@ -3583,20 +6128,16 @@ def _stop_reconciler():
     return ok
 
 
-def _cmd_credentials_remove(args):
-    """Unbind: drop exchange keys from the workspace .env.
-
-    The platform's own blave_* data-API credentials are never removed, no
-    matter what the caller lists — losing those takes the machine's market
-    data down with it.
-    """
+def _unbind_targets(args, cmd):
+    """(env names, casefolded names to drop, venue ids lowercased) of an unbind's `env` list —
+    credentials_remove and close_then_unbind read it the same way."""
     names = args.get("env")
     if (
         not isinstance(names, list)
         or not names
         or not all(isinstance(n, str) and n.replace("_", "").isalnum() for n in names)
     ):
-        raise ValueError("credentials_remove needs a list of env names")
+        raise ValueError(f"{cmd} needs a list of env names")
     # casefold like the write side: a MixedCase line (agent-hand-written
     # Gateio_Api_Key) must still match its unbind name
     drop = {n.casefold() for n in names if not n.upper().startswith("BLAVE_")}
@@ -3606,6 +6147,73 @@ def _cmd_credentials_remove(args):
         _own = set(_t.get("cred_env") or {})
         if _own & drop:
             drop |= _own
+    # DATA_* excluded: removing a data-source key is not an unbind — no venue
+    # to prune, and it must not halt trading. Judged on the ID (suffix off),
+    # the same thing _venue_cred_ids judges: the env NAME of a venue called
+    # "DATA" (DATA_API_KEY) starts with the prefix, its id does not.
+    dropped_ids = {
+        m[0].lower() for n in drop
+        if (m := _cred_match(n)) and m[1] == "API_KEY" and not _is_data_cred_id(m[0])
+    }
+    return names, drop, dropped_ids
+
+
+# lib/ctpro_route.ROUTE_PATH: which TW broker sends through CTPro (desktop; written by the runtime only)
+CTPRO_ROUTE_PATH = os.path.join(os.path.dirname(os.path.abspath(WORKSPACE)), "credentials", "ctpro_route.json")
+# lib/ctpro_route.STATE_PATH: what Blave last wrote per product — goes with the route
+CTPRO_SIGNAL_STATE_PATH = os.path.join(os.path.dirname(CTPRO_ROUTE_PATH), "ctpro_signal.json")
+
+
+def _drop_ctpro_route(venue_ids):
+    """Unbinding the broker CTPro sends for ends the route: binding it again starts with Blave sending,
+    never with a folder CTPro may still be watching. The unbind already waited for flat."""
+    try:
+        route = atomic_file.load_json(CTPRO_ROUTE_PATH)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        route = None   # broken: it refuses every TW broker's orders (fail closed) — a TW unbind is the way out
+    if route is None or not isinstance(route, dict):
+        if not any(venue_traits.has(venue_traits.venue_of(v), "hand_wired") for v in venue_ids):
+            return
+        os.replace(CTPRO_ROUTE_PATH, CTPRO_ROUTE_PATH + ".corrupt")
+        _log("ctpro route unreadable — set aside with the TW broker unbind")
+    elif route.get("venue") in venue_ids:
+        os.remove(CTPRO_ROUTE_PATH)
+        _log(f"ctpro route dropped with the {route.get('venue')} unbind")
+    else:
+        return
+    # a rebind to the same folder starts unrecorded: no old target is ever taken for Blave's
+    try:
+        os.remove(CTPRO_SIGNAL_STATE_PATH)
+    except FileNotFoundError:
+        pass
+
+
+@_ctl_locked  # its stop through the membership clear: no hang kill and no start in between
+def _cmd_credentials_remove(args):
+    """Unbind: drop exchange keys from the workspace .env.
+
+    The platform's own blave_* data-API credentials are never removed, no
+    matter what the caller lists — losing those takes the machine's market
+    data down with it.
+    args: {"env": [names], "clear_book"?: true} — the venue's book is emptied only
+    with clear_book (the page told the user; desktop ≥0.1.48 and the web send it).
+    """
+    if "account" in args:
+        if not _multi_account():
+            raise ValueError("NOT_MULTI_ACCOUNT: this machine has one exchange account — unbind it as before")
+        return _cmd_account_unbind(_account_arg(args.get("account")), args)
+    if _multi_account():
+        raise ValueError(UPDATE_APP_REFUSAL)
+    names, drop, dropped_ids = _unbind_targets(args, "credentials_remove")
+    marker = _read_unbind_marker()
+    if (marker and not marker.get("held") and not marker.get("unbinding")
+            and dropped_ids & set(marker.get("venues") or ())):
+        # a close_then_unbind is closing this venue: its flatten already holds the keys and keeps
+        # sending; pulling them now leaves exactly the half state that command exists to prevent.
+        # It unbinds on its own when flat, or stops (held) and this goes through then
+        raise RuntimeError("close_then_unbind is closing this venue's positions — unbind once it finishes")
 
     path = os.path.join(WORKSPACE, ".env")
     with _env_lock():
@@ -3616,6 +6224,11 @@ def _cmd_credentials_remove(args):
             return "credentials_remove=0"
         kept = [l for l in lines if l.split("=", 1)[0].strip().casefold() not in drop]
         removed = len(lines) - len(kept)
+        # only a venue whose keys were really here is unbound — a stale or repeated unbind empties no book.
+        # And only when the page asked (`clear_book: true`, Wei 2026-11-06): a page from before 0.1.48
+        # never told the user the positions stop being the bot's, so its unbind keeps the book
+        really = dropped_ids & {i.lower() for i in _venue_cred_ids(lines)}
+        unbound = really if args.get("clear_book") is True else set()
         # atomic — a torn .env would strand the machine keyless
         with atomic_file.replacing(path, perm=0o600, prepare=_env_acl) as f:
             f.write("\n".join(kept) + "\n")
@@ -3628,6 +6241,19 @@ def _cmd_credentials_remove(args):
         president_connect.drop_vault(names)
     except Exception as e:
         _log(f"president vault drop failed: {type(e).__name__}")
+    try:
+        capital_local.drop_local(names)
+    except Exception as e:
+        _log(f"capital local drop failed: {type(e).__name__}")
+    try:
+        sinopac_local.drop_local(names)
+        sinopac_service.drop(names, workspace=WORKSPACE)
+    except Exception as e:
+        _log(f"sinopac vault drop failed: {type(e).__name__}")
+    try:
+        _drop_ctpro_route(dropped_ids)
+    except Exception as e:
+        _log(f"ctpro route drop failed: {type(e).__name__}")
     # P1-2: unbind must shrink the bind manifest too, or an agent hand-writing
     # the SAME venue's keys back into .env after the unbind would still be in
     # the allowed list and route again without any UI bind.
@@ -3636,14 +6262,6 @@ def _cmd_credentials_remove(args):
     # Prune the unbound venues from account.json right away — the account
     # reader only rewrites it every 2 min, and until then the web would keep
     # showing a live-looking equity for an account that no longer has a key.
-    # DATA_* excluded: removing a data-source key is not an unbind — no venue
-    # to prune, and it must not halt trading. Judged on the ID (suffix off),
-    # the same thing _venue_cred_ids judges: the env NAME of a venue called
-    # "DATA" (DATA_API_KEY) starts with the prefix, its id does not.
-    dropped_ids = {
-        m[0].lower() for n in drop
-        if (m := _cred_match(n)) and m[1] == "API_KEY" and not _is_data_cred_id(m[0])
-    }
     if dropped_ids:
         apath = os.path.join(WORKSPACE, "manager", "account.json")
         try:
@@ -3670,71 +6288,84 @@ def _cmd_credentials_remove(args):
             # guard genuinely unavailable (pre-guard workspace) — auto-halt
             # still covers it, but say so instead of hiding it (audit H2)
             print(f"[credentials_remove] unbind-halt failed: {e}", file=sys.stderr)
-        # NO venue left → stop the signal-refresh schedules too (Wei
-        # 2026-08-05: halt keeps signals breathing, unbind kills them — an
-        # unbound machine updating targets reads as "still trading"). A rebind
-        # (_cmd_credentials) or the next amounts save re-syncs the crons, so
-        # resume costs nothing; partial unbind on a multi-venue machine keeps
+        # NO venue left → drop the Type B crontab lines too: a Type B script
+        # places its own orders, and one firing on a machine that can no longer
+        # trade only fails. A rebind (_cmd_credentials) or the next amounts
+        # save re-syncs them; partial unbind on a multi-venue machine keeps
         # them. "Venue left" is the pair rule — a lingering service key
-        # (OPENAI_API_KEY) must not read as still-bound and keep schedules
-        # firing on a machine that can no longer trade.
+        # (OPENAI_API_KEY) must not read as still-bound. Type A/C are not
+        # stopped here (Wei 2026-10-13, see _bound_venue): they only write
+        # state.json, and whatever stays picked keeps computing — unless the
+        # stop below cannot be confirmed (_signals_frozen).
         if not _venue_cred_ids(kept):
-            _sync_strategy_crons(set())  # Type B crontab; Type A/C stops via
-            # _bound_venue() in _run_scheduler_cycle reading this same .env —
-            # no separate action needed there, see that function's docstring.
-            # …and zero the 下單設定 itself (Wei 2026-08-06): users don't
-            # bounce between venues, and members lingering with no venue bound
-            # block 刪除策略 and friends — a rebind starts from a clean sheet.
-            # STOP THE DAEMON FIRST, THEN CLEAR — the halt above is NOT a
-            # defense here. state/HALT only blocks is_entry legs
-            # (lib/portfolio.py), never reduce legs; clearing membership zeroes
-            # every target, so a live daemon's next mtime-triggered reconcile
-            # (≤5s) would market-flatten every actual position as "reduce".
-            # Nor does deleting the keys save sinopac/capital: their order
-            # libs are module singletons with a cached login session
-            # (lib/order_sinopac.py _get_api) that keeps reading positions
-            # after .env is wiped — only auto-wired venues re-read env per
-            # call and fail closed. With no venue bound there is nothing to
-            # reconcile, so a stopped daemon is the right state; after a
-            # rebind the user's 啟動下單 press restarts it
-            # (_cmd_restart_reconciler), same as every resume. If the stop
-            # cannot be confirmed, keep the membership — a stale-but-consistent
-            # config is the safe direction — and still let the unbind succeed.
-            # What's cleared is membership (amounts/exchanges emptied, legacy
-            # weights dropped) plus asset_specs — a rebind re-derives the TXF
-            # ones on the first allocation, and specs for members that no
-            # longer exist are only something to trip on later. The rest of
-            # the config survives. Partial unbind on a multi-venue machine
-            # keeps daemon and portfolio as-is.
+            _sync_strategy_crons(set())
+            # …and unroute the 下單設定 (Wei 2026-10-14; it used to be emptied, 08-06):
+            # members, amounts, contracts and specs stay — a rebind keeps the user's
+            # portfolio, and members with no venue keep computing signals (選著的照算,
+            # 10-13) — only `exchanges` goes blank, so nothing is routed anywhere. A
+            # rebind does not route them either: the next 下單設定 save does
+            # (_cmd_amounts inherits the one bound venue), and trading resumes only on
+            # the user's 啟動下單 press (the stop below + _mark_reconciler_stopped).
+            # STOP THE DAEMON FIRST, THEN UNROUTE — the halt above is NOT a defense
+            # here. On a lib before the 0.1.27 freeze state/HALT only blocks is_entry
+            # legs (lib/portfolio.py), never reduce legs; an unrouted member drops out of the targets, so a live
+            # daemon's next mtime-triggered reconcile (≤5s) would market-flatten
+            # every actual position as "reduce". Nor does deleting the keys save
+            # capital/sinopac: their workers hold a logged-in session (群益 SKCOM,
+            # lib/sinopac_worker.py) that keeps reading
+            # positions after .env is wiped. If the stop cannot be confirmed, keep
+            # the routing — a stale-but-consistent config is the safe direction —
+            # and still let the unbind succeed. Partial unbind on a multi-venue
+            # machine keeps daemon and portfolio as-is.
             if _stop_reconciler():
                 _mark_reconciler_stopped()
-                _park_account_state(_account_identity(lines))
-                # mirror first, config second (P2-2 write order) — and if the
-                # config write below then fails, a {}/{} mirror over a stale
-                # config fails in the SAFE direction (nothing funded).
-                _write_ui_amounts_mirror({}, {}, only_if_present=True)
+                # the books go after the stop: a last round's fill can no longer land on the emptied book
+                if _reset_unbound_books(unbound):
+                    _drop_account_state(unbound, whole=True)
+                elif really:  # a stale unbind (keys already gone) has nothing to park
+                    _park_account_state(_account_identity(lines))
+                # mirror first, config second (P2-2 write order); the mirror is
+                # sourced from itself, never from the config (P1-3)
+                mpath = os.path.join(WORKSPACE, "manager", "amounts.ui.json")
+                try:
+                    mirror = atomic_file.load_json(mpath)
+                except FileNotFoundError:
+                    mirror = None
+                except (OSError, ValueError) as e:
+                    mirror = None
+                    _log(f"ui mirror unroute skipped: {type(e).__name__}: {e}")
+                if isinstance(mirror, dict) and isinstance(mirror.get("exchanges"), dict):
+                    _write_ui_amounts_mirror(mirror.get("amounts"),
+                                             {k: "" for k in mirror["exchanges"]},
+                                             contracts=mirror.get("contracts"))
                 cpath = os.path.join(WORKSPACE, "manager", "portfolio_config.json")
                 try:
-                    with open(cpath) as f:
-                        cfg = json.load(f)
-                    if isinstance(cfg, dict):
-                        cfg["amounts"] = {}
-                        cfg["exchanges"] = {}
-                        cfg["asset_specs"] = {}
-                        cfg.pop("weights", None)
+                    cfg = atomic_file.load_json(cpath)
+                    if isinstance(cfg, dict) and isinstance(cfg.get("exchanges"), dict):
+                        cfg["exchanges"] = {k: "" for k in cfg["exchanges"]}
                         # atomic: the reconciler mtime-watches + json-loads this
                         with atomic_file.replacing(cpath) as f:
                             json.dump(cfg, f, indent=2)
                 except FileNotFoundError:
-                    pass  # no portfolio was ever written — nothing to clear
+                    pass  # no portfolio was ever written — nothing to unroute
                 except (OSError, ValueError) as e:
-                    _log(f"membership clear failed: {type(e).__name__}: {e}")
-                # The book is kept per venue, so it survives the unbind: binding the
-                # SAME exchange account back finds the bot's own positions still its
-                # own; a DIFFERENT account resets that venue's book the first time
-                # the workspace lib reads its id (lib.portfolio.book_account_check).
+                    _log(f"membership unroute failed: {type(e).__name__}: {e}")
             else:
                 _log("reconciler not confirmed stopped — membership kept")
+                # emptied all the same: HALT blocks every entry leg on any lib, and an
+                # empty book has no reduce leg — the old book is the one that could sell
+                if _reset_unbound_books(unbound):
+                    _drop_account_state(unbound, whole=True)
+        # An unbound venue's book is emptied (Wei 2026-11-06): what stays on the
+        # account is the user's, also when the same account is bound back. A lib
+        # without reset_venue_book keeps it (and a full unbind parks the snapshot).
+        elif _reset_unbound_books(unbound):
+            _drop_account_state(unbound, whole=False)
+
+    # 「自己處理並解除」 after a held close_then_unbind (or the unbind that request was waiting
+    # for): nothing is left to wait on for these venues
+    if marker and dropped_ids & set(marker.get("venues") or ()):
+        _drop_unbind_marker()
 
     return f"credentials_remove={removed}"  # count only — never the names' values
 
@@ -3749,8 +6380,7 @@ def _purge_deployment_registry(entries):
     the "reconciler" daemon entry too (same alert, same fix)."""
     path = os.path.join(WORKSPACE, "state", "deployments.json")
     try:
-        with open(path) as f:
-            deps = json.load(f)
+        deps = atomic_file.load_json(path)
     except (OSError, ValueError):
         return
     if not isinstance(deps, dict):
@@ -3830,6 +6460,31 @@ def _purge_strategy_schedules(entries):
         _log(f"schedule purge failed: {type(e).__name__}: {e}")
 
 
+def _prune_unrouted_member(name):
+    """Drop `name` from the 下單設定 (mirror, then config): amounts, exchanges, contracts,
+    asset_specs, legacy weights, the execution map. Only for a member routed nowhere on an unbound machine
+    (_cmd_delete_strategy). Raises on a write failure — the files are not deleted then."""
+    mpath = os.path.join(WORKSPACE, "manager", "amounts.ui.json")
+    try:
+        mirror = atomic_file.load_json(mpath)
+    except FileNotFoundError:
+        mirror = None
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"ui mirror unreadable ({type(e).__name__}) — try again")
+    if isinstance(mirror, dict):
+        def _drop(d):
+            return {k: v for k, v in d.items() if k != name} if isinstance(d, dict) else d
+        _write_ui_amounts_mirror(_drop(mirror.get("amounts")), _drop(mirror.get("exchanges")),
+                                 contracts=_drop(mirror.get("contracts")) if "contracts" in mirror else None)
+    cpath = os.path.join(WORKSPACE, "manager", "portfolio_config.json")
+    cfg = atomic_file.load_json(cpath)
+    for key in ("amounts", "exchanges", "contracts", "asset_specs", "weights", "execution"):
+        if isinstance(cfg.get(key), dict):
+            cfg[key].pop(name, None)
+    with atomic_file.replacing(cpath) as f:
+        json.dump(cfg, f, indent=2)
+
+
 def _cmd_delete_strategy(args):
     """Remove a strategy's files from the workspace — the strategy list's 刪除
     button. Pure file removal, no judgment, hence a command and not a chat turn.
@@ -3850,8 +6505,7 @@ def _cmd_delete_strategy(args):
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
         raise ValueError("bad strategy name")
     try:
-        with open(os.path.join(WORKSPACE, "manager", "portfolio_config.json")) as f:
-            cfg = json.load(f)
+        cfg = atomic_file.load_json(os.path.join(WORKSPACE, "manager", "portfolio_config.json"))
     except FileNotFoundError:
         cfg = {}  # fresh machine — no portfolio was ever written, nothing to guard
     except (OSError, ValueError) as e:
@@ -3876,9 +6530,33 @@ def _cmd_delete_strategy(args):
         if isinstance(val, dict):
             members |= set(val)
     if name in members:
-        raise RuntimeError(
-            "strategy is in the 下單設定 portfolio — remove it there first"
-        )
+        # Unbound machine (no venue in .env) and this member routed nowhere: no money
+        # rides on the name — an unbind keeps the portfolio (Wei 10-14), and refusing
+        # here would leave the user unable to delete anything until they rebind. The
+        # member is pruned with the files (mirror first, config second).
+        try:
+            with open(os.path.join(WORKSPACE, ".env")) as f:
+                bound = _venue_cred_ids(f.read().splitlines())
+        except FileNotFoundError:
+            bound = set()
+        except OSError:
+            bound = {"?"}   # unreadable: cannot tell, keep refusing
+        routed = (cfg.get("exchanges") or {}).get(name) if isinstance(cfg.get("exchanges"), dict) else None
+        try:  # the UI mirror is what the reconciler routes by when it exists
+            mex = atomic_file.load_json(
+                os.path.join(WORKSPACE, "manager", "amounts.ui.json")).get("exchanges")
+            routed = routed or (mex.get(name) if isinstance(mex, dict) else None)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, AttributeError):
+            routed = routed or "?"
+        if bound or routed:
+            raise RuntimeError(
+                "strategy is in the 下單設定 portfolio — remove it there first"
+            )
+        prune_member = True
+    else:
+        prune_member = False
 
     import strategy_reporter  # same runtime dir; resolves consts the way scan() does
 
@@ -3923,8 +6601,16 @@ def _cmd_delete_strategy(args):
         raise RuntimeError("a version restore of this machine is in progress — try again")
     try:
         _kill_rerun(name)
+        _kill_transfer(name)
     finally:
         _RESTORE_LOCK.release()
+    # same for an automatic re-backtest of it (killed within one poll; it never restarts while gone)
+    with _AUTO_BT_MU:
+        _AUTO_BT_GONE[name] = time.monotonic()
+        _AUTO_BT_FRONT[:] = [n for n in _AUTO_BT_FRONT if n != name]
+    _auto_bt_wait_stopped(AUTO_BT_SWEEP_WAIT_S, name)
+    if prune_member:   # last refusal passed: the membership goes with the files
+        _prune_unrouted_member(name)
     entries = set()
     for p in doomed:
         base = os.path.basename(p)
@@ -4032,11 +6718,7 @@ def _register_reconciler_deployment(start_type_ok=None):
     value alone rather than erasing a real prior result with "unknown"."""
     dep_path = os.path.join(WORKSPACE, "state", "deployments.json")
     try:
-        try:
-            with open(dep_path) as f:
-                deps = json.load(f)
-        except (OSError, ValueError):
-            deps = {}
+        deps = atomic_file.load_json_for_update(dep_path)
         entry = deps.setdefault("reconciler", {
             "type": "daemon", "expect_every_minutes": 5,
             "registered_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()),
@@ -4051,7 +6733,7 @@ def _register_reconciler_deployment(start_type_ok=None):
         # strategy's health registration with it
         with atomic_file.replacing(dep_path) as f:
             json.dump(deps, f, indent=2)
-    except OSError as e:
+    except OSError as e:  # still locked: left as it is, not replaced by this entry alone
         _log(f"deployments.json registration failed: {e}")
 
 
@@ -4075,9 +6757,27 @@ def _cmd_restart_reconciler(args):
     return _restart_reconciler(args)
 
 
+@_ctl_locked
 def _restart_reconciler(args):
     """Start the order daemon through its watchdog wrapper, never directly —
-    the wrapper restarts on crash and alerts on each exit (references/manager.md)."""
+    the wrapper restarts on crash and alerts on each exit (references/manager.md).
+    Not with no venue bound: there is nothing to reconcile against, and an idle
+    daemon's fresh heartbeat would freeze the signals (_signals_frozen).
+    An unreadable .env raises: on resume HALT is already lifted, and a success
+    ack with nothing running would leave the page claiming trading is on."""
+    if not _bound_venue():
+        try:
+            open(os.path.join(WORKSPACE, ".env")).close()
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            raise RuntimeError(f"could not read .env ({type(e).__name__}) — reconciler "
+                               f"not started; try again") from None
+        _log("reconciler start skipped — no venue bound")
+        return "no venue bound — reconciler not started"
+    block = _contracts_start_block() or _routing_block()
+    if block:
+        raise RuntimeError(block)
     if _local_mode():
         if _LOCAL_HOST is None:
             raise RuntimeError("the local daemon is not running")
@@ -4086,9 +6786,8 @@ def _restart_reconciler(args):
         return "reconciler restarted"
     if platform.system() == "Windows":
         try:
-            with open(os.path.join(WORKSPACE, "manager",
-                                   "portfolio_config.json")) as f:
-                routed = set((json.load(f).get("exchanges") or {}).values())
+            cfg = atomic_file.load_json(os.path.join(WORKSPACE, "manager", "portfolio_config.json"))
+            routed = set((cfg.get("exchanges") or {}).values())
         except (OSError, ValueError):
             routed = set()
         # Resolved once, up front, so the Administrator-identity fix applies
@@ -4097,7 +6796,7 @@ def _restart_reconciler(args):
         # through this machine), which is plausibly the more common path and
         # was silently skipped by an earlier version of this function.
         admin_pw = (_capital_admin_password()
-                    if any(venue_traits.has(v, "windows_identity") for v in routed) else None)
+                    if any(venue_traits.has(venue_traits.venue_of(v), "windows_identity") for v in routed) else None)
 
         # Self-bootstrap: a machine where the agent never set up auto-trading
         # has no service yet — install it here (references/manager.md
@@ -4296,8 +6995,19 @@ def _flatten_already_running():
     running either way, which is what the user asked for.
 
     Unreadable / no lock primitive → False: never let this probe be the reason
-    a panic close isn't launched."""
-    path = os.path.join(WORKSPACE, "state", "flatten.lock")
+    a panic close isn't launched.
+
+    The probe takes the lock for an instant (flock here; on Windows msvcrt.locking): a flatten starting in that
+    same instant sees it held, exits as already-running and closes nothing — why flatten_running() never probes.
+    ctpro_local._flattening() still calls this, twice per start/back press (a window of microseconds), because it
+    is the only way to see a flatten.py an agent ran by hand, which flatten_running() cannot see (audit
+    ctpro-e-full round 5 S20)."""
+    return _lock_held(os.path.join(WORKSPACE, "state", "flatten.lock")) \
+        or _lock_held(os.path.join(WORKSPACE_STATE, "flatten_all.lock"))
+
+
+def _lock_held(path):
+    """Another process holds this flatten lock file now (False when it does not exist or cannot be told)."""
     if not os.path.isfile(path):
         return False
     try:
@@ -4322,6 +7032,88 @@ def _flatten_already_running():
         return False
     finally:
         fh.close()
+
+
+# Every local-mode flatten launched, for flatten_running: this process's Popens, and their pids
+# appended to state/flatten_pids (one per line) so a restarted daemon still sees them. A list, not
+# one slot: a double press can start two before either takes flatten.lock (the loser exits at once).
+_FLATTEN_PROCS = []
+_FLATTEN_LOCK = threading.Lock()
+_FLATTEN_PIDS_MAX = 8   # flatten_running reads only the newest this many
+_FLATTEN_CHECK_BUDGET_S = 10   # all lookups of one flatten_running, inside _status_lock
+_FLATTEN_PIDS_STALE_S = 6 * 3600   # list untouched this long → dropped whole
+
+
+def _flatten_pids_path():
+    return os.path.join(WORKSPACE_STATE, "flatten_pids")
+
+
+def _record_flatten(proc):
+    with _FLATTEN_LOCK:
+        _FLATTEN_PROCS.append(proc)
+        try:
+            atomic_file.append_line(_flatten_pids_path(), f"{proc.pid}\n")
+        except OSError as e:   # only a restarted daemon loses sight of it; the flatten itself runs
+            _log(f"close_all: flatten pid not recorded: {type(e).__name__}")
+
+
+def flatten_running():
+    """Is a close-all flatten running right now? For the desktop status file (daemon.flattening:
+    the 06:00 scheduled update waits it out). Never touches state/flatten.lock — taking it, even
+    for a moment every few seconds, would make a flatten starting in that instant exit as
+    already-running and close nothing; on Windows flatten.py's msvcrt lock also fails a plain read.
+    This process's Popens first (poll, no subprocess); then the recorded pids, identity-checked on
+    the command line like _mgmt_pid_alive (a reused pid is not a flatten). Dead pids are pruned,
+    so the list empties once every flatten is gone. A flatten not launched by a daemon (an agent
+    running manager/flatten.py by hand) is not seen."""
+    with _FLATTEN_LOCK:
+        _FLATTEN_PROCS[:] = [p for p in _FLATTEN_PROCS if p.poll() is None]
+        if _FLATTEN_PROCS:
+            return True
+    path = _flatten_pids_path()
+    try:
+        if time.time() - os.path.getmtime(path) > _FLATTEN_PIDS_STALE_S:
+            # no flatten runs this long: whatever is listed is long gone, and checking it costs a
+            # ps / powershell per pid every status write
+            with _FLATTEN_LOCK:
+                if time.time() - os.path.getmtime(path) > _FLATTEN_PIDS_STALE_S:
+                    os.remove(path)
+            return False
+        raw = atomic_file.read_bytes(path).decode("ascii", errors="replace")
+    except OSError:
+        return False
+    # only the newest few: state/ is agent-writable, and each check below is a ps / powershell
+    # inside _status_lock — a padded list must not stall the heartbeat
+    tail = raw.split()[-_FLATTEN_PIDS_MAX:]
+    pids = {int(x) for x in tail if x.isdigit() and int(x) > 1}
+    # outside the lock: on Windows each check is a powershell, and _record_flatten (the close_all
+    # ack path) must not wait behind it. A lookup that failed (None) is neither: kept for next time,
+    # not counted — pruning it would lose a live flatten for good
+    deadline = time.monotonic() + _FLATTEN_CHECK_BUDGET_S
+    cmds = {}
+    for pid in sorted(pids):   # past the budget the rest count as not looked up: kept, not counted
+        cmds[pid] = _pid_cmdline_or_none(pid) if time.monotonic() < deadline else None
+    alive = {pid for pid, c in cmds.items() if c is not None and "manager/flatten.py" in c.replace("\\", "/")}
+    dead = {pid for pid, c in cmds.items() if c is not None and pid not in alive}
+    if dead or len(tail) < len(raw.split()) or not raw.endswith("\n"):
+        with _FLATTEN_LOCK:   # re-read: a pid appended meanwhile is kept
+            try:
+                cur = atomic_file.read_bytes(path).decode("ascii", errors="replace").split()
+                keep = [x for x in cur[-_FLATTEN_PIDS_MAX:] if x.isdigit() and int(x) > 1 and int(x) not in dead]
+                if keep:
+                    with atomic_file.replacing(path) as f:
+                        f.write("".join(f"{x}\n" for x in keep))
+                else:
+                    os.remove(path)
+            except OSError:
+                pass   # pruned next time
+    return bool(alive)
+
+
+def optimize_running():
+    """manage_optimize holds _OPT_LOCK from validation until its Deferred cleanup — the status
+    file's daemon.optimizing. Dies with this process; the shell only trusts a fresh heartbeat."""
+    return _OPT_LOCK.locked()
 
 
 def _capital_only_unflattenable():
@@ -4385,17 +7177,41 @@ def _record_manual_close_row(symbols):
     from datetime import datetime
     path = os.path.join(WORKSPACE, "manager", "order_errors.json")
     try:
-        with open(path) as f:
-            rows = json.load(f)
-        if not isinstance(rows, list):
-            rows = []
-    except (OSError, ValueError):
+        rows = atomic_file.load_json(path)
+    except FileNotFoundError:
         rows = []
-    rows.append({"kind": "manual_close_required", "symbols": symbols, "reason": "identity",
-                 "ts": datetime.utcnow().isoformat(), "symbol": "*", "exchange": venue_traits.CAPITAL,
-                 "error": "close-all: 群益部位未平倉(此身分無法登入群益 API),請在群益下單軟體手動平倉"})
+    except ValueError:
+        rows = None
+    # = lib/portfolio._order_errors_for_update: an OSError (still locked) raises to the caller;
+    # not JSON / not a list is set aside as .corrupt, not written over
+    if not isinstance(rows, list):
+        atomic_file.replace_retry(path, path + ".corrupt")
+        rows = []
+    row = {"kind": "manual_close_required", "symbols": symbols, "reason": "identity",
+           "ts": datetime.utcnow().isoformat(), "symbol": "*", "exchange": venue_traits.CAPITAL,
+           "error": "close-all: 群益部位未平倉(此身分無法登入群益 API),請在群益下單軟體手動平倉"}
+    rows.append(row)
+    # the workspace's two budgets, so rejection rows never cost a parked or close-all row its place.
+    # Looked up on the module as it is on disk now (_ws_portfolio re-reads a lib/portfolio.py an
+    # update replaced under this process), at call time.
+    def _keep_fn():
+        import importlib
+        mod = _ws_portfolio()
+        fn = getattr(mod, "_keep_order_error_rows", None)
+        if fn is None:   # imported before an update without _ws_portfolio seeing it: read the file once more
+            fn = getattr(importlib.reload(mod), "_keep_order_error_rows", None)
+        return fn
+
+    try:
+        keep = _in_workspace(_keep_fn)
+    except Exception:
+        keep = None
+    try:
+        rows = keep(rows, row) if keep else rows[-5:]   # a workspace from before them keeps its newest 5
+    except Exception:
+        rows = rows[-5:]
     with atomic_file.replacing(path) as f:  # rows came from a file the agent can write
-        json.dump(rows[-5:], f, indent=2)
+        json.dump(rows, f, indent=2)
 
 
 def _cmd_close_all(args):
@@ -4424,10 +7240,31 @@ def _cmd_close_all(args):
     flatten gets a one-time close-only pass (lib/guard.claim_close_all_pass) and
     every state above carries a `restart_stopped:` prefix instead of the halt —
     e.g. `close_all=restart_stopped:started`."""
+    if "account" in args:
+        acct = _account_arg(args.get("account"))
+        multi = _multi_account_or_none()
+        if multi is None:
+            # cannot tell whose it is: never a failed stop, never a close of the wrong account — paused whole
+            if os.path.exists(os.path.join(WORKSPACE_STATE, "HALT")):
+                _mark_halt_press(already_halted=True)   # paused already: kept as written (as _close_all)
+            else:
+                from lib.guard import trip_halt
+                trip_halt(f"close {acct}: .env unreadable — the whole machine is paused, nothing closed", "web")
+            return "close_all=halted_only"
+        if multi:
+            return _close_account(acct, "close_all")
+        _only_account(acct)   # one account here: it is the machine's close — only for that account's id
+    return _close_all("close_all")
+
+
+def _close_all(label, argv=(), out=None):
+    """_cmd_close_all's body; close_then_unbind runs the same path with its own ack label and
+    flatten.py arguments (--venues / --request-id). `out` gets this press's close_id and whether
+    it wrote the HALT itself (halted_here) — the only proof the unbind may lift it later."""
     from lib.guard import trip_halt
 
     restart = os.path.exists(RESTART_STOP_PATH)
-    prefix = "close_all=restart_stopped:" if restart else "close_all="
+    prefix = f"{label}=restart_stopped:" if restart else f"{label}="
     flatten_path = os.path.join(WORKSPACE, "manager", "flatten.py")
     try:
         with open(flatten_path, encoding="utf-8") as f:
@@ -4439,8 +7276,86 @@ def _cmd_close_all(args):
     # Anything else — an old reconciler that only honours HALT, an old flatten —
     # trips it synchronously as before, or the old reconciler re-opens what the
     # flatten closes.
+    halted_here = False
+    # this press's id: on the HALT it rewrites and in the flatten's last_flatten.json, so a page
+    # pairs the two without a time window; already_halted = pressed while already paused, so a
+    # page does not read this press as a new pause nor pair the HALT's close_id with it
+    close_id = f"ca{int(time.time() * 1000)}"
+    already_halted = os.path.exists(os.path.join(WORKSPACE_STATE, "HALT"))
+    if out is not None:
+        out.update(close_id=close_id, halted_here=False)
     if not (restart and claims_pass and _reconciler_gated()):
-        trip_halt("close all positions", "web")
+        if already_halted:
+            # paused already (an automatic pause included): the HALT is kept as written — its
+            # reason, source, ts, mismatch / unexplained stay on the page — only this press is added
+            _mark_halt_press(close_id=close_id, already_halted=True)
+        else:
+            trip_halt("close all positions", "web")
+            halted_here = True
+            if out is not None:
+                out["halted_here"] = True
+            # closing flipped once a flatten is known to be running
+            _mark_halt_closing(False, close_id=close_id, already_halted=False)
+    result = None
+    try:
+        result = _close_all_launch(prefix, restart, claims_pass, flatten_path,
+                                   tuple(argv) + ("--close-id", close_id))
+        return result
+    finally:
+        if (halted_here or already_halted) and _CLOSE_ALL_CLOSING_RE.search(result or ""):
+            # a pause another close-all wrote ("close all positions") now closes; any other pause's
+            # HALT is left as it is (_mark_halt_closing touches only that reason)
+            _mark_halt_closing(True)
+        if (result or "").endswith("already_running"):
+            # this press launched nothing: the HALT names the flatten that is running, so the page's
+            # close_id pairing waits for that one (its last_flatten.json is written at its start)
+            running = (_read_last_flatten() or {}).get("close_id")
+            if isinstance(running, str) and running:
+                _mark_halt_press(close_id=running)
+
+
+def _mark_halt_press(**fields):
+    """Add this close_all press's fields (close_id / already_halted) to the HALT on, nothing else
+    rewritten. Never creates a HALT; best effort, as _mark_halt_closing."""
+    path = os.path.join(WORKSPACE_STATE, "HALT")
+    try:
+        info = atomic_file.load_json(path)
+        if not isinstance(info, dict) or all(info.get(k) == v for k, v in fields.items()):
+            return
+        info.update(fields)
+        if os.path.exists(path):  # a resume in between removed it: never re-create the HALT
+            with atomic_file.replacing(path) as f:
+                json.dump(info, f)
+    except (OSError, ValueError) as e:
+        _log(f"close_all: HALT press mark failed: {type(e).__name__}: {e}")
+
+
+# close_all acks that mean a flatten is working (the shell's daemon.closeAllStarted reads the same)
+_CLOSE_ALL_CLOSING_RE = re.compile(r"=(?:restart_stopped:)?(?:started|already_running)$")
+
+
+def _mark_halt_closing(closing, **extra):
+    """Record on the close-all HALT whether positions are actually being closed —
+    the pages word the pause row from it ("closing positions" vs only paused); the
+    reason alone is written before the listener knows (halted_only / capital_manual
+    never close). `extra`: the press's close_id / already_halted. Best effort: the HALT
+    itself is what stops trading, never risked here."""
+    path = os.path.join(WORKSPACE_STATE, "HALT")
+    try:
+        info = atomic_file.load_json(path)
+        if not isinstance(info, dict) or info.get("reason") != "close all positions" or (
+                info.get("closing") == closing and all(info.get(k) == v for k, v in extra.items())):
+            return
+        info["closing"] = closing
+        info.update(extra)
+        if os.path.exists(path):  # a resume in between removed it: never re-create the HALT
+            with atomic_file.replacing(path) as f:
+                json.dump(info, f)
+    except (OSError, ValueError) as e:
+        _log(f"close_all: HALT closing mark failed: {type(e).__name__}: {e}")
+
+
+def _close_all_launch(prefix, restart, claims_pass, flatten_path, argv=()):
     if not os.path.isfile(flatten_path):
         # workspace 還沒更新到有平倉層——誠實回報只掛了 halt(reporter 的
         # can_flatten 同一判準,前端本來就不會給這顆選項;這裡是最後防線)
@@ -4461,7 +7376,7 @@ def _cmd_close_all(args):
             return prefix + "nothing_closed"  # the flatten could close nothing without it
         pass_written = True
     try:
-        return _launch_flatten(prefix)
+        return _launch_flatten(prefix, argv)
     except BaseException:
         if pass_written:  # never leave a claimable pass behind a flatten that did not start
             try:
@@ -4498,7 +7413,7 @@ def _kick_when_flatten_exits(proc):
     threading.Thread(target=_run, daemon=True).start()
 
 
-def _launch_flatten(prefix):
+def _launch_flatten(prefix, argv=()):
     # log 進檔案不進 DEVNULL:detached 程序的失敗路徑(沒 order lib、平倉炸)
     # 除了 order_errors.json 外,還要有完整紀錄可查
     log_path = os.path.join(WORKSPACE, "state", "flatten.log")
@@ -4509,44 +7424,925 @@ def _launch_flatten(prefix):
     child_env["BLAVE_AGENT_WORKSPACE"] = WORKSPACE
     if _local_mode():
         # own session: the flatten must outlive a daemon that is shutting down
-        line = president_connect.secret_line()  # 統一's close logs in: hand it the line
+        # 統一's and 群益's closes log in. Each flagged vault reads exactly one line off stdin and
+        # keeps only its own keys: the merged line once per vault that has secrets
+        held = [json.loads(x) for x in (president_connect.secret_line(), capital_local.secret_line()) if x]
+        line = "".join(json.dumps({k: v for d in held for k, v in d.items()}) + "\n" for _ in held)
+        flags = {**president_connect.child_flags(), **capital_local.child_flags()}
         with atomic_file.open_append(log_path) as logf:
-            proc = subprocess.Popen([sys.executable, "manager/flatten.py"], cwd=WORKSPACE,
-                                    env=_local_child_env(**president_connect.child_flags()),
+            proc = subprocess.Popen([sys.executable, "manager/flatten.py", *argv], cwd=WORKSPACE,
+                                    env=_local_child_env(**flags),
                                     stdout=logf, stderr=logf, start_new_session=True,
                                     **_child_kw(**({"stdin": subprocess.PIPE} if line else {})))
+        _record_flatten(proc)
         if line:
             try:
-                proc.stdin.write((line + "\n").encode("utf-8"))
+                proc.stdin.write(line.encode("utf-8"))
                 proc.stdin.close()
             except OSError:
                 pass
         _kick_when_flatten_exits(proc)
         return prefix + "started"
+    if platform.system() == "Windows" and _capital_admin_scope(argv):
+        try:
+            _launch_flatten_as_admin(argv, log_path, child_env)
+            return prefix + "started"
+        except Exception as e:
+            # the old launch below: the others close, 群益 is skipped and recorded as manual
+            _log(f"flatten: Administrator launch failed ({type(e).__name__}) — started as this identity")
     if platform.system() == "Windows":
-        # 脫離 NSSM 的 process tree:bridge 重啟時 NSSM 會殺整棵樹,平倉做一半
-        # 被砍=HALT 掛著、倉平一半。經由一個立刻退場的 powershell 中轉
-        # (Start-Process 的子程序在 powershell 死後變孤兒,樹掃描摸不到)。
-        ps_cmd = (
-            f"Start-Process -WindowStyle Hidden -FilePath python "
-            f"-ArgumentList 'manager/flatten.py' -WorkingDirectory '{WORKSPACE}' "
-            f"-RedirectStandardOutput '{log_path}.out' "
-            f"-RedirectStandardError '{log_path}.err'"
-        )
-        subprocess.Popen(["powershell", "-NoProfile", "-Command", ps_cmd],
-                         cwd=WORKSPACE, env=child_env,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_child_kw())
+        _launch_flatten_windows(argv, log_path, child_env)
         return prefix + "started"
     # Linux:bridge unit 是 KillMode=process(見 systemd/blave-agent-web.service)
     # ——重啟只殺 bridge 本體,flatten 活到收工
     with atomic_file.open_append(log_path) as logf:
         proc = subprocess.Popen(
-            ["python3", "manager/flatten.py"],
+            ["python3", "manager/flatten.py", *argv],
             cwd=WORKSPACE, env=child_env,
             stdout=logf, stderr=logf, start_new_session=True, **_child_kw()
         )
     _kick_when_flatten_exits(proc)
     return prefix + "started"
+
+
+def _launch_flatten_windows(argv, log_path, child_env):
+    # 脫離 NSSM 的 process tree:bridge 重啟時 NSSM 會殺整棵樹,平倉做一半
+    # 被砍=HALT 掛著、倉平一半。經由一個立刻退場的 powershell 中轉
+    # (Start-Process 的子程序在 powershell 死後變孤兒,樹掃描摸不到)。
+    ps_cmd = (
+        f"Start-Process -WindowStyle Hidden -FilePath python "
+        f"-ArgumentList {','.join(repr(a) for a in ('manager/flatten.py', *argv))} "
+        f"-WorkingDirectory '{WORKSPACE}' "
+        f"-RedirectStandardOutput '{log_path}.out' "
+        f"-RedirectStandardError '{log_path}.err'"
+    )
+    subprocess.Popen(["powershell", "-NoProfile", "-Command", ps_cmd],
+                     cwd=WORKSPACE, env=child_env,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_child_kw())
+
+
+CAPITAL_FLATTEN_TASK = "BlaveCapitalFlatten"
+_ADMIN_FLATTEN_ARG_RE = re.compile(r"^[A-Za-z0-9_,.-]{1,200}$")
+_ADMIN_FLATTEN_CMD_S = 20       # the task's .cmd reports python found within this, or the ack falls back
+_ADMIN_FLATTEN_POLL_S = 5
+_ADMIN_FLATTEN_MAX_S = 2 * 3600  # a flatten that never wrote done_at: the task is dropped anyway
+ADMIN_FLATTEN_STATUS = os.path.join(WORKSPACE_STATE, "flatten_admin.status")
+
+
+def _capital_admin_scope(argv):
+    """Cloud Windows, a 群益 position in this flatten's scope (--venues, else every bound venue),
+    and portfolio_reporter.capital_admin_switch: start it as Administrator, or it skips 群益."""
+    try:
+        import portfolio_reporter
+        if not portfolio_reporter.capital_admin_switch():
+            return False
+        args = list(argv)
+        scope = (set(args[args.index("--venues") + 1].split(",")) if "--venues" in args
+                 else set(portfolio_reporter.venues()))
+        return any(venue_traits.has(venue_traits.venue_of(v), "windows_identity") for v in scope)
+    except Exception:
+        return False
+
+
+def _admin_status():
+    try:
+        with open(ADMIN_FLATTEN_STATUS, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _flatten_started_since(t):
+    """manager/flatten.py writes last_flatten.json (done_at None) once it holds its lock: a record
+    started at or after `t` is this launch's. Read, never the lock — probing flatten.lock can make
+    a flatten starting that instant exit already_running."""
+    last = _read_last_flatten() or {}
+    try:
+        return float(last.get("started_at") or 0) >= t - 1, last.get("done_at") is not None
+    except (TypeError, ValueError):
+        return False, False
+
+
+def _launch_flatten_as_admin(argv, log_path, child_env):
+    """manager/flatten.py through a one-shot Administrator task (capital_connect's vehicle). The
+    task runs a .cmd: schtasks /tr is capped at 261 characters and sets no working directory or
+    environment. Never BLAVE_AGENT_LOCAL — flatten.py would judge the identity by the desktop's
+    rule. The .cmd writes ADMIN_FLATTEN_STATUS: `nopython`, `running`, then `exit <code>`.
+    Raises (the caller then starts it as this identity) unless `running` shows within
+    _ADMIN_FLATTEN_CMD_S; after that a watcher starts it as this identity if python exited
+    without the flatten ever starting, and drops the task once it is done."""
+    bad = '"%&^|<> '
+    if any(c in WORKSPACE + log_path for c in bad) or not all(_ADMIN_FLATTEN_ARG_RE.match(a) for a in argv):
+        raise RuntimeError("path or argument not usable in a .cmd")
+    status = ADMIN_FLATTEN_STATUS
+    script = os.path.join(WORKSPACE_STATE, "flatten_admin.cmd")
+    _write_atomic(script, "\n".join([
+        "@echo off",
+        f'cd /d "{WORKSPACE}"',
+        f'set "BLAVE_AGENT_WORKSPACE={WORKSPACE}"',
+        'set "BLAVE_AGENT_LOCAL="',
+        f'where python >nul 2>nul || (echo nopython> "{status}" & exit /b 9009)',
+        f'echo running> "{status}"',
+        f'python manager\\flatten.py {" ".join(argv)} >> "{log_path}.out" 2>> "{log_path}.err"',
+        # redirect first: "...%ERRORLEVEL%> f" reads a lone digit before > as a stream handle (2> etc.)
+        f'>"{status}" echo exit %ERRORLEVEL%', ""]))
+    try:
+        os.remove(status)
+    except OSError:
+        pass
+    launched = time.time()
+    capital_connect.run_detached_as_administrator(f'cmd /c "{script}"', _capital_admin_password(),
+                                                  CAPITAL_FLATTEN_TASK)
+    deadline = launched + _ADMIN_FLATTEN_CMD_S
+    while not _admin_status() and time.time() < deadline:
+        time.sleep(0.5)
+    if _admin_status() in ("", "nopython"):
+        _drop_admin_task()
+        raise RuntimeError(f"Administrator task did not start python ({_admin_status() or 'no status'})")
+
+    def _watch():
+        while time.time() - launched < _ADMIN_FLATTEN_MAX_S:
+            started, done = _flatten_started_since(launched)
+            st = _admin_status()
+            if done or (started and st.startswith("exit")):
+                break
+            if st.startswith("exit") and st != f"exit {FLATTEN_EXIT_ALREADY_RUNNING}":
+                # python ran and left without the flatten ever starting (import error, crash):
+                # nothing was closed on ANY venue — start it as this identity (群益 recorded manual)
+                _log(f"flatten: the Administrator run ended before starting ({st}) — started as this identity")
+                try:
+                    _launch_flatten_windows(argv, log_path, child_env)
+                except Exception as e:
+                    _log(f"flatten: fallback launch failed ({type(e).__name__})")
+                break
+            if st.startswith("exit"):
+                break   # another flatten held the lock: that one closes
+            time.sleep(_ADMIN_FLATTEN_POLL_S)
+        _drop_admin_task()
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+
+def _drop_admin_task():
+    try:
+        capital_connect.drop_task(CAPITAL_FLATTEN_TASK)
+    except Exception as e:
+        _log(f"flatten: Administrator task not dropped ({type(e).__name__})")
+
+
+# ── 平倉後解除綁定(close_then_unbind;spec unbind-positions §5) ─────────────────────
+# One command owns the whole order — close, confirm flat, only then drop the keys — so a page
+# reloaded or an app closed halfway never leaves keys gone with positions open, or a close sent
+# with the keys already gone. The request waits in UNBIND_AFTER_CLOSE_PATH; manager/flatten.py
+# writes its result to LAST_FLATTEN_PATH; unbind_after_close_tick (on the command thread of both
+# the cloud listener and the desktop daemon, so it survives a restart) decides once that result
+# is in: everything closed and re-read flat → credentials_remove; anything else → held, keys kept,
+# nothing sent again on its own. The HALT stays, except the one this press wrote itself when the
+# only thing left open is a close the market refused (Wei 11-16, _lift_own_halt).
+
+UNBIND_AFTER_CLOSE_PATH = os.path.join(WORKSPACE_STATE, "unbind_after_close.json")
+LAST_FLATTEN_PATH = os.path.join(WORKSPACE_STATE, "last_flatten.json")
+_UNBIND_RID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_UNBIND_START_GRACE_S = 300   # > guard.TURN_MONEY_WAIT_S (90): a flatten waiting on a turn has not written yet
+_UNBIND_PROBE_EVERY_S = 60    # a crashed flatten (no pid to watch) is found by its released lock
+_UNBIND_TICK_EVERY_S = 2
+_UNBIND_TICK = {"next": 0.0, "probed": 0.0}
+
+
+def _flatten_supports_unbind():
+    """The workspace's flatten.py takes --venues / --request-id and writes last_flatten.json —
+    the runtime ships first, and an older flatten would close every venue and report nothing.
+    Same artifact test as the report's can_close_unbind."""
+    try:
+        with open(os.path.join(WORKSPACE, "manager", "flatten.py"), encoding="utf-8") as f:
+            src = f.read()
+    except OSError:
+        return False
+    return "last_flatten.json" in src and '"--request-id"' in src and '"--venues"' in src
+
+
+def _read_unbind_marker():
+    try:
+        m = atomic_file.load_json(UNBIND_AFTER_CLOSE_PATH)
+    except (OSError, ValueError):
+        return None
+    return m if isinstance(m, dict) and isinstance(m.get("env"), list) else None
+
+
+def _drop_unbind_marker():
+    try:
+        os.remove(UNBIND_AFTER_CLOSE_PATH)
+    except FileNotFoundError:
+        pass
+
+
+def _write_unbind_marker(m):
+    _write_atomic(UNBIND_AFTER_CLOSE_PATH, json.dumps(m))
+
+
+def _read_last_flatten():
+    try:
+        r = atomic_file.load_json(LAST_FLATTEN_PATH)
+    except (OSError, ValueError):
+        return None
+    return r if isinstance(r, dict) else None
+
+
+def _tw_positions_held(vid):
+    """Does the bot hold anything on this TW futures venue? Snapshot file and book only — never
+    a broker login. Unreadable → True: the safe answer when the market is shut is not to send."""
+    import importlib
+    try:
+        import lib.portfolio as _pf
+        cfg = _pf.load_portfolio_config()
+        own = _pf.own_positions_only(cfg) if hasattr(_pf, "own_positions_only") else cfg.get("self_ledger")
+        if own and _pf.book_ready(cfg):
+            book = _pf.ledger_positions(vid)
+            return any(float(r.get("size") or 0) > 0 or float(r.get("qty") or 0) > 0 for r in book.values())
+        rows = importlib.import_module(f"lib.account_{venue_traits.venue_of(vid)}").get_positions({})
+        rows = rows.values() if isinstance(rows, dict) else rows
+        return any(float((r or {}).get("size") or 0) > 0 for r in rows)
+    except Exception as e:
+        _log(f"close_then_unbind: {vid} positions unread ({type(e).__name__}) — taken as held")
+        return True
+
+
+def _txf_closed_for(scope):
+    """A TW futures venue in `scope` holds positions and the TAIFEX session is shut: a market
+    IOC now is refused (9902) or, in the pre-open, queued to the open. Holidays are not known
+    (lib/tw_clock) — the broker's refusal comes back as a held result then."""
+    import importlib
+    tw = sorted(v for v in scope if venue_traits.has(venue_traits.venue_of(v), "hand_wired"))
+    if not tw:
+        return False
+    try:
+        tc = importlib.import_module("lib.tw_clock")
+        if tc.in_session(tc.corrected()):
+            return False
+    except Exception:
+        return True
+    return any(_tw_positions_held(v) for v in tw)
+
+
+def _flatten_refuses_txf():
+    try:
+        import portfolio_reporter
+        return portfolio_reporter.txf_close_refuses()
+    except Exception:
+        return False
+
+
+def _manual_venues(scope):
+    """The venues in `scope` this machine can't close: only a password-logon Administrator can
+    trade them (群益) and this identity isn't one — the same identity test close_all's
+    flatten skips them by (portfolio_reporter.manual_close_venues, the report's side)."""
+    gated = {v for v in scope if venue_traits.has(venue_traits.venue_of(v), "windows_identity")}
+    if not gated:
+        return set()
+    try:
+        import portfolio_reporter
+        return set() if portfolio_reporter._capital_closable() else gated
+    except Exception:
+        return gated
+
+
+# ── one account's close and unbind (spec multi-account-per-host v3 §3.6 M4, §5.6) ───────────────────
+# Never the machine's HALT: that account's own pause, then `flatten.py --account <id>` (the workspace's
+# flatten closes that account only, with its own lock and result file). One account unbinding at a time
+# (UNBIND_BUSY): its close-then-unbind uses the machine's one marker, with `account` in it.
+
+def _flatten_takes_account():
+    try:
+        with open(os.path.join(WORKSPACE, "manager", "flatten.py"), encoding="utf-8") as f:
+            return '"--account"' in f.read()
+    except OSError:
+        return False
+
+
+def _account_last_flatten_path(acct):
+    """flatten.py --account's result file on a machine with several accounts (the legacy one's too)."""
+    return os.path.join(WORKSPACE_STATE, "accounts", acct, "last_flatten.json")
+
+
+def _account_flatten_busy(acct):
+    """Its own flatten holds its lock, or the machine-wide close-all is running."""
+    own = os.path.join(WORKSPACE, hang_watch.p("state/flatten.lock", acct))
+    return _lock_held(own) or _lock_held(os.path.join(WORKSPACE_STATE, "flatten_all.lock"))
+
+
+def _close_account(acct, label, argv=()):
+    """`close_all {account}` (暫停並平倉這個帳戶) and the close of `close_then_unbind {account}`: its own
+    pause (an existing one stays as written), then its flatten. After a machine restart nothing closes
+    here — the one-time pass is the whole machine's (the 全部平倉 button), refused by name."""
+    _known_account(acct)
+    p = f"{label}="
+    if os.path.exists(RESTART_STOP_PATH):
+        raise RuntimeError("RESTART_STOPPED: the machine restarted — one account cannot be closed now; "
+                           "use 全部平倉 for the whole machine")
+    close_id = f"ca{int(time.time() * 1000)}"
+    own = _trip_account_halt(acct, "close all positions", "web", keep=True, close_id=close_id)
+    if not _flatten_takes_account():
+        return p + "halted_only"
+    if _account_flatten_busy(acct):
+        return p + "already_running"
+    result = _launch_flatten(p, tuple(argv) + ("--account", acct, "--close-id", close_id))
+    if own and result.endswith("started"):
+        info = _account_halt_info(acct)
+        if info and info.get("close_id") == close_id:
+            try:
+                _write_atomic(_account_halt_path(acct), json.dumps({**info, "closing": True}))
+            except OSError as e:
+                _log(f"close_all {acct}: HALT closing mark failed ({type(e).__name__})")
+    return result
+
+
+def _account_env_names(acct, lines):
+    """The .env names of one account's rows: an added account's `<ID>_…`; the legacy account's its
+    venue's own (standard names, Gate.io's GATE_ too, venue_traits cred_env), never an added one's."""
+    up, vid = acct.upper(), venue_traits.venue_of(acct)
+    if _fixed_names(vid):   # its fixed names, whichever id owns them (lib/accounts.owner_of)
+        return [l.split("=", 1)[0].strip() for l in lines if "=" in l and (
+            l.split("=", 1)[0].strip().casefold().startswith(vid + "_")
+            or (venue_traits.cred_env(l.split("=", 1)[0].strip()) or (None,))[0] == vid.upper())]
+    heads = (up + "_",) if _SCOPED_ARG_RE.fullmatch(acct) else tuple(
+        p + "_" for p in (vid.upper(),) + (("GATE",) if vid == "gateio" else ()))
+    out = []
+    for line in lines:
+        k = line.split("=", 1)[0].strip()
+        ku = k.upper()
+        if "=" not in line or ku.startswith("BLAVE_"):
+            continue
+        if ku.startswith(heads) and (_SCOPED_ARG_RE.fullmatch(acct) or not re.match(r"[A-Z0-9]+__A[0-9]", ku)):
+            out.append(k)
+        elif not _SCOPED_ARG_RE.fullmatch(acct) and (venue_traits.cred_env(k) or (None,))[0] == up:
+            out.append(k)
+    return out
+
+
+def _drop_account_allocations(acct):
+    """The account's cells out of `allocations` (mirror first, then config — the P2-2 order). The legacy
+    account: its share is `amounts` — every value 0, every route "" (spec §3.1: no original account
+    left). No added account left: `allocations` goes, and the config is a one-account config again."""
+    legacy = not _SCOPED_ARG_RE.fullmatch(acct)
+
+    def prune(doc):
+        rows = doc.get("allocations") if isinstance(doc.get("allocations"), dict) else {}
+        rows = {n: {a: v for a, v in r.items() if a != acct} if isinstance(r, dict) else r
+                for n, r in rows.items()}
+        if legacy and isinstance(doc.get("amounts"), dict):
+            doc["amounts"] = {n: 0 for n in doc["amounts"]}
+            if isinstance(doc.get("exchanges"), dict):
+                doc["exchanges"] = {n: "" for n in doc["exchanges"]}
+        if any(_SCOPED_ARG_RE.fullmatch(str(a)) for r in rows.values() if isinstance(r, dict) for a in r):
+            doc["allocations"] = rows
+        else:
+            doc.pop("allocations", None)
+        return doc
+
+    mpath = os.path.join(WORKSPACE, "manager", "amounts.ui.json")
+    try:
+        mirror = atomic_file.load_json(mpath)
+    except FileNotFoundError:
+        mirror = None
+    if isinstance(mirror, dict):
+        m = prune(mirror)
+        _write_ui_amounts_mirror(m.get("amounts"), m.get("exchanges"), contracts=m.get("contracts"),
+                                 allocations=m.get("allocations"), strict=True)
+    cpath = os.path.join(WORKSPACE, "manager", "portfolio_config.json")
+    try:
+        cfg = atomic_file.load_json(cpath)
+    except FileNotFoundError:
+        return
+    if isinstance(cfg, dict):
+        with atomic_file.replacing(cpath) as f:
+            json.dump(prune(cfg), f, indent=2)
+
+
+def _release_account_close_rows(acct):
+    """Its 全部平倉 rows of unknown outcome (order_errors.json, `account` = it, an inflight marker) end
+    with it: only its own reconciler releases them, and it is gone (C final audit P3-2)."""
+    path = os.path.join(WORKSPACE, "manager", "order_errors.json")
+    try:
+        rows = atomic_file.load_json(path)
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError) as e:
+        _log(f"account {acct}: close rows not released ({type(e).__name__})")
+        return 0
+    hit = [r for r in rows if isinstance(r, dict) and r.get("account") == acct and r.get("inflight_id")
+           and not r.get("released")] if isinstance(rows, list) else []
+    if hit:
+        now = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+        for r in hit:
+            r.update(released=True, released_at=now, account_removed=True)
+        with atomic_file.replacing(path) as f:
+            json.dump(rows, f, indent=2)
+    return len(hit)
+
+
+def _remove_account(acct, clear_book):
+    """Delete one account (spec §3.6 M4): its pause on, its keys out of .env (its reconciler is stopped by
+    the watchdog, which runs bound accounts only), off the list, its allocation cells gone, its unknown
+    close rows released, its pause and state folder gone. The others trade on throughout; no machine
+    HALT. The legacy account's book is emptied only with clear_book (as credentials_remove); an added
+    account's id is never reused, so its book is never read again."""
+    _known_account(acct, bound=False)
+    acc = _accounts_lib()
+    if acc is None or not hasattr(acc, "remove_account"):
+        raise ValueError("UPDATE_WORKSPACE: this workspace lib cannot delete an exchange account — update blave agent first")
+    _trip_account_halt(acct, "account removed", "web", keep=True)
+    rest = [a for a, r in _account_rows().items() if r.get("bound") and a != acct]
+    if not any(_SCOPED_ARG_RE.fullmatch(a) for a in rest):
+        # back to one account: its reconciler runs for no account and reads state/HALT only — its own
+        # pause becomes the machine's first, or it would start trading by itself
+        for a in rest:
+            _promote_account_halt(a)
+    path = os.path.join(WORKSPACE, ".env")
+    with _env_lock():
+        try:
+            with open(path) as f:
+                lines = f.read().splitlines()
+        except OSError as e:
+            raise RuntimeError(f".env unreadable ({type(e).__name__}) — try again")
+        drop = {n.casefold() for n in _account_env_names(acct, lines)}
+        kept = [l for l in lines if l.split("=", 1)[0].strip().casefold() not in drop]
+        if len(kept) != len(lines):
+            with atomic_file.replacing(path, perm=0o600, prepare=_env_acl) as f:
+                f.write("\n".join(kept) + "\n")
+            _sweep_env_temps()
+    _write_ui_cred_manifest(kept)
+    left = []
+    if _fixed_names(venue_traits.venue_of(acct)):   # its vault, certificate, worker records, CTPro route
+        names = sorted(drop)
+        for what, fn in (("capital_vault", lambda: capital_connect.drop_vault(names)),
+                         ("president_vault", lambda: president_connect.drop_vault(names)),
+                         ("capital_local", lambda: capital_local.drop_local(names)),
+                         ("sinopac_local", lambda: sinopac_local.drop_local(names)),
+                         ("sinopac_files", lambda: sinopac_service.drop(names, workspace=WORKSPACE)),
+                         ("ctpro_route", lambda: _drop_ctpro_route({venue_traits.venue_of(acct)}))):
+            try:
+                fn()
+            except Exception as e:
+                left.append(what)
+                _log(f"account {acct}: broker files not dropped ({what}: {type(e).__name__})")
+    _drop_account_allocations(acct)   # cells first: a failure here leaves it listed, to be deleted again
+    _in_workspace(acc.remove_account, acct)
+    _release_account_close_rows(acct)
+    if not _SCOPED_ARG_RE.fullmatch(acct):
+        if clear_book and _reset_unbound_books({acct}):
+            _drop_account_state({acct}, whole=False)
+    try:
+        apath = os.path.join(WORKSPACE, "manager", "account.json")
+        doc = atomic_file.load_json(apath)
+        if isinstance(doc, dict) and isinstance(doc.get("venues"), dict) and doc["venues"].pop(acct, None) is not None:
+            with atomic_file.replacing(apath) as f:
+                json.dump(doc, f)
+    except (OSError, ValueError):
+        pass
+    _clear_account_halt(acct, "web")
+    # its folders (the legacy account's state/accounts/<id>/ holds only its pause and close result)
+    shutil.rmtree(os.path.join(WORKSPACE_STATE, "accounts", acct), ignore_errors=True)
+    if _SCOPED_ARG_RE.fullmatch(acct):
+        shutil.rmtree(os.path.join(WORKSPACE, "manager", "accounts", acct), ignore_errors=True)
+    _guard_audit("account_removed", account=acct)
+    # the keys are gone either way; what could not be cleaned is said, so it is not taken for done
+    return f"credentials_remove account={acct}" + (f"; broker files left: {','.join(left)}" if left else "")
+
+
+def _promote_account_halt(acct):
+    info = _account_halt_info(acct)
+    if info is None:
+        return
+    machine = os.path.join(WORKSPACE_STATE, "HALT")
+    if not os.path.exists(machine):
+        _write_atomic(machine, json.dumps(info or {"reason": f"{acct}: paused (unreadable pause carried over)",
+                                                   "source": "reconciler"}))
+    _clear_account_halt(acct, "account_promoted")
+
+
+_ACCOUNT_CONFIRM_PY = (
+    "import json, sys\n"
+    "from lib.portfolio import book_account_confirm\n"
+    "from lib.venue_wiring import read_env\n"
+    "req = json.loads(sys.stdin.readline())\n"
+    "try:\n"
+    "    out = [book_account_confirm(req['venue'], req['same'], env=read_env('.env'))]\n"
+    "except ValueError as e:\n"
+    "    out = {'refused': str(e)[:300]}\n"
+    "except Exception as e:\n"
+    "    out = type(e).__name__\n"
+    f"print({_ACCOUNT_ID_MARK!r} + json.dumps(out))\n"
+)
+
+
+def _account_book_confirm(acct, same):
+    """book_account_confirm {venue: <added account id>, same}: answered in that account's own process view
+    (BLAVE_ACCOUNT: its keys, its book), its own hold cleared — as the original account's, below."""
+    if not isinstance(same, bool):
+        raise ValueError("same must be true or false")
+    _known_account(acct)
+    if not _ws_lib_resets_by_account():
+        raise ValueError("this workspace lib keeps no per-account book — update the workspace")
+    out = _account_child(_ACCOUNT_CONFIRM_PY, {"venue": venue_traits.venue_of(acct), "same": same}, account=acct)
+    if isinstance(out, dict) and out.get("refused"):
+        raise ValueError(out["refused"])
+    if not (isinstance(out, list) and out and isinstance(out[0], str)):
+        raise RuntimeError(f"book_account_confirm for {acct} failed ({str(out)[:80]})")
+    outcome = out[0]
+    if outcome in ("kept", "reset"):
+        path = os.path.join(WORKSPACE, hang_watch.p("state/venue_account.json", acct))
+        try:
+            state = atomic_file.load_json(path)
+            hold = state.get("book_hold") if isinstance(state, dict) else None
+            if isinstance(hold, dict) and hold.get("venue") in (acct, venue_traits.venue_of(acct)):
+                state.pop("book_hold")
+                _write_atomic(path, json.dumps(state))
+        except (OSError, ValueError):
+            pass
+    _kick_reconciler(acct)
+    _log(f"book account on {acct}: {'same' if same else 'different'} → {outcome}")
+    return {"venue": acct, "same": same, "outcome": outcome}
+
+
+def _cmd_account_unbind(acct, args):
+    """credentials_remove {account} (解除,部位留著): refused while another account's close-then-unbind runs."""
+    m = _read_unbind_marker()
+    if m and not m.get("held") and not m.get("unbinding"):
+        if m.get("account") == acct:
+            raise RuntimeError("close_then_unbind is closing this account's positions — unbind once it finishes")
+        raise RuntimeError(f"UNBIND_BUSY: {m.get('account') or 'another unbind'} is being removed — one at a time")
+    out = _remove_account(acct, args.get("clear_book") is True)
+    if m and m.get("account") == acct:
+        _drop_unbind_marker()
+    return out
+
+
+def _account_stop_stands(marker):
+    """Nothing traded the account since its flatten: the pause its close tripped is still the one on."""
+    info = _account_halt_info(marker.get("account"))
+    return bool(info) and info.get("ts") == marker.get("halt_ts")
+
+
+def _small_doc(path):
+    try:
+        r = atomic_file.load_json(path)
+    except (OSError, ValueError):
+        return None
+    return r if isinstance(r, dict) else None
+
+
+def _cmd_account_close_then_unbind(acct, args):
+    """close_then_unbind {account}: its pause, its flatten; once flat (unbind_after_close_tick reads its
+    own result file) the account is removed (_remove_account). Acks as close_then_unbind's."""
+    rid = args.get("request_id")
+    if rid is not None and (not isinstance(rid, str) or not _UNBIND_RID_RE.match(rid)):
+        raise ValueError("request_id must be 1-64 of [A-Za-z0-9_-]")
+    _known_account(acct)
+    p = "close_then_unbind="
+    if not (_flatten_supports_unbind() and _flatten_takes_account()):
+        return p + "unsupported"
+    cur = _read_unbind_marker()
+    if cur and not cur.get("held"):
+        if cur.get("account") != acct:
+            raise RuntimeError(f"UNBIND_BUSY: {cur.get('account') or 'another unbind'} is being removed — one at a time")
+        return p + "already_running"
+    if cur and rid and cur.get("request_id") == rid and cur.get("account") == acct:
+        return p + "held"
+    if _account_flatten_busy(acct):
+        return p + "flatten_busy"
+    rid = rid or uuid.uuid4().hex[:16]
+    _UNBIND_TICK["probed"] = 0.0
+    _write_unbind_marker({"env": [], "account": acct, "venues": [acct], "closing": [acct], "manual": [],
+                          "at": round(time.time(), 3), "request_id": rid, "held": False,
+                          **({"clear_book": True} if args.get("clear_book") is True else {})})
+    try:
+        result = _close_account(acct, "close_then_unbind", ("--request-id", rid))
+    except BaseException:
+        _drop_unbind_marker()
+        raise
+    if not result.endswith("started"):
+        _drop_unbind_marker()
+        return p + ("flatten_busy" if result.endswith("already_running") else result.split("=", 1)[1])
+    m = _read_unbind_marker()
+    if m and m.get("request_id") == rid:
+        m["halt_ts"] = (_account_halt_info(acct) or {}).get("ts")
+        _write_unbind_marker(m)
+    return result
+
+
+def _cmd_close_then_unbind(args):
+    """Close the positions of the venues being unbound, then unbind them — or stop with the
+    keys kept. args: {"env": [names] (= credentials_remove), "request_id"?: str,
+    "clear_book"?: true (= credentials_remove: the unbind at the end empties the book)}.
+
+    Ack (opaque `close_then_unbind=<state>`, additive like close_all):
+      started          — HALT tripped (as close_all), flatten launched for these venues only;
+                         the unbind follows on its own once flat (unbind_after_close_tick)
+      already_running  — this machine's close-then-unbind is still working: nothing launched
+      held             — the same request_id again after it was held: nothing launched
+      unconfirmed      — the last attempt left a close of unknown outcome: no new flatten
+                         (群益's auto open/close would open the reverse of one that did fill)
+      market_closed    — a TW futures venue holds positions out of session and the workspace
+                         flatten predates _refuse_tw_futures (it would defer): nothing done
+      capital_manual   — every venue in scope is 群益 that this identity can't trade: nothing
+                         done. Mixed with closable venues, 群益 is kept instead (marker `manual`)
+                         and unbinds with the rest once they are flat
+      flatten_busy     — another close-all holds the flatten lock: nothing done
+      not_bound        — none of these venues is bound (already unbound): nothing done
+      unsupported      — the workspace's flatten.py predates this: nothing done
+    plus close_all's own states through the same path (restart_stopped: prefix included)."""
+    if "account" in args:
+        if not _multi_account():
+            raise ValueError("NOT_MULTI_ACCOUNT: this machine has one exchange account — unbind it as before")
+        return _cmd_account_close_then_unbind(_account_arg(args.get("account")), args)
+    if _multi_account():
+        raise ValueError(UPDATE_APP_REFUSAL)
+    names, _drop, ids = _unbind_targets(args, "close_then_unbind")
+    rid = args.get("request_id")
+    if rid is not None and (not isinstance(rid, str) or not _UNBIND_RID_RE.match(rid)):
+        raise ValueError("request_id must be 1-64 of [A-Za-z0-9_-]")
+    if not ids:
+        raise ValueError("close_then_unbind needs a venue's env names")
+    p = "close_then_unbind="
+    if not _flatten_supports_unbind():
+        return p + "unsupported"
+    cur = _read_unbind_marker()
+    if cur and not cur.get("held"):
+        return p + "already_running"
+    if cur and rid and cur.get("request_id") == rid:
+        return p + "held"
+    last = _read_last_flatten()
+    if cur and last and last.get("request_id") == cur.get("request_id") and last.get("unconfirmed"):
+        return p + "unconfirmed"
+    # unreadable raises (the ack says so): an empty read would answer not_bound
+    with open(os.path.join(WORKSPACE, ".env")) as f:
+        bound = {i.lower() for i in _venue_cred_ids(f.read().splitlines())}
+    scope = ids & bound
+    if not scope:
+        return p + "not_bound"
+    # 群益 under this identity is kept, as if the user chose keep-and-unbind for it (Wei 2026-11-05,
+    # unbind-consistency §5 step 1): the others close, and once they are flat every venue in
+    # `scope` unbinds together. Only 群益 alone has nothing to close → keep-and-unbind only.
+    manual = _manual_venues(scope)
+    closing = scope - manual
+    if not closing:
+        return p + "capital_manual"
+    # a 0.1.53 flatten would defer the TXF close to the open: refused here instead. A newer one
+    # sends it and a refusal holds the unbind (Wei 11-15)
+    if not _flatten_refuses_txf() and _txf_closed_for(closing):
+        return p + "market_closed"
+    if _flatten_already_running():
+        return p + "flatten_busy"
+    rid = rid or uuid.uuid4().hex[:16]
+    _UNBIND_TICK["probed"] = 0.0
+    _write_unbind_marker({"env": names, "venues": sorted(scope), "closing": sorted(closing),
+                          "manual": sorted(manual), "at": round(time.time(), 3),
+                          "request_id": rid, "held": False,
+                          **({"clear_book": True} if args.get("clear_book") is True else {})})
+    press = {}
+    try:
+        result = _close_all("close_then_unbind", ("--venues", ",".join(sorted(closing)), "--request-id", rid),
+                            out=press)
+    except BaseException:
+        _drop_unbind_marker()
+        raise
+    if result.endswith("started"):
+        m = _read_unbind_marker()
+        if m and m.get("request_id") == rid:
+            m["halt_ts"] = _halt_ts()   # the stop this request stands on; None = restart-stopped, no HALT
+            if press.get("halted_here"):
+                m["halt_own"] = press["close_id"]   # no HALT before the press: this one is ours to lift
+            _write_unbind_marker(m)
+    if not result.endswith("started"):
+        # nothing of ours is running: no request left to wait on. already_running here is
+        # another close-all's flatten (ours was refused above), which closes every venue
+        # and never unbinds
+        _drop_unbind_marker()
+        if result.endswith("already_running"):
+            return p + "flatten_busy"
+    return result
+
+
+def _halt_ts():
+    try:
+        h = atomic_file.load_json(os.path.join(WORKSPACE_STATE, "HALT"))
+    except (OSError, ValueError):
+        return None
+    return h.get("ts") if isinstance(h, dict) else None
+
+
+def _stop_still_stands(marker):
+    """Nothing has traded since the flatten closed: the same HALT this request tripped is still
+    there (a resume removes it; a resume then a new halt replaces its ts), or — a request made
+    while restart-stopped — the restart record still is. Anything else and the reconciler may
+    have re-opened what was closed (flatten kicks it when done), so the keys stay."""
+    ts = marker.get("halt_ts")
+    if ts is not None:
+        return _halt_ts() == ts
+    return os.path.exists(RESTART_STOP_PATH) or ("halt_ts" not in marker and _halt_ts() is not None)
+
+
+def _unbind_hold(marker, why):
+    marker.update({"held": True, "why": why, "held_at": round(time.time(), 3)})
+    try:
+        _write_unbind_marker(marker)
+    except OSError as e:
+        _log(f"close_then_unbind: held mark not written ({type(e).__name__})")
+    paused = "its HALT lifted, trading goes on" if marker.get("halt_lifted") else "trading stays paused"
+    _log(f"close_then_unbind {marker.get('request_id')}: held ({why}) — keys kept, {paused}")
+    _push(_ON_APPLIED, "close_then_unbind held")
+    return f"held:{why}"
+
+
+# Exactly the fields _close_all's own HALT carries. Anything more (annotate_halt's unexplained, a
+# mismatch) was added by something that wants the machine stopped.
+_OWN_HALT_KEYS = frozenset({"ts", "reason", "source", "closing", "close_id", "already_halted"})
+
+
+def _is_own_halt(h, marker):
+    return (isinstance(h, dict) and set(h) <= _OWN_HALT_KEYS
+            and h.get("reason") == "close all positions" and h.get("source") == "web"
+            and h.get("already_halted") is False and h.get("ts") == marker.get("halt_ts")
+            and h.get("close_id") == marker.get("halt_own"))
+
+
+def _refused_closed_only(last):
+    """Every key left open is one the venue refused because its market is shut, and none is of
+    unknown outcome."""
+    un = last.get("unclosed") or []
+    return (bool(un) and not last.get("unconfirmed")
+            and all(isinstance(u, dict) and u.get("why") == "market_closed" and u.get("key") != "*"
+                    for u in un))
+
+
+def _lift_own_halt(marker, last):
+    """Wei 11-16: a close-and-unbind the market refused must not leave the machine paused when it
+    was not paused before the press — keys kept, strategies trade on as before. Only the HALT this
+    press wrote goes (halt_own: _close_all tripped it, nothing was on before), unchanged since —
+    another press, a 暫停, a reconciler trip or an annotation rewrites it and it stays. The file is
+    moved aside before it is judged a second time, so a HALT written between the two reads is
+    never the one removed. Anything else left open keeps the pause, as before."""
+    own = marker.get("halt_own")
+    if not isinstance(own, str) or not own or last.get("close_id") != own or not _refused_closed_only(last):
+        return False
+    path = os.path.join(WORKSPACE_STATE, "HALT")
+    aside = f"{path}.lift.{os.getpid()}"
+    try:
+        if not _is_own_halt(atomic_file.load_json(path), marker):
+            return False
+        atomic_file.replace_retry(path, aside)
+    except (OSError, ValueError):
+        return False
+    try:
+        raw = atomic_file.read_bytes(aside)
+        moved = json.loads(raw)
+    except (OSError, ValueError):
+        raw, moved = None, None
+    if not _is_own_halt(moved, marker):
+        _restore_halt(path, aside, raw)
+        return False
+    try:
+        os.remove(aside)
+    except OSError:
+        pass
+    try:
+        _in_workspace(_halt_lift_audit, own)
+    except Exception as e:
+        _log(f"close_then_unbind: HALT lift audit failed ({type(e).__name__})")
+    _log(f"close_then_unbind {marker.get('request_id')}: market refused the close — its own HALT {own} lifted")
+    return True
+
+
+# = what lib/portfolio._record_order_error stores (token in front); the pages and api pick the
+# sentence by halt_lifted (api level_for: P2)
+_REFUSED_LIFTED = "[order_reject:market_closed] close-all: 休市中沒有平倉，部位還在、沒有解除連接，開盤後要再平一次"
+
+
+def _word_refusals_lifted(close_id):
+    """flatten wrote this press's market-closed refusals with the paused P1 sentence (tagged
+    close_id); the HALT is now really lifted, so they get the lifted sentence and halt_lifted.
+    Best effort: a row left as it was over-states the pause, never the other way round."""
+    path = os.path.join(WORKSPACE, "manager", "order_errors.json")
+    try:
+        rows = atomic_file.load_json(path)
+        hit = False
+        for r in rows if isinstance(rows, list) else ():
+            if isinstance(r, dict) and r.get("close_id") == close_id and r.get("halt_lifted") is not True:
+                r.update(error=_REFUSED_LIFTED, halt_lifted=True)
+                hit = True
+        if not hit:
+            _log(f"close_then_unbind: no refusal row of {close_id} to reword")
+            return
+        with atomic_file.replacing(path) as f:
+            json.dump(rows, f, indent=2)
+    except (OSError, ValueError) as e:
+        _log(f"close_then_unbind: refusal rows not reworded ({type(e).__name__}) — they say paused")
+
+
+def _restore_halt(path, aside, raw):
+    """Put back a HALT that changed between the check and the move; a newer one already on wins.
+    The moved copy goes only once a HALT is on again — it may be the only one left."""
+    try:
+        os.link(aside, path)
+    except FileExistsError:
+        pass
+    except OSError:
+        try:
+            if not os.path.exists(path):
+                _write_atomic(path, raw.decode("utf-8", "replace") if raw else json.dumps(
+                    {"reason": "HALT restored after a failed lift", "source": "close_then_unbind"}))
+        except OSError as e:
+            _log(f"close_then_unbind: HALT not restored ({type(e).__name__}) — left at {aside}")
+    if os.path.exists(path):
+        try:
+            os.remove(aside)
+        except OSError:
+            pass
+
+
+def _halt_lift_audit(close_id):
+    from lib import guard
+    guard.release_memory_halt()   # trip_halt in this process set it; the file it wrote is gone now
+    guard.audit("halt_cleared", source="close_then_unbind", close_id=close_id, why="market_closed")
+
+
+def unbind_after_close_tick():
+    """Advance a waiting close_then_unbind. Called from the command thread (cloud run(), desktop
+    daemon loop), where the dispatch it shares cwd swaps with runs too. Cheap when nothing
+    waits; never blocks: the re-read flat check is flatten.py's own (it can wait out a TW
+    snapshot that lags its closes), this only reads the result and probes the lock once at the
+    moment of decision — probing it often would make a flatten starting that instant exit
+    already_running having closed nothing (flatten_running)."""
+    now = time.time()
+    if now < _UNBIND_TICK["next"]:
+        return None
+    _UNBIND_TICK["next"] = now + _UNBIND_TICK_EVERY_S
+    if not os.path.exists(UNBIND_AFTER_CLOSE_PATH):
+        return None
+    marker = _read_unbind_marker()
+    if not marker or marker.get("held"):
+        return None
+    acct = marker.get("account")   # one account's (_cmd_account_close_then_unbind): its own result and lock
+    if acct:
+        busy = lambda: _account_flatten_busy(acct)  # noqa: E731
+        reread = lambda: _small_doc(_account_last_flatten_path(acct))  # noqa: E731
+    else:
+        busy, reread = _flatten_already_running, _read_last_flatten
+    last = reread()
+    if not last or last.get("request_id") != marker.get("request_id"):
+        if now - float(marker.get("at") or 0) < _UNBIND_START_GRACE_S or flatten_running():
+            return None
+        return _unbind_hold(marker, "not_started")
+    if last.get("done_at") is None:
+        if flatten_running() or now - _UNBIND_TICK["probed"] < _UNBIND_PROBE_EVERY_S:
+            return None
+        _UNBIND_TICK["probed"] = now
+        if busy():
+            return None
+        last = reread() or {}
+        if last.get("request_id") != marker.get("request_id") or last.get("done_at") is None:
+            return _unbind_hold(marker, "interrupted")
+    if busy():
+        return None   # the result is written while the lock is still held; it goes a moment later
+    if last.get("unconfirmed"):
+        return _unbind_hold(marker, "unconfirmed")
+    if last.get("unclosed"):
+        if not acct and _lift_own_halt(marker, last):
+            marker["halt_lifted"] = True
+            _word_refusals_lifted(marker["halt_own"])
+        return _unbind_hold(marker, "unclosed")
+    if last.get("ok") is not True:
+        return _unbind_hold(marker, "error")
+    if not (_account_stop_stands(marker) if acct else _stop_still_stands(marker)):
+        return _unbind_hold(marker, "resumed")
+    try:
+        marker["unbinding"] = True   # this unbind is the one the request waits for
+        _write_unbind_marker(marker)
+        if acct:
+            result = _in_workspace(_remove_account, acct, marker.get("clear_book") is True)
+            _drop_unbind_marker()
+            _push(_ON_APPLIED, "close_then_unbind done")
+            return result
+        result = _in_workspace(_cmd_credentials_remove, {"env": marker["env"],
+                                                          "clear_book": marker.get("clear_book") is True})
+    except Exception as e:
+        _log(f"close_then_unbind: credentials_remove failed: {type(e).__name__}: {e}")
+        try:
+            with open(os.path.join(WORKSPACE, ".env")) as f:
+                still = {i.lower() for i in _venue_cred_ids(f.read().splitlines())}
+        except OSError:
+            still = None
+        if still is not None and not still & set(marker.get("venues") or ()):
+            # the keys went before the failure (a later step, e.g. the reconciler stop): it is
+            # unbound, and a held mark would tell the page the keys are still there
+            _drop_unbind_marker()
+            _push(_ON_APPLIED, "close_then_unbind done")
+            return f"unbound_with_error:{type(e).__name__}"
+        return _unbind_hold(marker, "unbind_failed")
+    _drop_unbind_marker()
+    _log(f"close_then_unbind {marker.get('request_id')}: flat — {result}")
+    _push(_ON_APPLIED, "close_then_unbind done")
+    return result
 
 
 # ── 策略管理(工作頁 投資組合 › 策略管理)──────────────────────────────────────
@@ -4890,6 +8686,12 @@ def _log_tail(path, n=_MANAGE_ERR_TAIL):
 
 def _pid_cmdline(pid):
     """Command line of `pid`, "" when it doesn't exist / can't be read."""
+    return _pid_cmdline_or_none(pid) or ""
+
+
+def _pid_cmdline_or_none(pid):
+    """Command line of `pid`; "" = no such process; None = could not tell (the lookup itself
+    failed or timed out — a loaded Windows box can take powershell past 5 s)."""
     if platform.system() == "Windows":
         try:
             r = subprocess.run(
@@ -4897,19 +8699,23 @@ def _pid_cmdline(pid):
                  f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"],
                 capture_output=True, text=True, timeout=5, **_child_kw())  # runs on the poll loop
         except (OSError, subprocess.SubprocessError, ValueError):
-            return ""
-        return r.stdout or ""
+            return None
+        return r.stdout or ("" if r.returncode == 0 else None)
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             return f.read().replace(b"\0", b" ").decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        if os.path.isdir("/proc/self"):
+            return ""   # /proc is there, the pid is not
     except OSError:
         pass
     try:  # no /proc (dev macOS)
         r = subprocess.run(["ps", "-o", "args=", "-p", str(int(pid))],
                            capture_output=True, text=True, timeout=10, **_child_kw())
     except (OSError, subprocess.SubprocessError, ValueError):
-        return ""
-    return r.stdout or ""
+        return None
+    # ps exits 1 with nothing printed for a pid that is not there
+    return r.stdout or ("" if r.returncode in (0, 1) else None)
 
 
 def _mgmt_pid_alive(pid):
@@ -4928,8 +8734,7 @@ def _mgmt_pid_alive(pid):
 
 def _read_mgmt_job():
     try:
-        with open(_manage_paths()["job"]) as f:
-            job = json.load(f)
+        job = atomic_file.load_json(_manage_paths()["job"])
     except (OSError, ValueError):
         return None
     return job if isinstance(job, dict) else None
@@ -4955,8 +8760,7 @@ def _mgmt_result_fresh(job):
     if not out:
         return False
     try:
-        with open(os.path.join(out, "stats.json")) as f:
-            stats = json.load(f)
+        stats = atomic_file.load_json(os.path.join(out, "stats.json"))
         return _mgmt_result_matches(stats, job)
     except (OSError, ValueError, TypeError, AttributeError):
         return False
@@ -5259,8 +9063,10 @@ _VERSION_RESTORE_MAX_N = 1000000                                # = api agent_st
 RESTORE_RERUN_TIMEOUT_S = 15 * 60
 _RESTORE_TIMEOUT_S = 120          # the synchronous step 1 (interpreter start + pandas import)
 _RESTORE_ADOPT_POLL_S = 5
-# = strategy_reporter.RERUN_ERRS: the reasons the web can put into words
-_RERUN_ERRS = ("REFUSED", "DATA", "TIMEOUT", "EXIT")
+# = strategy_reporter.RERUN_ERRS: the reasons the web can put into words. SUPERSEDED (the run
+# exited 0 but wrote nothing: the strategy file changed under it) and BUSY (a backtest of the
+# same strategy held the runner's lock for the whole quiet wait) came with 更新績效 (1.1.121)
+_RERUN_ERRS = ("REFUSED", "DATA", "TIMEOUT", "EXIT", "SUPERSEDED", "BUSY")
 _RERUN_DATA_MARKS = ("DataAccessError", "TwPublicUnavailable", "FeedNotPublished", "ERR007",
                      "ERR005", "HTTPError", "ConnectionError", "ConnectTimeout", "ReadTimeout",
                      "the feed has no rows", "BatchIncomplete", "the weight vector was zero on every bar")
@@ -5298,8 +9104,7 @@ def _versions_path(name, *parts):
 
 def _read_rerun_doc(name):
     try:
-        with open(_versions_path(name, "rerun.json"), encoding="utf-8") as f:
-            doc = json.load(f)
+        doc = atomic_file.load_json(_versions_path(name, "rerun.json"), encoding="utf-8")
     except (OSError, ValueError):
         return None
     return doc if isinstance(doc, dict) else None
@@ -5350,6 +9155,8 @@ def _rerun_log_tail(name):
 
 
 def _classify_rerun(tail):
+    if "is already running" in tail:   # runner._hold_backtest_lock after QUIET_LOCK_WAIT_S
+        return "BUSY"
     if "Backtest refused" in tail:
         return "REFUSED"
     if any(m in tail for m in _RERUN_DATA_MARKS):
@@ -5358,26 +9165,22 @@ def _classify_rerun(tail):
 
 
 def _version_code_hash(name, n):
-    """v<n>.json's code_hash (lib.strategy.code_hash: sha256 of the file bytes, 16 hex), or None."""
-    try:
-        with open(_versions_path(name, f"v{n}.json"), encoding="utf-8") as f:
-            h = json.load(f).get("code_hash")
-    except (OSError, ValueError, AttributeError):
-        return None
-    return h if isinstance(h, str) and h else None
+    """The hash v<n>'s re-run is pinned to (BLAVE_EXPECT_CODE_HASH), or None (strategy_reporter.version_code_hash)."""
+    import strategy_reporter
+    return strategy_reporter.version_code_hash(name, n)
 
 
 def _file_is_version(doc, name, n):
     """Does the strategy file still hold v<n>'s code? (what the re-run was asked to run)"""
-    import hashlib
+    import strategy_reporter
     script = doc.get("script") if isinstance(doc.get("script"), str) else ""
     want = _version_code_hash(name, n)
     try:
         with open(os.path.join(WORKSPACE, script), "rb") as f:
-            have = hashlib.sha256(f.read()).hexdigest()[:16]
+            have = f.read()
     except OSError:
         return False
-    return bool(script) and want is not None and have == want
+    return bool(script) and strategy_reporter.hash_matches(have, want)
 
 
 def _settle_rerun(name, pid, rc=None, err=None):
@@ -5518,13 +9321,17 @@ def _start_rerun(name, n, path, expect_hash=None):
                      name="restore-rerun-watch").start()
 
 
-def _record_version_event(name, n, prev, backed_up):
+def _record_version_event(name, n, prev, backed_up, kind=None):
     """state/version_events.jsonl — what agent_turn tells the agent next turn (the restore
     never passed through the conversation, and an agent rewriting strategy.py from memory
-    would silently undo it). Newest VERSION_EVENTS_KEEP lines kept."""
-    line = json.dumps({"at": time.time(), "name": name, "n": n,
-                       "prev": prev if isinstance(prev, int) and not isinstance(prev, bool) else None,
-                       "backed_up": bool(backed_up)})
+    would silently undo it). Newest VERSION_EVENTS_KEEP lines kept. `kind` "auto_backtest" = v<n>
+    was minted by the automatic re-backtest (absent = a restore, the older lines' shape)."""
+    doc = {"at": time.time(), "name": name, "n": n,
+           "prev": prev if isinstance(prev, int) and not isinstance(prev, bool) else None,
+           "backed_up": bool(backed_up)}
+    if kind:
+        doc["kind"] = kind
+    line = json.dumps(doc)
     try:
         try:
             with open(VERSION_EVENTS_PATH, encoding="utf-8") as f:
@@ -5551,8 +9358,8 @@ def _cmd_version_restore(args):
     def _run():
         with _RESTORE_LOCK:
             try:
-                with open(_versions_path(name, "index.json"), encoding="utf-8") as f:
-                    prev = json.load(f).get("current")
+                prev = atomic_file.load_json(_versions_path(name, "index.json"),
+                                             encoding="utf-8").get("current")
             except (OSError, ValueError, AttributeError):
                 prev = None
             res = _run_restore(name, n)
@@ -5572,6 +9379,1633 @@ def _cmd_version_restore(args):
                 "rerun": "started"}
 
     return Deferred(_run)
+
+
+# ── 策略改名(spec strategy-rename-2026-11-05 §5)───────────────────────────────
+# `rename_strategy {name, display_name}`: the sidebar's 改名 on the web and the desktop (both
+# views), no agent turn. lib.strategy.rename in a workspace subprocess is the one implementation:
+# the name rules, the DISPLAY_NAME rewrite, re-spelling pre-rule version hashes under the versions
+# lock. Old lib (no STRATEGY_RENAME) → UPDATE_REQUIRED: its hash counts the name, so a rename
+# would flag a live strategy as edited and mint a copy on the next backtest. The report carries
+# `renamable` only when this would be accepted, so the page normally never sends it then.
+# TURN_RUNNING / JOB_RUNNING are the race the page's own lock leaves: an agent rewriting the file
+# from memory would undo the rename; a restore's re-run is pinned to the file it started on.
+_RENAME_DISPLAY_MAX = 400   # transport bound only; lib.strategy.name_problem is the rule (60)
+_RENAME_TIMEOUT_S = 60
+_RENAME_PY = (
+    "import json, sys\n"
+    "from lib.strategy import rename\n"
+    "try:\n"
+    "    out = {'ok': True, 'result': rename(sys.argv[1], json.loads(sys.argv[2]))}\n"
+    "except Exception as e:\n"
+    "    out = {'ok': False, 'code': getattr(e, 'restore_code', None) or 'FAILED',\n"
+    "           'error': f'{type(e).__name__}: {e}'[:300]}\n"
+    f"print({_RESTORE_MARK!r} + json.dumps(out))\n"
+)
+
+
+def _chat_turn_running():
+    """Any live turn slot but a scheduled report's (those never edit a strategy file, and run
+    for minutes — refusing every rename meanwhile would read as broken)."""
+    try:
+        names = os.listdir(turn_slots.SLOTS_DIR)
+    except OSError:
+        return False
+    for n in names:
+        p = os.path.join(turn_slots.SLOTS_DIR, n)
+        if not n.startswith("slot-") or turn_slots._is_stale(p):
+            continue
+        try:
+            with open(p, encoding="utf-8") as f:
+                surface = json.load(f).get("surface")
+        except (OSError, ValueError, AttributeError):
+            surface = None   # half-written or unreadable: count it
+        if surface != "report":
+            return True
+    return False
+
+
+def _cmd_rename_strategy(args):
+    """{"name": STRATEGY_NAME, "display_name": str} → result {display_name, changed}; refusals
+    raise "ValueError: <CODE>: …" with CODE in UPDATE_REQUIRED / TURN_RUNNING / JOB_RUNNING /
+    BAD_NAME / DUPLICATE / NOT_FOUND / NOT_LITERAL / BAD_ARGS / FAILED."""
+    if not isinstance(args, dict) or set(args) != {"name", "display_name"}:
+        raise ValueError("BAD_ARGS: rename_strategy takes exactly name and display_name")
+    name, value = args["name"], args["display_name"]
+    if not isinstance(name, str) or not _VERSION_RESTORE_NAME_RE.fullmatch(name):
+        raise ValueError("BAD_ARGS: bad strategy name")
+    if not isinstance(value, str) or len(value) > _RENAME_DISPLAY_MAX:
+        raise ValueError("BAD_NAME: display_name must be a short string")
+    import strategy_reporter
+    if not strategy_reporter.lib_renames():
+        raise ValueError("UPDATE_REQUIRED: this machine's blave-agent lib cannot rename a strategy "
+                         "— update blave-agent first")
+    if _chat_turn_running():
+        raise ValueError("TURN_RUNNING: a reply is still being written on this machine")
+
+    def _run():   # a workspace interpreter importing lib: seconds, not in front of halt
+        with _RESTORE_LOCK:   # not under a restore of the same file, and its re-run seen started
+            doc = _read_rerun_doc(name)
+            if doc and doc.get("status") == "running" and _rerun_pid_alive(name, doc.get("pid")):
+                raise ValueError("JOB_RUNNING: this strategy's backtest is re-running")
+            try:
+                r = subprocess.run([_workspace_python(), "-c", _RENAME_PY, name, json.dumps(value)],
+                                   cwd=WORKSPACE, env=_strategy_subprocess_env("backtest"),
+                                   capture_output=True, encoding="utf-8", errors="replace",
+                                   timeout=_RENAME_TIMEOUT_S, **_child_kw())
+            except subprocess.TimeoutExpired:
+                raise ValueError(f"FAILED: rename did not finish within {_RENAME_TIMEOUT_S}s")
+        line = next((x for x in reversed((r.stdout or "").splitlines()) if x.startswith(_RESTORE_MARK)), None)
+        try:
+            out = json.loads(line[len(_RESTORE_MARK):]) if line else None
+        except ValueError:
+            out = None
+        if not isinstance(out, dict):
+            raise ValueError(f"FAILED: rename exited {r.returncode} — {_tail(r.stderr, 200)}")
+        if not out.get("ok"):
+            code = out.get("code") if isinstance(out.get("code"), str) and out.get("code").isupper() else "FAILED"
+            raise ValueError(f"{code}: {out.get('error') or 'rename refused'}")
+        res = out.get("result") if isinstance(out.get("result"), dict) else {}
+        if res.get("changed"):
+            _push(_ON_APPLIED, "rename")
+        shown = res.get("display_name")
+        return {"display_name": shown if isinstance(shown, str) else value.strip(),
+                "changed": res.get("changed") is True}
+
+    return Deferred(_run)
+
+
+# ── 策略搬家(電腦版「送上雲端／拉回這台電腦」)──────────────────────────────────────
+# `strategy_import {name, to?, files, env?}` / `strategy_export {name}`: the desktop's two handoff
+# buttons, no agent turn (references/cloud-handoff.md is the same procedure for an agent asked in the
+# chat). The rules live in runtime/strategy_transfer.py; this part owns the locks, the background run
+# and the hand-over.
+#   import: a NEW folder strategies/<dest>/ (never overwrite: §4a), the *.py written .handoff → verify
+#   → rename, STRATEGY_NAME / DISPLAY_NAME renumbered when <dest> ≠ <name>, the data-source keys merged
+#   into .env's managed block (cloud only), then one background run: Type A/C a quiet backtest (it is
+#   <dest>'s v1, canon strategy-versions §2), Type B a 120 s trial unless the code can place an order.
+#   The ack = the files are in place; the run's state rides the strategies report as `transfer`
+#   (strategies/<dest>/transfer.json): running → gone after a backtest that wrote stats.json, failed +
+#   a code, or the trial's result. Nothing is scheduled and no amount is set (§6C).
+#   export: the *.py of strategies/<name>/ handed to the api's staging slot for this command id
+#   (api agent_command /export); the desktop fetches them and imports locally with the same handler.
+TRANSFER_FILE = "transfer.json"      # = strategy_reporter.TRANSFER_FILE
+TRANSFER_RUN_TIMEOUT_S = RESTORE_RERUN_TIMEOUT_S
+TRANSFER_TRIAL_TIMEOUT_S = 120
+TRANSFER_TAIL = 300
+TRANSFER_VERDICT = ".transfer_verdict.json"   # strategies/<dest>/versions/: the runner's BLAVE_LOOKAHEAD_VERDICT
+TRANSFER_REFUSED = ("LOOKAHEAD", "END_PINNED", "SETTLEMENT_MASK")   # = strategy_reporter.TRANSFER_REFUSED
+_TRANSFER_LOCK = threading.Lock()    # one import at a time: two could pick the same free <dest>
+_TRANSFER_PROCS = {}                 # dest → the run Popen this process started
+
+
+def _transfer_path(name, *parts):
+    return os.path.join(WORKSPACE, "strategies", name, *parts)
+
+
+def _read_transfer_doc(name):
+    try:
+        doc = atomic_file.load_json(_transfer_path(name, TRANSFER_FILE), encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _transfer_pid_alive(name, pid):
+    proc = _TRANSFER_PROCS.get(name)
+    if proc is not None and proc.pid == pid:
+        return proc.poll() is None
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    return f"strategies/{name}/strategy.py" in _pid_cmdline(pid).replace("\\", "/")
+
+
+def _kill_transfer(name):
+    """Stop <name>'s transfer run (delete_strategy: it would recreate the folder it writes into).
+    The record goes first, under the lock _settle_transfer takes: the killed run's watcher then finds
+    nothing to settle instead of writing transfer.json back into a folder being removed."""
+    with _TRANSFER_LOCK:
+        doc = _read_transfer_doc(name)
+        try:
+            os.remove(_transfer_path(name, TRANSFER_FILE))
+        except FileNotFoundError:
+            pass
+    pid = doc.get("pid") if doc else None
+    if doc and doc.get("status") == "running" and _transfer_pid_alive(name, pid):
+        _kill_tree(pid)
+    proc = _TRANSFER_PROCS.pop(name, None)
+    if proc is not None and proc.poll() is None:
+        _kill_tree(proc.pid)
+
+
+def _stats_written_since(name, at):
+    try:
+        return os.stat(_transfer_path(name, "stats.json")).st_mtime >= at - 1
+    except OSError:
+        return False
+
+
+def _settle_transfer(name, pid, rc=None, timed_out=False):
+    """Terminal state of the run `pid` owns (a record a newer import replaced is left alone).
+    Backtest: stats.json written since it started → the record goes, stats.json is the result;
+    otherwise failed with the restore re-run's codes. Trial: exit code and output tail; still running
+    at 120 s = it started fine (`stopped_after_s`)."""
+    with _TRANSFER_LOCK:
+        doc = _read_transfer_doc(name)
+        if not doc or doc.get("pid") != pid or doc.get("status") != "running":
+            return None
+        tail = _log_tail(_transfer_path(name, "transfer.log"), TRANSFER_TAIL)
+        doc.pop("pid", None)
+        if doc.get("kind") == "backtest":
+            if not timed_out and _stats_written_since(name, doc.get("at") or 0):
+                _remove_retry(_transfer_path(name, TRANSFER_FILE), "transfer record")
+                return "done"
+            doc.update(status="failed", err="TIMEOUT" if timed_out else
+                       ("SUPERSEDED" if rc == 0 else _classify_rerun(tail)))
+            if doc["err"] == "REFUSED":
+                try:
+                    v = atomic_file.load_json(_transfer_path(name, "versions", TRANSFER_VERDICT), encoding="utf-8")
+                except (OSError, ValueError):
+                    v = None
+                code = _auto_bt_classify(1, "", v, None)[0] if isinstance(v, dict) else None
+                if code in TRANSFER_REFUSED:
+                    doc["refused"] = code
+        elif timed_out:
+            doc.update(status="done", exit=None, stopped_after_s=TRANSFER_TRIAL_TIMEOUT_S, tail=tail)
+        else:
+            doc.update(status="done" if rc == 0 else "failed", exit=rc if isinstance(rc, int) else None,
+                       tail=tail)
+            if rc != 0:
+                doc["err"] = "EXIT"
+        _write_json_atomic(_transfer_path(name, TRANSFER_FILE), doc)
+        return doc["status"]
+
+
+def _watch_transfer(name, proc, timeout):
+    rc, timed_out = None, False
+    try:
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_tree(proc.pid)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        _settle_transfer(name, proc.pid, rc, timed_out)
+    except Exception as e:
+        _log(f"transfer run watcher died: {type(e).__name__}: {e}")
+    if _TRANSFER_PROCS.get(name) is proc:
+        _TRANSFER_PROCS.pop(name, None)
+    _push(_ON_APPLIED, "transfer run")
+
+
+def _adopt_transfer(name, pid, deadline):
+    try:
+        while _transfer_pid_alive(name, pid) and time.time() < deadline:
+            time.sleep(_RESTORE_ADOPT_POLL_S)
+        timed_out = _transfer_pid_alive(name, pid)
+        if timed_out:
+            _kill_tree(pid)
+        _settle_transfer(name, pid, None, timed_out)
+    except Exception as e:
+        _log(f"adopted transfer watcher died: {type(e).__name__}: {e}")
+    _push(_ON_APPLIED, "transfer run")
+
+
+def _resume_transfer_watch():
+    """At listener start: a transfer run that outlived the previous process gets a watcher again; a
+    dead one is settled — otherwise the page shows it running forever."""
+    sdir = os.path.join(WORKSPACE, "strategies")
+    try:
+        names = sorted(os.listdir(sdir))
+    except OSError:
+        return
+    for name in names:
+        if not strategy_transfer.NAME_RE.fullmatch(name):
+            continue
+        doc = _read_transfer_doc(name)
+        if not doc or doc.get("status") != "running":
+            continue
+        pid = doc.get("pid")
+        limit = TRANSFER_TRIAL_TIMEOUT_S if doc.get("kind") == "trial" else TRANSFER_RUN_TIMEOUT_S
+        if _transfer_pid_alive(name, pid):
+            threading.Thread(target=_adopt_transfer, args=(name, pid, (doc.get("at") or 0) + limit),
+                             daemon=True, name="transfer-adopt").start()
+        else:
+            try:
+                _settle_transfer(name, pid)
+            except Exception as e:
+                _log(f"transfer settle failed: {type(e).__name__}: {e}")
+
+
+def _start_transfer_run(dest, kind, origin, expect_hash):
+    """The one run of an import, detached: `backtest` (quiet, BLAVE_MODE=backtest — v1 of <dest>) or
+    `trial` (Type B, at most 120 s)."""
+    script = f"strategies/{dest}/strategy.py"
+    popen_kw = {"start_new_session": True} if platform.system() != "Windows" else {
+        "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    extra = {"PYTHONUNBUFFERED": "1", "PYTHONPATH": WORKSPACE}
+    # Both kinds run BLAVE_MODE=backtest, the trial too. Without BLAVE_MODE lib/runner infers live
+    # from the 下單設定 of whatever STRATEGY_NAME the code ends up with, and a live run writes that
+    # strategy's state.json, which the reconciler trades. In backtest mode runner never writes
+    # state.json and the reconciler never sees a tick, whichever name the code points at.
+    env = _strategy_subprocess_env("backtest", BLAVE_QUIET="1", **extra)
+    if kind == "backtest":
+        env["BLAVE_EXPECT_CODE_HASH"] = expect_hash
+        # which check refused it (_settle_transfer → `refused`): the page names it instead of guessing
+        env["BLAVE_LOOKAHEAD_VERDICT"] = f"strategies/{dest}/versions/{TRANSFER_VERDICT}"
+        try:
+            os.remove(_transfer_path(dest, "versions", TRANSFER_VERDICT))
+        except OSError:
+            pass
+    at = int(time.time())
+    with atomic_file.open_truncate(_transfer_path(dest, "transfer.log")) as logf:
+        proc = subprocess.Popen([_workspace_python(), script], cwd=WORKSPACE, env=env,
+                                stdout=logf, stderr=logf, **_child_kw(**popen_kw))
+    try:
+        _write_json_atomic(_transfer_path(dest, TRANSFER_FILE),
+                           {"kind": kind, "status": "running", "at": at, "pid": proc.pid, "from": origin})
+    except OSError as e:
+        _kill_tree(proc.pid)
+        raise ValueError(f"FAILED: could not record the run ({type(e).__name__})")
+    _TRANSFER_PROCS[dest] = proc
+    threading.Thread(target=_watch_transfer, daemon=True, name="transfer-run",
+                     args=(dest, proc, TRANSFER_RUN_TIMEOUT_S if kind == "backtest" else TRANSFER_TRIAL_TIMEOUT_S)
+                     ).start()
+
+
+def _transfer_write(dest, files):
+    """strategies/<dest>/ created here (exclusive: an existing folder is never written into), each
+    file as <f>.handoff → read back and hash-checked → renamed into place. Any failure removes exactly
+    what this call wrote and the folder it created, then raises."""
+    folder = _transfer_path(dest)
+    os.mkdir(folder)
+    written = []
+    try:
+        for f, raw, _ in files:
+            tmp, final = os.path.join(folder, f + ".handoff"), os.path.join(folder, f)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
+            written.append(tmp)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+            with open(tmp, "rb") as fh:
+                if hashlib.sha256(fh.read()).hexdigest() != hashlib.sha256(raw).hexdigest():
+                    raise OSError(f"{f} did not read back as written")
+            os.replace(tmp, final)
+            written[-1] = final
+    except Exception:
+        for p in reversed(written):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+        raise
+
+
+def _transfer_env(env):
+    """§5 on this machine's .env, under the same lock as every other .env writer → written names."""
+    path = os.path.join(WORKSPACE, ".env")
+    with _env_lock():
+        try:
+            with open(path, encoding="utf-8") as f:
+                old = f.read()
+        except FileNotFoundError:
+            old = ""
+        except OSError as e:
+            raise RuntimeError(f".env unreadable ({type(e).__name__})")
+        text, written = strategy_transfer.merge_env_text(old, env)
+        with atomic_file.replacing(path, perm=0o600, prepare=_env_acl) as f:
+            f.write(text)
+        _sweep_env_temps()
+    return written
+
+
+def _cmd_strategy_import(args):
+    """→ Deferred; ack result {dest, type, renamed, still_names, keys?, run, can_order?, order_lines?,
+    syntax_errors?, missing_keys?}. Refusals before anything is written raise "<CODE>: …" with CODE in
+    BAD_ARGS / BAD_FILES / TOO_LARGE / NOT_UTF8 / NOT_PORTABLE / NAME_MISMATCH / NO_STRATEGY_NAME /
+    CHECK_FAILED / NO_FREE_NAME. `run`: "backtest" / "trial" started; "not_run" (Type B that can place
+    an order, or does not compile); "keys_failed" (a key could not be written: nothing is run, the
+    strategy cannot fetch its data without it — §5)."""
+    name, start, files, env = strategy_transfer.import_args(args, _local_mode(), WORKSPACE)
+    origin = "cloud" if _local_mode() else "desktop"
+
+    def _run():
+        missing = strategy_transfer.missing_modules([t for _, _, t in files], WORKSPACE, local=_local_mode())
+        if missing:
+            raise strategy_transfer.Refused("NOT_PORTABLE", ", ".join(missing))
+        named = strategy_transfer.check_name(files, name) is not None
+        with _TRANSFER_LOCK:
+            taken = strategy_transfer.taken_check(WORKSPACE)
+            dest, k = name, start
+            while True:
+                while taken(dest):
+                    if k > start + 999:
+                        raise strategy_transfer.Refused("NO_FREE_NAME", name)
+                    dest, k = strategy_transfer.candidate(name, k), k + 1
+                if dest == name:
+                    out, still = files, []
+                elif named:
+                    out, still = strategy_transfer.rename(files, name, dest)
+                else:
+                    out, still = files, strategy_transfer.still_naming(files, name)
+                try:
+                    _transfer_write(dest, out)
+                    break
+                except FileExistsError:   # the folder appeared after the check (an agent turn): next name
+                    if os.path.lexists(_transfer_path(dest)):
+                        dest, k = strategy_transfer.candidate(name, k), k + 1
+                        continue
+                    raise
+        text = next(t for f, _, t in out if f == "strategy.py")
+        kind = strategy_transfer.strategy_type(text)
+        result = {"dest": dest, "type": kind, "renamed": dest != name, "still_names": still}
+        if env:
+            try:
+                result["keys"] = _transfer_env(env)
+            except Exception as e:
+                _log(f"strategy_import {dest}: keys not written: {type(e).__name__}")
+                result.update(keys=[], run="keys_failed")
+                _push(_ON_APPLIED, "strategy import")
+                return result
+        if kind == "B":
+            bad, hits = strategy_transfer.order_scan(out)
+            result.update(can_order=bool(hits), order_lines=hits, syntax_errors=bad)
+            if bad or hits:
+                result["run"] = "not_run"
+                _push(_ON_APPLIED, "strategy import")
+                return result
+        raw = next(r for f, r, _ in out if f == "strategy.py")
+        _start_transfer_run(dest, "trial" if kind == "B" else "backtest", origin,
+                            hashlib.sha256(raw).hexdigest()[:16])
+        result["run"] = "trial" if kind == "B" else "backtest"
+        _push(_ON_APPLIED, "strategy import")
+        return result
+
+    return Deferred(_run)
+
+
+def _cmd_strategy_export(args, cmd_id):
+    """→ Deferred; reads strategies/<name>/*.py and hands them to the api's staging slot for `cmd_id`.
+    Ack result {name, type, files: [{f, sha256}], left_behind}: the hashes the desktop checks what it
+    fetches against. Refusals: BAD_ARGS / NO_SOURCE / BAD_FILES / TOO_LARGE / NOT_UTF8 / HANDOVER."""
+    if not isinstance(args, dict) or set(args) != {"name"}:
+        raise strategy_transfer.Refused("BAD_ARGS", "strategy_export takes exactly name")
+    name = args["name"]
+    if not isinstance(cmd_id, str) or not re.fullmatch(r"[0-9a-f]{32}", cmd_id):
+        raise strategy_transfer.Refused("BAD_ARGS", "no command id to hand the files over under")
+
+    def _run():
+        files, left = strategy_transfer.collect_export(WORKSPACE, name)
+        text = base64.b64decode(next(x["b64"] for x in files if x["f"] == "strategy.py")).decode("utf-8")
+        body = json.dumps({"id": cmd_id, "name": name, "files": files, "left_behind": left}).encode()
+        req = urllib.request.Request(API_BASE + "/export", data=body, headers={
+            "Content-Type": "application/json", "x-api-key": f"proxy-{PROXY_TOKEN}"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                resp.read()
+        except urllib.error.HTTPError as e:
+            raise strategy_transfer.Refused("HANDOVER", f"the api answered {e.code}")
+        except (OSError, ValueError) as e:
+            raise strategy_transfer.Refused("HANDOVER", type(e).__name__)
+        return {"name": name, "type": strategy_transfer.strategy_type(text),
+                "files": [{"f": x["f"], "sha256": x["sha256"]} for x in files], "left_behind": left}
+
+    return Deferred(_run)
+
+
+# ── 更新績效(performance refresh)────────────────────────────────────────────────
+# `stats_refresh {names: [...]}`: the workspace's 更新績效 button (one name) and the manager
+# table's chip (every stale member), no agent turn; every Type A/C strategy with a stats.json,
+# deployed or not. Deployed (a key of the 下單設定 `amounts`, same membership as the scheduler):
+# a live tick writes state.json only (blave-agent lib/runner.py: the performance block was most
+# of every tick's CPU), so stats.json is refreshed here instead — the same strategy file run as
+# a live tick plus BLAVE_STATS_REFRESH=1: same data path as the tick, MCPT and Generated At
+# carried over, no version minted, state.json untouched. Not deployed: the backtest re-run on
+# today's data, the same quiet backtest a restore starts (BLAVE_MODE=backtest BLAVE_QUIET=1;
+# canon §2 mints nothing for code that equals a stored version; a never-versioned strategy
+# mints its v1 — a first version, not an edit). A file whose code equals none of an existing
+# history would mint — that is a new backtest, not a refresh: CODE_CHANGED, not run.
+# The ack says what was queued; each strategy's progress rides the strategies report as
+# `perf.refresh` (strategies/<name>/perf_refresh.json, read by strategy_reporter): running →
+# gone on success, failed + a code otherwise — the same four codes as a restore's re-run, so
+# the page reuses those strings. The pre-report sweep (_start_report_job) runs the live path for
+# every deployed Type A/C strategy and nothing else, one at a time; the button / chip queue
+# runs several at once, as many as runtime/refresh_capacity.py allows before each start (Wei
+# 10-14). An old lib (live tick still rewriting stats.json) runs the live command as an
+# ordinary live tick: it writes stats.json too.
+STATS_REFRESH_ENV = "BLAVE_STATS_REFRESH"            # = lib/runner.STATS_REFRESH_ENV
+# `exec_test: true` (one name: the 成交測試 tab's button) → "1" for that run; every other strategy
+# subprocess gets "0" (_strategy_subprocess_env), so a sweep, a restore re-run or the 更新績效
+# button never computes the grid. Spec lag-test-tab-2026-10-26 §4 / §5-2.
+EXEC_TEST_ENV = "BLAVE_EXEC_TEST"                    # = lib/runner.EXEC_TEST_ENV
+STATS_REFRESH_TIMEOUT_S = 1200                       # = manager/wait_for_bar.RUN_TIMEOUT_SECONDS
+# The sweep as a whole: a cold 1-min cache on a 1 GB box took 11 minutes per strategy
+# (10-06); five of those in front of a morning report would make it an hour late.
+STATS_REFRESH_BUDGET_S = 600
+# The sweep skips a stats.json younger than this: the button was just pressed, or two jobs
+# fired on the same minute. Not a tick throttle — the tick never writes the file.
+STATS_REFRESH_MIN_AGE_S = 3600
+STATS_REFRESH_MAX_NAMES = 50
+PERF_REFRESH_FILE = "perf_refresh.json"              # = strategy_reporter.PERF_REFRESH_FILE
+_STATS_REFRESH_NAME_RE = _VERSION_RESTORE_NAME_RE
+class _RefreshSlots:
+    """Who may run a refresh subprocess. The button / chip queue takes SHARED slots, as many at
+    once as refresh_capacity.may_start allows (re-judged before each start); the pre-report
+    sweep takes the machine EXCLUSIVELY, one strategy at a time, as before. The lock-shaped
+    acquire/release/locked are the exclusive side (what the sweep and older callers use)."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._excl = False
+        self._paused = 0   # the sweep is on: no NEW shared start (running ones finish)
+        self.active = {}   # name -> [estimate_mb, now_mb] of shared runs
+
+    def acquire(self, blocking=True, timeout=-1):
+        end = None if timeout is None or timeout < 0 else time.monotonic() + timeout
+        with self._cond:
+            while self._excl or self.active:
+                if not blocking:
+                    return False
+                left = None if end is None else end - time.monotonic()
+                if left is not None and left <= 0:
+                    return False
+                self._cond.wait(left)
+            self._excl = True
+            return True
+
+    def release(self):
+        with self._cond:
+            self._excl = False
+            self._cond.notify_all()
+
+    def locked(self):
+        with self._cond:
+            return self._excl or bool(self.active)
+
+    def acquire_shared(self, name, estimate_mb, poll_s=2.0):
+        """Block until `name` may start beside what runs; free memory changes without telling
+        us, so the wait re-reads it every poll_s."""
+        with self._cond:
+            while self._excl or self._paused or not refresh_capacity.may_start(
+                    estimate_mb, [tuple(v) for v in self.active.values()]):
+                self._cond.wait(poll_s)
+            self.active[name] = [estimate_mb, 0]
+
+    def pause_shared(self):
+        """The pre-report sweep: button batches keep coming would otherwise take the machine
+        between its strategies and starve it to its deadline. New shared starts wait until
+        resume_shared; the ones already running finish."""
+        with self._cond:
+            self._paused += 1
+
+    def resume_shared(self):
+        with self._cond:
+            self._paused = max(0, self._paused - 1)
+            self._cond.notify_all()
+
+    def note_rss(self, name, mb):
+        with self._cond:
+            if name in self.active and mb:
+                self.active[name][1] = max(self.active[name][1], mb)
+
+    def release_shared(self, name):
+        with self._cond:
+            self.active.pop(name, None)
+            self._cond.notify_all()
+
+
+_STATS_REFRESH_LOCK = _RefreshSlots()   # refresh subprocesses: shared (button queue) / exclusive (sweep)
+_PERF_PENDING = set()                    # names queued or running in this process
+_PERF_PENDING_LOCK = threading.Lock()
+
+
+def _stats_refresh_args(args):
+    """(names, exec_test) — the same shape the api checks (agent_command._stats_refresh_args_error).
+    `retry: true` (one name, never with exec_test) is the picker's 〔再跑一次〕: _cmd_stats_refresh reads it."""
+    if not isinstance(args, dict) or set(args) not in ({"names"}, {"names", "exec_test"}, {"names", "retry"}):
+        raise ValueError("BAD_ARGS: stats_refresh takes names and optionally exec_test or retry")
+    names = args["names"]
+    if not isinstance(names, list) or not 1 <= len(names) <= STATS_REFRESH_MAX_NAMES:
+        raise ValueError(f"BAD_ARGS: names must list 1–{STATS_REFRESH_MAX_NAMES} strategies")
+    if any(not isinstance(n, str) or not _STATS_REFRESH_NAME_RE.fullmatch(n) for n in names):
+        raise ValueError("BAD_ARGS: bad strategy name")
+    if len(set(names)) != len(names):
+        raise ValueError("BAD_ARGS: duplicate strategy name")
+    if "exec_test" in args and (args["exec_test"] is not True or len(names) != 1):
+        raise ValueError("BAD_ARGS: exec_test is true and takes exactly one name")
+    if "retry" in args and (args["retry"] is not True or len(names) != 1):
+        raise ValueError("BAD_ARGS: retry is true and takes exactly one name")
+    return names, "exec_test" in args
+
+
+def _stats_path(name):
+    return os.path.join(WORKSPACE, "strategies", name, "stats.json")
+
+
+def _perf_path(name):
+    return os.path.join(WORKSPACE, "strategies", name, PERF_REFRESH_FILE)
+
+
+def _mark_perf(name, status, err=None, why=None, exec_test=False):
+    # the strategy was deleted while its refresh ran: a record now would recreate the folder as a ghost
+    if not os.path.isdir(os.path.join(WORKSPACE, "strategies", name)):
+        return
+    doc = {"status": status, "at": int(time.time())}
+    if status == "running":
+        doc["pid"] = os.getpid()   # whose run: a record from a process that is gone is settled at start
+        if exec_test:
+            doc["exec_test"] = True   # 成交測試: the desktop's scheduled update names it apart from 更新績效
+    if err:
+        doc["err"] = err
+    if why:
+        doc["why"] = why
+    _write_json_atomic(_perf_path(name), doc)
+
+
+def _deployed_names():
+    """The 下單設定's strategy names (portfolio_config.json `amounts` keys, amount 0 included —
+    the picker schedules on pick), validated like every other read of that file. Empty when
+    there is no portfolio yet (nothing deployed); None when the file is there but unreadable —
+    the callers must not guess who is live from that (a deployed strategy taken for undeployed
+    would get a backtest: Generated At restamped, MCPT re-run)."""
+    try:
+        amounts = atomic_file.load_json(
+            os.path.join(WORKSPACE, "manager", "portfolio_config.json")).get("amounts") or {}
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(amounts, dict):
+        return None
+    return {k for k in amounts if isinstance(k, str) and _STATS_REFRESH_NAME_RE.fullmatch(k)}
+
+
+def _refresh_plan(name):
+    """(code_hash, None) when re-running an undeployed strategy's backtest is a refresh — the
+    file equals a stored version (canon §2 mints nothing; either hash form, the DISPLAY_NAME line
+    not counting), or the strategy has no versions yet (that backtest mints v1: a first version,
+    not an edit); the raw hash (sha256 of the bytes, 16 hex) pins the run. (None, skip code) otherwise: CODE_CHANGED = the
+    file equals none of an existing history (edited since the last backtest, the run would mint);
+    INDEX_BROKEN = the index is there but unreadable, or an entry has no code_hash, so nothing
+    can be told; NOT_RUNNABLE = the file itself cannot be read."""
+    import strategy_reporter
+    try:
+        with open(os.path.join(WORKSPACE, "strategies", name, "strategy.py"), "rb") as f:
+            src = f.read()
+    except OSError:
+        return None, "NOT_RUNNABLE"
+    # the raw hash pins the run: every runner takes it (a renaming one compares either form)
+    have = strategy_reporter.raw_code_hash(src)
+    try:
+        items = atomic_file.load_json(_versions_path(name, "index.json"), encoding="utf-8").get("items") or []
+        if not isinstance(items, list):
+            raise ValueError("items")
+    except OSError:
+        return have, None   # never versioned
+    except (ValueError, AttributeError):
+        return None, "INDEX_BROKEN"
+    stored = [i.get("code_hash") if isinstance(i, dict) else None for i in items]
+    if not stored or any(strategy_reporter.hash_matches(src, h) for h in stored):
+        return have, None
+    return None, "INDEX_BROKEN" if any(not isinstance(h, str) or not h for h in stored) else "CODE_CHANGED"
+
+
+def _refresh_stats(name, timeout, backtest_hash=None, exec_test=False):
+    """One strategy's performance refresh, synchronously (callers hold _STATS_REFRESH_LOCK).
+    `backtest_hash` (the file's code_hash, _refresh_plan) = a quiet backtest of an undeployed
+    strategy; None = the live refresh. Returns stats.json's new mtime (epoch seconds);
+    RuntimeError "<CODE>: …" with CODE in _RERUN_ERRS otherwise (the log tail classified like
+    a restore's re-run; SUPERSEDED when the run exited 0 without touching stats.json — the
+    runner discards a run whose strategy file changed under it, both paths). `exec_test`: the
+    run also computes the 成交測試 grid (EXEC_TEST_ENV "1"), both paths."""
+    script = os.path.join("strategies", name, "strategy.py")
+    before = _stats_sig(name)
+    xt = {EXEC_TEST_ENV: "1" if exec_test else "0"}
+    if backtest_hash:
+        # BLAVE_EXPECT_CODE_HASH: an edit landing between the ack and the child's import would
+        # otherwise mint (runner._superseded closes exactly that gap, as for a restore's re-run)
+        env = _strategy_subprocess_env("backtest", BLAVE_QUIET="1", BLAVE_EXPECT_CODE_HASH=backtest_hash,
+                                       PYTHONPATH=WORKSPACE, **xt)
+    else:
+        env = _strategy_subprocess_env("live", **{STATS_REFRESH_ENV: "1", "PYTHONPATH": WORKSPACE}, **xt)
+    rc, out, err, seconds, peak = _run_measured(name, [_workspace_python(), script], env, timeout)
+    sdir = os.path.join(WORKSPACE, "strategies", name)
+    if rc is None:
+        refresh_capacity.write_cost(sdir, peak, None)
+        raise RuntimeError(f"TIMEOUT: performance refresh of {name} did not finish within {timeout:.0f}s")
+    if rc != 0:
+        refresh_capacity.write_cost(sdir, peak, None)
+        tail = _tail(err) or _tail(out)
+        exc = RuntimeError(f"{_classify_rerun(tail)}: {tail or f'exited {rc}'}")
+        # DATA also covers network errors; DataAccessError alone means the shell withheld the key, and
+        # its reason lets the desktop page say why (perf_refresh.json `why`; the reporter drops it)
+        if "DataAccessError" in tail:
+            exc.data_why = env.get("BLAVE_DATA_ACCESS_WHY") or "unknown"
+        raise exc
+    refresh_capacity.write_cost(sdir, peak, seconds)
+    after = _stats_sig(name)
+    if after is None:
+        raise RuntimeError("EXIT: the run wrote no stats.json")
+    if after == before:
+        raise RuntimeError(f"SUPERSEDED: the run of {name} wrote nothing — its strategy file changed under it")
+    return int(after[0] // 1_000_000_000)
+
+
+class _RunCancelled(Exception):
+    """_run_measured's `cancel` turned true: the child was killed and reaped, nothing to classify."""
+
+
+def _run_measured(name, argv, env, timeout, low=False, cancel=None, on_start=None):
+    """subprocess.run(capture_output, timeout) plus the child's peak memory and wall time:
+    (returncode or None on timeout — the child killed —, stdout, stderr, seconds, peak_mb).
+    `low`: the child runs below normal priority (POSIX nice 10, Windows BELOW_NORMAL) so the
+    reconciler and the live ticks go first, in its own process group, and a timeout or `cancel` kills
+    the whole tree (_kill_tree, as a restore's re-run): on Windows a venv's python is a launcher, and
+    killing that alone leaves the interpreter running with the strategy's backtest lock.
+    `cancel`: asked every AUTO_BT_YIELD_POLL_S; true → the child is killed and reaped and
+    _RunCancelled raised. `on_start(pid)`: called once the child exists (the automatic re-backtest
+    records it, so a listener that dies under it leaves a pid the next one can stop).
+    POSIX reaps with os.wait4, whose rusage carries that one child's own ru_maxrss — exact, no
+    matter how short the run (sampling a 2-s poll would miss it). Windows reads the peak working
+    set off the process handle. Meanwhile the current size is fed to the slots for the growth
+    term. Output goes to temp files, not pipes: polling must not stall a chatty child."""
+    import tempfile
+    t0 = time.monotonic()
+    peak = 0
+    posix = hasattr(os, "wait4")
+    own = {} if not low else {"start_new_session": True} if os.name != "nt" else {
+        "creationflags": 0x4000 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}   # BELOW_NORMAL_PRIORITY_CLASS
+    with tempfile.TemporaryFile() as fo, tempfile.TemporaryFile() as fe:
+        p = subprocess.Popen(argv, cwd=WORKSPACE, env=env, stdout=fo, stderr=fe, **_child_kw(**own))
+        refresh_capacity.demote_oom(p.pid)
+        if on_start is not None:
+            try:
+                on_start(p.pid)
+            except Exception as e:
+                _log(f"run start hook failed: {type(e).__name__}")
+        if low and hasattr(os, "setpriority"):
+            try:
+                os.setpriority(os.PRIO_PROCESS, p.pid, 10)
+            except OSError:
+                pass
+        step = refresh_capacity.sample_interval() if not posix else refresh_capacity.SAMPLE_S
+        rc = None
+        asked = t0
+        while True:
+            if posix:
+                pid, status, ru = os.wait4(p.pid, os.WNOHANG)
+                if pid:
+                    rc = p.returncode = os.waitstatus_to_exitcode(status)
+                    peak = max(peak, refresh_capacity.maxrss_mb(ru.ru_maxrss))
+                    break
+            else:
+                try:
+                    rc = p.wait(0)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+            if platform.system() != "Darwin":   # macOS: `ps` per sample is not worth it
+                mb = refresh_capacity.rss_mb(p)
+                if mb:
+                    peak = max(peak, mb)
+                    _STATS_REFRESH_LOCK.note_rss(name, mb)
+            stop = False
+            if cancel is not None and time.monotonic() - asked >= AUTO_BT_YIELD_POLL_S:
+                asked = time.monotonic()
+                stop = bool(cancel())
+            if stop or time.monotonic() - t0 > timeout:
+                if low:
+                    _kill_tree(p.pid)
+                else:
+                    p.kill()
+                if posix:
+                    _pid, _st, ru = os.wait4(p.pid, 0)
+                    p.returncode = -9
+                    peak = max(peak, refresh_capacity.maxrss_mb(ru.ru_maxrss))
+                else:
+                    p.wait()
+                if stop:
+                    raise _RunCancelled()
+                rc = None
+                break
+            time.sleep(step)
+        if not posix:
+            mb = refresh_capacity.rss_mb(p)   # the peak, read off the handle after exit
+            if mb:
+                peak = max(peak, mb)
+
+        def text(f):
+            f.seek(0)
+            return f.read().decode("utf-8", "replace")
+        return rc, text(fo), text(fe), time.monotonic() - t0, peak
+
+
+def _stats_sig(name):
+    """(mtime_ns, size) of stats.json, or None — did the run write it? (an os.replace always
+    moves both; comparing existence alone takes a discarded run for a success)"""
+    try:
+        st = os.stat(_stats_path(name))
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size
+
+
+def _refresh_one(name, deadline, what, backtest_hash=None, shared=False, exec_test=False):
+    """Refresh `name` with the record the page reads: running while it runs, gone on success,
+    failed + code otherwise. `deadline` (monotonic) bounds the lock wait and the run; None =
+    no budget (the button). `shared`: the caller already holds a shared slot (the button queue);
+    otherwise the machine is taken exclusively (the sweep). Returns True on success."""
+    _mark_perf(name, "running", exec_test=exec_test)
+    wait = None if deadline is None else max(0.0, deadline - time.monotonic())
+    if not shared and not _STATS_REFRESH_LOCK.acquire(timeout=-1 if wait is None else wait):
+        # not this strategy's failure: the sweep's budget went to whoever held the machine
+        _remove_retry(_perf_path(name), "performance refresh record")
+        _log(f"{what}: {name} not refreshed: another refresh held the machine for the whole budget")
+        return False
+    try:
+        # a backtest re-runs MCPT and the lookahead check: the restore re-run's budget, not the tick's
+        timeout = RESTORE_RERUN_TIMEOUT_S if backtest_hash else STATS_REFRESH_TIMEOUT_S
+        if deadline is not None:
+            timeout = max(1.0, min(timeout, deadline - time.monotonic()))
+        _refresh_stats(name, timeout, backtest_hash, exec_test)
+    except Exception as e:
+        code = str(e).split(":", 1)[0]
+        _mark_perf(name, "failed", code if code in _RERUN_ERRS else "EXIT", getattr(e, "data_why", None))
+        _log(f"{what}: {name} not refreshed: {str(e)[:300]}")
+        return False
+    finally:
+        if not shared:
+            _STATS_REFRESH_LOCK.release()
+    _remove_retry(_perf_path(name), "performance refresh record")
+    return True
+
+
+def _refresh_order(queued):
+    """Shortest last run first (strategies/<name>/.perf_cost.json), never-measured last; ties
+    keep the order asked for."""
+    def key(item):
+        s = refresh_capacity.last_seconds(os.path.join(WORKSPACE, "strategies", item[1][0]))
+        return (s is None, s or 0.0, item[0])
+    return [x for _, x in sorted(enumerate(queued), key=key)]
+
+
+def _run_refresh_queue(queued):
+    """Start each queued refresh as soon as refresh_capacity allows (a shared slot), shortest
+    first; several run at once. A name is in _PERF_PENDING from the ack until its run ends, so
+    the same strategy never runs twice at once (button, chip or sweep)."""
+    def one(name, backtest_hash, exec_test):
+        try:
+            _refresh_one(name, None, "stats refresh", backtest_hash, shared=True, exec_test=exec_test)
+        finally:
+            _STATS_REFRESH_LOCK.release_shared(name)
+            with _PERF_PENDING_LOCK:
+                _PERF_PENDING.discard(name)
+            # per strategy: a deployed strategy's stats.json is tracked by existence only
+            # (strategy_reporter._stats_marker), nothing else would carry the new numbers
+            _push(_ON_APPLIED, "stats refresh")
+
+    workers = []
+    for name, backtest_hash, exec_test in _refresh_order(queued):
+        est = refresh_capacity.estimate_mb(os.path.join(WORKSPACE, "strategies", name))
+        _STATS_REFRESH_LOCK.acquire_shared(name, est)
+        t = threading.Thread(target=one, args=(name, backtest_hash, exec_test), daemon=True,
+                             name=f"stats-refresh-{name}")
+        try:
+            t.start()
+        except RuntimeError as e:   # no thread to be had: give the slot and the name back
+            _STATS_REFRESH_LOCK.release_shared(name)
+            with _PERF_PENDING_LOCK:
+                _PERF_PENDING.discard(name)
+            _mark_perf(name, "failed", "EXIT")
+            _log(f"stats refresh: {name} not started: {e}")
+            continue
+        workers.append(t)
+    for t in workers:
+        t.join()
+
+
+def _cmd_stats_refresh(args):
+    """{"names": [STRATEGY_NAME, …], "exec_test"?: true} → queue a performance refresh of each
+    (exec_test: one name, the run also computes the 成交測試 grid — a name already queued or
+    running is BUSY like any other, never merged into that run); ack result
+    {started: [names], skipped: {name: CODE}} with CODE in NOT_RUNNABLE (not a Type A/C
+    strategy — a Type B script places its own orders, running it IS trading) / NO_STATS (never
+    backtested, or restore() stashed the results: canon §5 leaves that to the next backtest) /
+    CODE_CHANGED (not deployed, and the file equals none of its stored versions: the re-run would
+    be a new backtest and mint — the user backtests first; a never-versioned strategy is let
+    through, its v1 is a first version) / INDEX_BROKEN (not deployed, versions/index.json there
+    but unreadable or an entry without code_hash: can't tell) / BUSY (already queued or
+    running); CONFIG_UNREADABLE for the whole batch when portfolio_config.json is there but
+    unreadable (who is live cannot be told, and a deployed strategy must not get a backtest).
+    Shape errors raise "ValueError: BAD_ARGS: …". The runs' own outcome is perf.refresh in the
+    strategies report, not the ack.
+    `retry: true` (one name; the picker's 〔再跑一次〕): an unfunded strategy edited since its last
+    successful backtest is handed to the automatic re-backtest instead (_auto_bt_retry: the failure
+    the button answers is forgotten, the strategy runs first) and the ack adds `auto: [name]`; its
+    skipped code stays CODE_CHANGED, as an old page reads it. Without `retry` such a strategy is
+    CODE_CHANGED as before and left to the watcher."""
+    names, exec_test = _stats_refresh_args(args)
+    deployed = _deployed_names()
+    if deployed is None:
+        return {"started": [], "skipped": {n: "CONFIG_UNREADABLE" for n in names}}
+    ac, _b = _split_by_type(set(names))
+    if args.get("retry") is True and names[0] in ac and _auto_bt_retry(names[0]):
+        _push(_ON_APPLIED, "auto re-backtest queued")
+        return {"started": [], "skipped": {names[0]: "CODE_CHANGED"}, "auto": [names[0]]}
+    started, queued, skipped = [], [], {}
+    for name in names:
+        if name not in ac:
+            skipped[name] = "NOT_RUNNABLE"
+            continue
+        if not os.path.isfile(_stats_path(name)):
+            skipped[name] = "NO_STATS"
+            continue
+        backtest_hash = None
+        if name not in deployed:
+            backtest_hash, skip = _refresh_plan(name)
+            if skip:
+                skipped[name] = skip
+                continue
+        with _PERF_PENDING_LOCK:
+            if name in _PERF_PENDING:
+                skipped[name] = "BUSY"
+                continue
+            _PERF_PENDING.add(name)
+        _mark_perf(name, "running", exec_test=exec_test)   # every queued one reads 更新中 from the ack-time push on
+        started.append(name)
+        queued.append((name, backtest_hash, exec_test))
+    if started:
+        threading.Thread(target=_run_refresh_queue, args=(queued,), daemon=True,
+                         name="stats-refresh").start()
+        _push(_ON_APPLIED, "stats refresh queued")
+    return {"started": started, "skipped": skipped}
+
+
+def _refresh_live_stats(reason):
+    """Refresh every live Type A/C strategy's performance, one at a time, inside
+    STATS_REFRESH_BUDGET_S. Same membership as the scheduler (_run_scheduler_cycle: the
+    `amounts` keys, Type A/C only) but nothing while no venue is bound; skips a strategy with no
+    stats.json (canon §5), one refreshed within STATS_REFRESH_MIN_AGE_S, or one the button
+    already has in flight. Failures are recorded per strategy and the sweep moves on."""
+    if not _bound_venue():
+        return
+    deployed = _deployed_names()
+    if not deployed:   # no portfolio, or unreadable: nothing to sweep / nobody to guess about
+        return
+    # an automatic re-backtest of an unfunded strategy gives the machine up to the live ones' sweep
+    # (it is killed and runs again after; never started while the sweep runs)
+    _AUTO_BT_SWEEP.set()
+    try:
+        _auto_bt_wait_stopped(AUTO_BT_SWEEP_WAIT_S)
+        if _STATS_REFRESH_LOCK.locked():
+            # a button refresh (up to 15 min for an undeployed backtest) holds the machine: the
+            # budget would go to waiting, and that is not any member's failure — the report runs
+            # on the numbers it has
+            _log(f"performance sweep ({reason}): skipped, a refresh is running")
+            return
+        ac_names, _b = _split_by_type(deployed)
+        deadline = time.monotonic() + STATS_REFRESH_BUDGET_S
+        now = time.time()
+        touched = 0
+        _STATS_REFRESH_LOCK.pause_shared()   # button batches wait for the sweep, not the reverse
+        try:
+            touched = _sweep_members(sorted(ac_names), deadline, now, reason)
+        finally:
+            _STATS_REFRESH_LOCK.resume_shared()
+    finally:
+        _AUTO_BT_SWEEP.clear()
+    if touched:
+        _push(_ON_APPLIED, "stats refresh (sweep)")
+
+
+def _sweep_members(names, deadline, now, reason):
+    touched = 0
+    for name in names:
+        try:
+            age = now - os.stat(_stats_path(name)).st_mtime
+        except OSError:
+            continue   # never backtested / results stashed by a restore: not ours to recreate
+        if age < STATS_REFRESH_MIN_AGE_S:
+            continue
+        if time.monotonic() >= deadline:
+            _log(f"performance sweep ({reason}): budget spent, {name} and later skipped")
+            break
+        with _PERF_PENDING_LOCK:
+            if name in _PERF_PENDING:
+                continue
+            _PERF_PENDING.add(name)
+        try:
+            _refresh_one(name, deadline, f"performance sweep ({reason})")
+        finally:
+            with _PERF_PENDING_LOCK:
+                _PERF_PENDING.discard(name)
+        touched += 1
+    return touched
+
+
+def _resume_perf_refresh():
+    """At listener start: a perf_refresh.json still `running` was written by a process that is
+    gone (its subprocess died with it) — settle it as failed, or the page reads 更新中 forever."""
+    sdir = os.path.join(WORKSPACE, "strategies")
+    try:
+        names = sorted(os.listdir(sdir))
+    except OSError:
+        return
+    for name in names:
+        if not _STATS_REFRESH_NAME_RE.fullmatch(name):
+            continue
+        try:
+            doc = atomic_file.load_json(_perf_path(name), encoding="utf-8")
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict) and doc.get("status") == "running":
+            try:
+                _mark_perf(name, "failed", "EXIT")
+            except OSError as e:
+                _log(f"performance refresh record of {name} not settled: {type(e).__name__}")
+
+
+# ── 改過的策略自動重跑回測(spec auto-rebacktest-stale-2026-12-15,Wei 12-15 裁示)──────────────────
+# strategy.py 改過、還沒回測成功(strategy_reporter.backtest_stale)而且沒有金額的 Type A/C:這條 thread 照
+# 更新績效那條回測路(安靜回測、釘 hash、三道檢查、成功就鑄版)在背景跑一次,不經 agent。一次一支、低優先權、
+# 照 refresh_capacity 排;對話回合在跑就讓路;同一份碼被擋下就記住不再跑(auto_bt.json 以 raw hash 為鍵)。
+# 有金額的不跑:上線中的改檔是「檔案已改」警示,鑄版會把它清掉(canon strategy-versions §6/§7)。
+AUTO_BT_FILE = "auto_bt.json"                       # = portfolio_reporter.AUTO_BT_FILE
+AUTO_BT_SCAN_S = 60
+AUTO_BT_QUIET_S = 120                               # the file unchanged this long (and over two scans) before a run
+AUTO_BT_YIELD_POLL_S = 2
+AUTO_BT_FIRST_JITTER_S = 30 * 60                    # cloud: a runtime update starts the whole fleet's backlog at once
+AUTO_BT_ITERATE_STALE_S = 40 * 60                   # = lib/iterate.STALE_S
+AUTO_BT_DATA_BACKOFF_S = (30 * 60, 2 * 3600, 6 * 3600)
+AUTO_BT_NO_TRADES_FINAL = 3                         # a 0-trade Type C may be a data gap: final on the third
+AUTO_BT_SWEEP_WAIT_S = 15
+AUTO_BT_SWEEP_MAX = 3                               # killed by the pre-report sweep this often → final (TIMEOUT)
+AUTO_BT_RESTART_MAX = 3                             # stopped by a listener restart this often → final (EXIT): a run that takes its listener down must not loop
+AUTO_BT_VERDICT = ".auto_verdict.json"              # strategies/<name>/versions/: runner's BLAVE_LOOKAHEAD_VERDICT
+# = portfolio_reporter.AUTO_BT_ERRS. Final for the hash: the watcher never runs that code again
+# (〔再跑一次〕clears AUTO_BT_RETRYABLE; an edit changes the hash).
+AUTO_BT_FINAL = ("LOOKAHEAD", "END_PINNED", "SETTLEMENT_MASK", "REFUSED", "NO_TRADES", "DATA_STOP",
+                 "TIMEOUT", "EXIT", "MINT_FAILED")
+AUTO_BT_ERRS = AUTO_BT_FINAL + ("DATA", "NO_DATA")
+AUTO_BT_RETRYABLE = ("DATA_STOP", "TIMEOUT", "EXIT", "MINT_FAILED")
+_AUTO_BT_GUARDS = {"end_pinned": "END_PINNED", "txf_settlement": "SETTLEMENT_MASK"}
+_AUTO_BT_STALE = {}                 # name → (stamp, stale): strategy.py and index.json mtime/size, lib_renames
+_AUTO_BT_STALE_MU = threading.Lock()
+_AUTO_BT_PREV = {}                  # name → raw hash at the previous scan
+_AUTO_BT_FRONT = []                 # names 〔再跑一次〕 asked for: run first, no quiet period
+_AUTO_BT_MU = threading.Lock()      # _AUTO_BT_FRONT, _AUTO_BT_RUNNING
+_AUTO_BT_RUNNING = set()            # the one name whose run is in flight (empty or one)
+_AUTO_BT_WAKE = threading.Event()
+_AUTO_BT_SWEEP = threading.Event()  # the pre-report sweep holds the machine: stop and start nothing
+_AUTO_BT_GONE = {}                  # name → monotonic time delete_strategy removed it: a run of it is killed
+AUTO_BT_GONE_S = 60
+
+
+def _auto_bt_path(name):
+    return os.path.join(WORKSPACE, "strategies", name, AUTO_BT_FILE)
+
+
+def _auto_bt_read(name):
+    try:
+        doc = atomic_file.load_json(_auto_bt_path(name), encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) and isinstance(doc.get("hash"), str) else None
+
+
+def _auto_bt_write(name, status, h, prev=None, **kw):
+    """The record the reports read: {status, at, hash, err?, why?, tries?, next_at?, da?}. `prev`
+    carries the retry count over while the hash is the same."""
+    if not os.path.isdir(os.path.join(WORKSPACE, "strategies", name)):
+        return
+    doc = {"status": status, "at": int(time.time()), "hash": h}
+    for k in ("tries", "sweeps", "restarts"):
+        v = (prev or {}).get(k) if (prev or {}).get("hash") == h else None
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            doc[k] = v
+    doc.update({k: v for k, v in kw.items() if v is not None})
+    try:
+        _write_json_atomic(_auto_bt_path(name), doc)
+    except OSError as e:
+        _log(f"auto re-backtest record of {name} not written: {type(e).__name__}")
+
+
+def _auto_bt_drop(name):
+    try:
+        _remove_retry(_auto_bt_path(name), "automatic re-backtest record")
+    except RuntimeError as e:
+        _log(f"{e}")
+
+
+def _raw_hash_of(name):
+    import strategy_reporter
+    try:
+        with open(os.path.join(WORKSPACE, "strategies", name, "strategy.py"), "rb") as f:
+            return strategy_reporter.raw_code_hash(f.read())
+    except OSError:
+        return None
+
+
+def _auto_bt_stale_names():
+    """Names whose strategy.py is no stored version's code (strategy_reporter.backtest_stale),
+    cached on the two files' mtime and size like portfolio_reporter.stale_backtests."""
+    import strategy_reporter
+    root = os.path.join(WORKSPACE, "strategies")
+    try:
+        names = sorted(n for n in os.listdir(root) if _STATS_REFRESH_NAME_RE.fullmatch(n))
+    except OSError:
+        return []
+    renames, out, seen = strategy_reporter.lib_renames(), [], set()
+    with _AUTO_BT_STALE_MU:   # the watcher and a stats_refresh {retry} both read it
+        for name in names:
+            try:
+                c = os.stat(os.path.join(root, name, "strategy.py"))
+                i = os.stat(os.path.join(root, name, "versions", "index.json"))
+            except OSError:
+                continue
+            stamp = (c.st_mtime_ns, c.st_size, i.st_mtime_ns, i.st_size, renames)
+            seen.add(name)
+            hit = _AUTO_BT_STALE.get(name)
+            if not hit or hit[0] != stamp:
+                hit = _AUTO_BT_STALE[name] = (stamp, strategy_reporter.backtest_stale(name))
+            if hit[1]:
+                out.append(name)
+        for gone in set(_AUTO_BT_STALE) - seen:
+            _AUTO_BT_STALE.pop(gone, None)
+    return out
+
+
+def _funded_names():
+    """Strategies with money on any account, read as lib.portfolio does (= agent_turn._trading_amounts,
+    which the listener does not import): the UI mirror manager/amounts.ui.json when valid, else
+    portfolio_config.json; `amounts` plus the added accounts' `allocations` cells
+    (exec_style._scoped_total); a config with no `amounts` at all: `weights` > 0 (the pre-08-03 shape
+    lib still trades). None when the config is there but unreadable, or an amount / weight is not a
+    number — who is live cannot be told, so nothing is run."""
+    def load(fname):
+        try:
+            return atomic_file.load_json(os.path.join(WORKSPACE, "manager", fname), encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            return False
+    src = load("amounts.ui.json")
+    if not (isinstance(src, dict) and isinstance(src.get("amounts"), dict) and isinstance(src.get("exchanges"), dict)):
+        src = load("portfolio_config.json")
+        if src is None:
+            return set()
+        if not isinstance(src, dict):
+            return None
+    amounts = src.get("amounts")
+    if amounts is None:
+        # a config from before `amounts` (2026-08-03) still trades on `weights` (lib.portfolio.strategy_amounts:
+        # account_value × leverage × weight): a weight above 0 is money, whatever the other two read
+        weights = src.get("weights") or {}
+        if not isinstance(weights, dict):
+            return None
+        out = set()
+        for k, w in weights.items():
+            try:
+                if float(w or 0) > 0:
+                    out.add(k)
+            except (TypeError, ValueError):
+                return None
+        return out
+    if not isinstance(amounts, dict):
+        return None
+    alloc = src.get("allocations") if isinstance(src.get("allocations"), dict) else {}
+    out = set()
+    for k in set(amounts) | set(alloc):
+        try:
+            v = float(amounts.get(k, 0) or 0)
+        except (TypeError, ValueError):
+            return None
+        if v + exec_style._scoped_total(alloc.get(k)) > 0:
+            out.add(k)
+    return out
+
+
+def _backtest_lock_held(name):
+    """lib/runner's per-strategy BACKTEST_LOCK held right now (= lib/strategy._backtest_running; the
+    runtime never imports lib). Probed, never waited for."""
+    try:
+        fd = os.open(os.path.join(WORKSPACE, "strategies", name, ".backtest.lock"), os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        if os.name == "nt":
+            import msvcrt
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            return False
+        import fcntl
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        return False
+    finally:
+        os.close(fd)
+
+
+def _iterating(name):
+    """A live lib/iterate session holds the strategy (iterate.json `open`, younger than lib's own
+    STALE_S): its close puts the best round back, so this code is not the one that stays."""
+    try:
+        op = atomic_file.load_json(os.path.join(WORKSPACE, "strategies", name, "iterate.json"),
+                                   encoding="utf-8").get("open")
+    except (OSError, ValueError, AttributeError):
+        return False
+    if not isinstance(op, dict):
+        return False
+    # = lib/iterate._alive: no start time counts as 0 (dead); older than STALE_S is dead; a recorded
+    # turn pid that is gone is dead (lib also compares the start stamp; a reused pid here only waits
+    # out the 40 minutes)
+    started = op.get("started")
+    if isinstance(started, bool) or not isinstance(started, (int, float)):
+        return False
+    if time.time() - started > AUTO_BT_ITERATE_STALE_S:
+        return False
+    pid = str(op.get("pid") or "").partition(":")[0]
+    return not pid.isdigit() or int(pid) <= 0 or _pid_alive(int(pid))
+
+
+def _auto_bt_busy(name):
+    """Another run of this strategy: its backtest lock, a restore's re-run, or 更新績效."""
+    if _backtest_lock_held(name):
+        return True
+    doc = _read_rerun_doc(name)
+    if doc and doc.get("status") == "running":
+        return True
+    with _PERF_PENDING_LOCK:
+        return name in _PERF_PENDING
+
+
+_TURN_LEDGER_RE = re.compile(r"[0-9a-f]{16}\.json")   # agent_turn turn_id = os.urandom(8).hex()
+
+
+def _pid_alive(pid):
+    if os.name == "nt":
+        import ctypes
+        k = ctypes.WinDLL("kernel32")
+        k.OpenProcess.restype = ctypes.c_void_p
+        k.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        h = k.OpenProcess(0x00100000, False, pid)   # SYNCHRONIZE
+        if not h:
+            return False
+        try:
+            return k.WaitForSingleObject(h, 0) == 0x102   # WAIT_TIMEOUT = still running
+        finally:
+            k.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True   # EPERM: someone else's live process
+    return True
+
+
+def _ledger_turn_running():
+    """A chat turn no turn slot shows — the desktop's turns are started by the app, not a bridge: the
+    iterate ledger agent_turn writes at every chat turn's start (state/iterate/<turn>.json,
+    write_iterate_ledger) whose `pid` (BLAVE_TURN_PID, "<pid>:<stamp>") is still alive. Only ledgers
+    younger than AUTO_BT_ITERATE_STALE_S are read; one without a pid cannot be told and does not count."""
+    d = os.path.join(WORKSPACE, "state", "iterate")
+    try:
+        names = [n for n in os.listdir(d) if _TURN_LEDGER_RE.fullmatch(n)]
+    except OSError:
+        return False
+    now = time.time()
+    for n in names:
+        p = os.path.join(d, n)
+        try:
+            if now - os.path.getmtime(p) > AUTO_BT_ITERATE_STALE_S:
+                continue
+            pid = str(atomic_file.load_json(p, encoding="utf-8").get("pid") or "").partition(":")[0]
+        except (OSError, ValueError, AttributeError):
+            continue
+        if pid.isdigit() and int(pid) > 0 and _pid_alive(int(pid)):
+            return True
+    return False
+
+
+def _auto_bt_turn_running():
+    """A chat turn anywhere on this machine: a bridge's turn slot or a desktop turn's live ledger."""
+    return _chat_turn_running() or _ledger_turn_running()
+
+
+def _data_access_stamp():
+    return json.dumps(_data_access_flags(), sort_keys=True)
+
+
+def _auto_bt_settled(doc, h, now):
+    """A record for this hash that keeps the watcher off it: a final failure, a DATA failure still
+    backing off, or NO_DATA while the data access it failed under is unchanged."""
+    if not doc or doc.get("hash") != h or doc.get("status") != "failed":
+        return False
+    err = doc.get("err")
+    if err in AUTO_BT_FINAL:
+        return True
+    if err == "DATA":
+        nxt = doc.get("next_at")
+        return isinstance(nxt, (int, float)) and now < nxt
+    if err == "NO_DATA":
+        return doc.get("da") == _data_access_stamp()
+    return False
+
+
+def _auto_bt_cycle(not_before):
+    """One scan: keep every candidate's record current and run at most one. Returns True when a
+    run happened (the caller scans again at once)."""
+    if _downtime_pending():
+        return False
+    funded = _funded_names()
+    if funded is None:
+        return False
+    stale = [n for n in _auto_bt_stale_names() if n not in funded]
+    ac, _b = _split_by_type(stale)
+    with _AUTO_BT_MU:
+        front = [n for n in _AUTO_BT_FRONT if n in ac]
+        _AUTO_BT_FRONT[:] = front
+
+    def mtime(n):
+        try:
+            return os.stat(os.path.join(WORKSPACE, "strategies", n, "strategy.py")).st_mtime
+        except OSError:
+            return 0.0
+    order = front + sorted((n for n in ac if n not in front), key=mtime, reverse=True)
+    now, turn = time.time(), _auto_bt_turn_running()
+    pick = None
+    for name in order:
+        h = _raw_hash_of(name)
+        if not h:
+            continue
+        prev, _AUTO_BT_PREV[name] = _AUTO_BT_PREV.get(name), h
+        doc = _auto_bt_read(name)
+        first = name in front
+        if not first and _auto_bt_settled(doc, h, now):
+            continue
+        want = "waiting" if turn else "queued"
+        # a failed record whose retry is due stays as it reads (稍後自動再跑) until the run starts
+        if not doc or doc.get("hash") != h or doc.get("status") in ("queued", "waiting") and doc.get("status") != want:
+            _auto_bt_write(name, want, h, doc)
+        if pick or turn or _AUTO_BT_SWEEP.is_set():
+            continue
+        quiet = prev == h and now - mtime(name) >= AUTO_BT_QUIET_S
+        if not first and (not quiet or now < not_before):
+            continue
+        if _iterating(name) or _auto_bt_busy(name):
+            continue
+        pick = (name, h)
+    for gone in set(_AUTO_BT_PREV) - set(order):
+        del _AUTO_BT_PREV[gone]
+        _auto_bt_drop(gone)   # no longer a candidate (backtested by the agent, reverted, funded): its record is moot
+    if not pick:
+        return False
+    with _AUTO_BT_MU:
+        if pick[0] in _AUTO_BT_FRONT:
+            _AUTO_BT_FRONT.remove(pick[0])
+    _auto_bt_one(*pick)
+    return True
+
+
+def _auto_bt_one(name, h):
+    """Run `name` at hash `h` once and settle its record."""
+    with _PERF_PENDING_LOCK:
+        if name in _PERF_PENDING:
+            return
+        _PERF_PENDING.add(name)
+    sdir = os.path.join(WORKSPACE, "strategies", name)
+    code, why = None, None
+    try:
+        _STATS_REFRESH_LOCK.acquire_shared(name, refresh_capacity.estimate_mb(sdir))
+        try:
+            doc = _auto_bt_read(name)
+            # the wait for a slot can be long: judge again what may have changed meanwhile
+            if _raw_hash_of(name) != h or _AUTO_BT_SWEEP.is_set():
+                return
+            if _auto_bt_turn_running():
+                _auto_bt_write(name, "waiting", h, doc)
+                return
+            if _iterating(name) or _backtest_lock_held(name):
+                return
+            _auto_bt_write(name, "running", h, doc)
+            with _AUTO_BT_MU:
+                _AUTO_BT_RUNNING.add(name)
+            try:
+                code, why = _auto_bt_run(name, h)
+            finally:
+                with _AUTO_BT_MU:
+                    _AUTO_BT_RUNNING.discard(name)
+        finally:
+            _STATS_REFRESH_LOCK.release_shared(name)
+        _auto_bt_settle(name, h, code, why, doc)
+    except Exception as e:
+        _log(f"auto re-backtest of {name} failed: {type(e).__name__}: {e}")
+        _auto_bt_write(name, "failed", h, _auto_bt_read(name), err="EXIT")
+    finally:
+        with _PERF_PENDING_LOCK:
+            _PERF_PENDING.discard(name)
+    _push(_ON_APPLIED, "auto re-backtest")
+
+
+def _auto_bt_run(name, h):
+    """The quiet backtest of the file as it is, low priority, killed when a chat turn starts.
+    (code, why): code None = success (a new version is current); otherwise one of AUTO_BT_ERRS
+    or the non-final SUPERSEDED / BUSY / YIELD / SWEEP / KILLED."""
+    script = os.path.join("strategies", name, "strategy.py")
+    verdict = os.path.join("strategies", name, "versions", AUTO_BT_VERDICT)
+    vpath = os.path.join(WORKSPACE, verdict)
+    try:
+        os.remove(vpath)
+    except FileNotFoundError:
+        pass
+    env = _strategy_subprocess_env("backtest", BLAVE_QUIET="1", BLAVE_EXPECT_CODE_HASH=h, PYTHONPATH=WORKSPACE,
+                                   BLAVE_LOOKAHEAD_VERDICT=verdict)
+    before = _stats_sig(name)
+    stopped = {}
+
+    def cancel():
+        if time.monotonic() - _AUTO_BT_GONE.get(name, -AUTO_BT_GONE_S) < AUTO_BT_GONE_S:
+            stopped["why"] = "SUPERSEDED"
+        elif _AUTO_BT_SWEEP.is_set():
+            stopped["why"] = "SWEEP"
+        elif _auto_bt_turn_running():
+            stopped["why"] = "YIELD"
+        return bool(stopped)
+    sdir = os.path.join(WORKSPACE, "strategies", name)
+    try:
+        rc, out, err, seconds, peak = _run_measured(
+            name, [_workspace_python(), script], env, RESTORE_RERUN_TIMEOUT_S, low=True, cancel=cancel,
+            on_start=lambda pid: _auto_bt_write(name, "running", h, _auto_bt_read(name), child=pid))
+    except _RunCancelled:
+        return stopped.get("why", "YIELD"), None
+    refresh_capacity.write_cost(sdir, peak, seconds if rc == 0 else None)
+    if rc is None:
+        return "TIMEOUT", None
+    if rc == 0:
+        after = _stats_sig(name)
+        if after is None:
+            return "EXIT", None
+        if after == before:
+            # the runner discards a run whose file changed under it; the same file exiting 0 without
+            # writing stats (a run() never reached, an exception swallowed) is that code's failure
+            return ("SUPERSEDED", None) if _raw_hash_of(name) != h else ("EXIT", None)
+        import strategy_reporter
+        return ("MINT_FAILED", None) if strategy_reporter.backtest_stale(name) else (None, None)
+    try:
+        v = atomic_file.load_json(vpath, encoding="utf-8")
+    except (OSError, ValueError):
+        v = None
+    text = (out or "") + "\n" + (err or "")
+    return _auto_bt_classify(rc, text, v if isinstance(v, dict) else None,
+                             env.get("BLAVE_DATA_ACCESS_WHY") or "unknown")
+
+
+def _auto_bt_classify(rc, text, verdict, data_why):
+    """A failed run's reason: the runner's verdict file first (pass / skip / partial are written
+    too, so only a refusal counts), then its words."""
+    if verdict and verdict.get("verdict") == "fail":
+        return "LOOKAHEAD", None
+    if verdict and verdict.get("verdict") == "guard_refused":
+        return _AUTO_BT_GUARDS.get(verdict.get("guard"), "REFUSED"), None
+    if "is already running" in text:
+        return "BUSY", None
+    if "Backtest refused" in text:
+        return "REFUSED", None
+    if "the weight vector was zero on every bar" in text:
+        return "NO_TRADES", None
+    if "DataAccessError" in text:
+        return "NO_DATA", data_why
+    if any(m in text for m in _RERUN_DATA_MARKS):
+        return "DATA", None
+    if rc == -9 or (hasattr(signal, "SIGKILL") and rc == -signal.SIGKILL):
+        return "KILLED", None   # the OOM killer takes this child first (refresh_capacity.demote_oom)
+    return "EXIT", None
+
+
+def _auto_bt_settle(name, h, code, why, doc):
+    if code is None:
+        _auto_bt_drop(name)
+        try:
+            n = atomic_file.load_json(_versions_path(name, "index.json"), encoding="utf-8").get("current")
+        except (OSError, ValueError, AttributeError):
+            n = None
+        if isinstance(n, int) and not isinstance(n, bool):
+            _record_version_event(name, n, None, False, kind="auto_backtest")
+        return
+    if code == "SUPERSEDED":
+        _auto_bt_drop(name)   # the file changed under the run: the next scan starts over on the new hash
+        return
+    if code == "SWEEP":
+        # a report schedule denser than this backtest's run time would kill it forever: counted, final at the cap
+        n = ((doc or {}).get("sweeps") or 0) if (doc or {}).get("hash") == h else 0
+        n = (n if isinstance(n, int) and not isinstance(n, bool) else 0) + 1
+        if n >= AUTO_BT_SWEEP_MAX:
+            _auto_bt_write(name, "failed", h, doc, err="TIMEOUT", sweeps=n)
+        else:
+            _auto_bt_write(name, "queued", h, doc, sweeps=n)
+        return
+    if code == "BUSY":
+        _auto_bt_write(name, "queued", h, doc)
+        return
+    if code == "YIELD":
+        _auto_bt_write(name, "waiting", h, doc)
+        return
+    if code in ("DATA", "KILLED", "NO_TRADES"):
+        tries = ((doc or {}).get("tries") or 0) if (doc or {}).get("hash") == h else 0
+        tries = (tries if isinstance(tries, int) and not isinstance(tries, bool) else 0) + 1
+        if code == "NO_TRADES" and tries >= AUTO_BT_NO_TRADES_FINAL:
+            final = "NO_TRADES"
+        elif tries > len(AUTO_BT_DATA_BACKOFF_S):
+            final = "DATA_STOP"
+        else:
+            nxt = int(time.time()) + AUTO_BT_DATA_BACKOFF_S[tries - 1]
+            _auto_bt_write(name, "failed", h, None, err="DATA", tries=tries, next_at=nxt)
+            return
+        _auto_bt_write(name, "failed", h, None, err=final, tries=tries)
+        return
+    if code == "NO_DATA":
+        _auto_bt_write(name, "failed", h, doc, err="NO_DATA", why=why, da=_data_access_stamp())
+        return
+    _auto_bt_write(name, "failed", h, doc, err=code if code in AUTO_BT_ERRS else "EXIT")
+
+
+def _auto_bt_retry(name):
+    """〔再跑一次〕: an unfunded strategy edited since its last successful backtest runs first, its
+    retryable failure forgotten. False = not this path (funded, not stale, unreadable config, or a
+    refusal no rerun can change) — the caller answers as for any stats_refresh."""
+    funded = _funded_names()
+    if funded is None or name in funded or name not in _auto_bt_stale_names():
+        return False
+    h = _raw_hash_of(name)
+    doc = _auto_bt_read(name)
+    if not h:
+        return False
+    if doc and doc.get("hash") == h and doc.get("status") == "failed" and doc.get("err") not in AUTO_BT_RETRYABLE:
+        return False
+    with _AUTO_BT_MU:
+        if name in _AUTO_BT_RUNNING:
+            return True   # already running this hash: the button's answer is that run
+        if name not in _AUTO_BT_FRONT:
+            _AUTO_BT_FRONT.insert(0, name)
+    _auto_bt_write(name, "queued", h, None)
+    _AUTO_BT_WAKE.set()
+    return True
+
+
+def _auto_bt_wait_stopped(limit_s, name=None):
+    """Block until no automatic re-backtest (of `name`, or any) runs — its cancel sees
+    _AUTO_BT_SWEEP / _AUTO_BT_GONE within a poll."""
+    end = time.monotonic() + limit_s
+    while time.monotonic() < end:
+        with _AUTO_BT_MU:
+            if not _AUTO_BT_RUNNING if name is None else name not in _AUTO_BT_RUNNING:
+                return True
+        time.sleep(0.2)
+    return False
+
+
+def _auto_bt_first_not_before(now):
+    """When the watcher's first ordinary run may start: at once on the desktop; on a cloud box a random
+    0–AUTO_BT_FIRST_JITTER_S later, so a runtime update does not start the fleet's backlog at one minute.
+    〔再跑一次〕 (the front of the queue) ignores it."""
+    import random
+    return now + (0 if _local_mode() else random.uniform(0, AUTO_BT_FIRST_JITTER_S))
+
+
+def _auto_bt_loop():
+    """The watcher thread (_scheduler_loop starts it once). Cloud: the first runs wait a random
+    0–AUTO_BT_FIRST_JITTER_S after start (records are written meanwhile; 〔再跑一次〕 is not held)."""
+    not_before = _auto_bt_first_not_before(time.time())
+    while True:
+        ran = False
+        try:
+            ran = _auto_bt_cycle(not_before)
+        except Exception as e:
+            _log(f"auto re-backtest scan failed: {type(e).__name__}: {e}")
+        if not ran:
+            _AUTO_BT_WAKE.wait(AUTO_BT_SCAN_S)
+            _AUTO_BT_WAKE.clear()
+
+
+def _auto_bt_child_alive(name, pid):
+    """`pid` is still this strategy's automatic re-backtest (same identity rule as _rerun_pid_alive:
+    after a reboot or a long gap the pid may belong to anything — only its command line naming this
+    strategy's file decides a kill)."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    cmd = _pid_cmdline(pid).replace("\\", "/")
+    return f"strategies/{name}/strategy.py" in cmd
+
+
+def _auto_bt_stop_orphan(name, pid, wait_s=10):
+    """The run a previous listener started outlives it (its own session: a timeout and a turn's
+    yield died with that listener). Killed — tree and all — and waited for, so the backtest lock is
+    free before this listener's watcher can start the same strategy a second time."""
+    if not _auto_bt_child_alive(name, pid):
+        return False
+    _kill_tree(pid)
+    end = time.monotonic() + wait_s
+    while time.monotonic() < end and _auto_bt_child_alive(name, pid):
+        time.sleep(0.1)
+    _log(f"auto re-backtest of {name}: stopped the run a previous listener left (pid {pid})")
+    return True
+
+
+def _resume_auto_backtest():
+    """At listener start: a `running` record was left by a process that is gone. Its child (`child`,
+    recorded at spawn) may still be running — stopped first (_auto_bt_stop_orphan), never left to run
+    beside a new one — and queued again (the restart cut it short, the page must not read 中途出錯).
+    No live child = the run died with that listener: failed EXIT, as _resume_perf_refresh does
+    (〔再跑一次〕 clears it). Queued again is counted per hash (`restarts`, like the sweep's `sweeps`):
+    the AUTO_BT_RESTART_MAX-th stop is final EXIT, so a run that keeps taking its listener down (OOM)
+    is not restarted forever. Must run before the watcher starts (run(), local_daemon)."""
+    sdir = os.path.join(WORKSPACE, "strategies")
+    try:
+        names = sorted(os.listdir(sdir))
+    except OSError:
+        return
+    for name in names:
+        if not _STATS_REFRESH_NAME_RE.fullmatch(name):
+            continue
+        doc = _auto_bt_read(name)
+        if doc and doc.get("status") == "running":
+            stopped = False
+            try:
+                stopped = _auto_bt_stop_orphan(name, doc.get("child"))
+            except Exception as e:
+                _log(f"auto re-backtest orphan of {name} not stopped: {type(e).__name__}")
+            doc.pop("child", None)
+            if stopped:
+                # its run was fine until this listener stopped it: not the code's failure, queued again
+                n = doc.get("restarts") or 0
+                n = (n if isinstance(n, int) and not isinstance(n, bool) else 0) + 1
+                if n >= AUTO_BT_RESTART_MAX:
+                    _auto_bt_write(name, "failed", doc["hash"], doc, err="EXIT", restarts=n)
+                else:
+                    _auto_bt_write(name, "queued", doc["hash"], doc, restarts=n)
+            else:
+                _auto_bt_write(name, "failed", doc["hash"], doc, err="EXIT")
 
 
 # ── 用戶常駐規則(web 的「Agent 常駐規則」面板)────────────────────────────────
@@ -5724,6 +11158,13 @@ def _cmd_telegram_reset(args):
     return telegram_pairing.reset(gen)
 
 
+def _cmd_workspace_update(args, cmd_id):
+    """更新雲端主機(runtime/ws_update.py):驗證、單飛、ack 前寫 applying、起獨立子行程;結果走報告的
+    workspace_update。子行程結束時推一次報告,不必等 2 分鐘的 timer。"""
+    return ws_update.start(args, WORKSPACE, _local_mode(), cmd_id, _pid_cmdline_or_none, _child_kw,
+                           lambda: _push(_ON_PROGRESS, "workspace update"))
+
+
 HANDLERS = {
     "halt": _cmd_halt,
     "resume": _cmd_resume,
@@ -5734,6 +11175,7 @@ HANDLERS = {
     "execution": _cmd_execution,
     "credentials": _cmd_credentials,
     "credentials_remove": _cmd_credentials_remove,
+    "close_then_unbind": _cmd_close_then_unbind,
     "retest_accounts": _cmd_retest_accounts,
     "restart_reconciler": _cmd_restart_reconciler,
     "delete_strategy": _cmd_delete_strategy,
@@ -5751,6 +11193,12 @@ HANDLERS = {
     "telegram_reset": _cmd_telegram_reset,
     "book_account_confirm": _cmd_book_account_confirm,
     "version_restore": _cmd_version_restore,
+    "rename_strategy": _cmd_rename_strategy,
+    "stats_refresh": _cmd_stats_refresh,
+    "strategy_import": _cmd_strategy_import,
+    "strategy_export": lambda args: _cmd_strategy_export(args, None),
+    "workspace_update": lambda args: _cmd_workspace_update(args, None),
+    "account_rename": _cmd_account_rename,
 }
 # 群益 cloud connect (runtime/capital_connect.py): long steps come back as Deferred
 HANDLERS.update({
@@ -5768,6 +11216,26 @@ HANDLERS.update({
 # (local_daemon.LOCAL_ONLY — never in the api's list); refused off the desktop
 HANDLERS["president_local"] = lambda args: president_connect.local_dispatch(
     args, Deferred, lambda: _push(_ON_PROGRESS, "president connect"))
+# 群益 on the desktop app (runtime/capital_local.py): same shape as president_local
+HANDLERS["capital_local"] = lambda args: capital_local.local_dispatch(
+    args, Deferred, lambda: _push(_ON_PROGRESS, "capital local"))
+# 達錢 TOUCHANCE on the desktop app (runtime/touchance_local.py): quotes only, Windows only
+HANDLERS["touchance_local"] = lambda args: touchance_local.local_dispatch(
+    args, Deferred, lambda: _push(_ON_PROGRESS, "touchance local"))
+# CTPro 送單 on the desktop app (runtime/ctpro_local.py): the route file, Windows only
+HANDLERS["ctpro_local"] = lambda args: ctpro_local.local_dispatch(
+    args, Deferred, lambda: _push(_ON_PROGRESS, "ctpro local"))
+# 永豐 on the desktop app (runtime/sinopac_local.py): the credential handover (bind, secrets)
+HANDLERS["sinopac_local"] = lambda args: sinopac_local.local_dispatch(
+    args, Deferred, lambda: _push(_ON_PROGRESS, "sinopac local"))
+# 永豐期貨 cloud connect (runtime/sinopac_connect.py): same shape as 統一's
+HANDLERS.update({
+    name: (lambda args, _n=name: sinopac_connect.dispatch(
+        _n, args, Deferred, lambda: _push(_ON_PROGRESS, "sinopac connect"), _local_mode()))
+    for name in sinopac_connect.COMMANDS
+})
+# 團隊主機的平台指令(runtime/team_host):進團隊模式、建立者強制放開部署鎖
+HANDLERS.update(team_host.handlers(WORKSPACE_STATE))
 
 
 def dispatch(command):
@@ -5784,14 +11252,37 @@ def dispatch(command):
     # for its unbind-halt (audit H2: outside it, that halt was inert — either
     # a swallowed ImportError or a HALT file in the wrong cwd); credentials for
     # the same reason (its rebind-eviction halt).
-    if cmd in ("halt", "resume", "resume_wait", "downtime_hold", "close_all",
-               "credentials", "credentials_remove", "book_account_confirm"):
+    # 雲端主機正在更新(按鈕那條的 job,或對話那條的 apply 拿著鎖):換檔途中不啟動下單。帶 strategies 的
+    # resume 也擋;暫停、平倉、停機暫停不擋(spec cloud-workspace-update-command-0160 §2.8-3)
+    if cmd in ("resume", "resume_wait", "restart_reconciler") and not _local_mode() \
+            and ws_update.running(WORKSPACE, _pid_cmdline_or_none):
+        raise RuntimeError(ws_update.ERR_UPDATE_RUNNING)
+    if cmd in ("resume", "resume_wait") and args.get("strategies") is None:
+        m = _read_unbind_marker()
+        # an account's close-then-unbind holds only that account (its own pause, which a whole-machine
+        # start leaves on; _resume_accounts refuses it by name)
+        if m and not m.get("held") and not m.get("account"):
+            # 平倉後解除進行中:解除暫停會讓 flatten 結束時 kick 的那一輪照策略把部位開回來,
+            # 接著金鑰被刪、部位沒人管——這個指令要防的正是這個。HALT 原樣留著
+            raise RuntimeError("close_then_unbind is closing positions — resume once it finishes or stops")
+    if cmd in ("halt", "resume", "resume_wait", "downtime_hold", "close_all", "close_then_unbind",
+               "credentials_remove", "book_account_confirm", "account_rename"):
         result = _in_workspace(fn, args)
+    elif cmd == "credentials":
+        # the channel flag: an account is added or an added one's keys replaced only from here (spec
+        # §3.6) — lib/venue.bind calls _cmd_credentials directly and gets the original account at most
+        result = _in_workspace(fn, args, _channel=True)
+    elif cmd == "strategy_export":  # the staging slot is keyed by this command's id
+        result = _cmd_strategy_export(args, command.get("id"))
+    elif cmd == "workspace_update":
+        result = _cmd_workspace_update(args, command.get("id"))
     else:
         result = fn(args)
     # a start held for an unanswered account question changed nothing: the
     # restart-stop record and a stopped reconciler stay as they are
-    if cmd in ("resume", "resume_wait") and args.get("strategies") is None \
+    # an account's start (`accounts`) restarts nothing: the watchdog runs every account's reconciler, and a
+    # unit restart would cut the other accounts' orders in flight
+    if cmd in ("resume", "resume_wait") and args.get("strategies") is None and args.get("accounts") is None \
             and not str(result).startswith("held:"):
         if os.path.exists(RESTART_STOP_PATH):
             result = f"{result}; {_start_after_restart_stop()}"
@@ -5831,6 +11322,7 @@ def _send_ack(cmd_id, cmd, ok, result=None, error=None):
         payload["result"] = result
     else:
         payload["error"] = error
+    payload.update(team_host.ack_extra(cmd_id))  # 團隊主機存檔後的 team_config_version;單人主機 {}
     try:
         req = urllib.request.Request(
             API_BASE + "/ack",
@@ -5862,6 +11354,13 @@ def _run_deferred(cid, cmd, deferred):
     _push(_ON_PROGRESS, "deferred result")
 
 
+_dispatch_plain = dispatch
+
+
+def dispatch(command):  # noqa: F811  團隊主機的外層(runtime/team_host);單人主機原樣交給 _dispatch_plain
+    return team_host.dispatch(command, _dispatch_plain, WORKSPACE_STATE)
+
+
 def run(on_applied=None, on_progress=None):
     """Poll-execute-report forever. `on_applied` pushes a fresh portfolio report
     so the page confirms from real machine state rather than from its own POST
@@ -5881,6 +11380,13 @@ def run(on_applied=None, on_progress=None):
     _ON_PROGRESS = on_progress
     _resume_mgmt_watch()
     _resume_restore_watch()
+    _resume_transfer_watch()
+    _resume_perf_refresh()
+    _resume_auto_backtest()
+    try:
+        ws_update.resume_watch(WORKSPACE, _pid_cmdline_or_none, lambda: _push(_ON_PROGRESS, "workspace update"))
+    except Exception as e:
+        _log(f"workspace update resume failed: {type(e).__name__}: {e}")
 
     # Type A/C strategy scheduling — its own daemon thread, independent of the
     # poll loop below (see the "Type A/C in-process scheduler" section).
@@ -5927,6 +11433,10 @@ def run(on_applied=None, on_progress=None):
 
     while True:
         _beat()
+        try:
+            unbind_after_close_tick()
+        except Exception as e:
+            _log(f"close_then_unbind tick failed: {type(e).__name__}: {e}")
         try:
             command = poll_once()
         except Exception as e:

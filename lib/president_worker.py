@@ -9,32 +9,86 @@ through here — lib/order_president.py opens its own short session per order
 lib/order_president.py touches state/president_refresh after every send; the
 sleep loop early-ticks on it so a fill reaches the snapshot in seconds.
 
+The same login also feeds the live tick: a daemon thread (lib/president_quote)
+polls 1-minute bars every few seconds into state/president_bars_<ROOT>_1m.json.
+It shares the Unitrade object — get_history_bardata is one requests.get per call
+on its own HttpClient, nothing of the account client's — and never takes the
+worker down: quote failures only land in that snapshot. Not started by --once.
+
 Broker maintenance (Taipei): login 05:30–05:50, account queries 06:00–07:30
 (domestic futures trading 07:00–07:27 sits inside it). Inside a window no
 query is made and the last good snapshot is re-stamped with `maintenance`
 set — the market is closed then, so the carried positions are still true,
 and a planned outage never reads as a dead worker.
 
+A session is held only inside a trading window (Mon–Fri, Taipei): 08:30–14:00 around the
+day session (08:45–13:45) and 14:45–05:15 around the night session (15:00–05:00). Each
+window opens with a fresh login at its start — a session is never carried across the
+broker's maintenance or after hours (2026-11-05: one held across 06:00–07:30 went stale
+and its 07:30 re-login was refused). Outside a window the worker is logged out and
+re-stamps the last good snapshot with `maintenance` = 'closed' (or the broker window).
+Inside one, a read that fails gets one fresh login, as before.
+
 A failed login stops it for good (exit LOGIN_STOPPED_EXIT, which its supervisor —
 NSSM's AppExit, the desktop daemon — does not restart) and every later login on
-this machine refuses until the user confirms one (lib/president_vault STOP).
+this machine refuses until the user confirms one (lib/president_vault STOP). So does an
+order's own failed login, seen at the next tick: this session still reads, but no order
+can go out and the page only offers the confirmation to a stopped worker. A login
+that passes on an ID with no futures account backs off, and exits the same way on the
+third within an hour (counted across restarts, reset by any login that finds the account;
+no STOP file: the login itself was good). A failed read after a good login backs off, and
+the backoff only resets once an account read succeeds. A TIMEOUT login that the vault lets
+through once (LoginError.retry) is tried again LOGIN_RETRY_S later in the same process; a
+second TIMEOUT in a row stops like any failed login.
 
 Run: python lib/president_worker.py              (daemon)
      python lib/president_worker.py --once       (the user's 「確認登入」: one real login + read → state/president_probe.json)
      python lib/president_worker.py --install    (Windows: NSSM service blave-agent-president)
      python lib/president_worker.py --uninstall
 """
-import hashlib
-import json
 import os
 import sys
+
+# Before any other import, in the process itself (not when a test imports this file): the workspace folders come
+# off sys.path and only lib/ is reachable from the workspace, through lib/secret_imports.py (audit 2026-11-19 M1).
+# os is loaded at interpreter startup and runpy is imported only once the workspace is off sys.path.
+# Same block in lib/president_worker.py, lib/capital_worker.py, lib/sinopac_worker.py, lib/touchance_quote.py,
+# manager/reconciler.py, manager/flatten.py.
+if __name__ == "__main__" and not __package__:
+    _WS = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    _OWN = {os.path.normcase(os.path.realpath(d)) for d in (_WS, os.path.join(_WS, "lib"), os.path.join(_WS, "manager"))}
+    sys.path[:] = [p for p in sys.path if os.path.normcase(os.path.realpath(p or os.curdir)) not in _OWN]
+    import runpy
+    _imports = runpy.run_path(os.path.join(_WS, "lib", "secret_imports.py"))
+    _imports["install"](_WS, _imports["SCRIPT_SIBLINGS"])
+
+import hashlib
+import json
+import threading
 import time
 from datetime import datetime, time as dtime, timedelta, timezone
 
+if __package__ == "lib":  # never a same-named file elsewhere on sys.path
+    from lib import president_vault, president_quote
+else:  # run as a script: lib/ is sys.path[0]
+    import president_vault
+    import president_quote
 try:
-    import president_vault  # run as a script: lib/ is sys.path[0]
-except ImportError:
-    from lib import president_vault
+    if __package__ == "lib":  # never a same-named file elsewhere on sys.path
+        from lib.winreplace import atomic_replace
+    else:  # run as a script: lib/ is sys.path[0]
+        from winreplace import atomic_replace
+except ImportError:  # half-updated workspace (lib/winreplace.py not landed): plain replace
+    atomic_replace = os.replace
+try:
+    if __package__ == "lib":  # never a same-named file elsewhere on sys.path
+        from lib.winreplace import load_json
+    else:  # run as a script: lib/ is sys.path[0]
+        from winreplace import load_json
+except ImportError:  # half-updated workspace (lib/winreplace.py without load_json): no read retry
+    def load_json(path, **open_kw):
+        with open(path, **open_kw) as f:
+            return json.load(f)
 
 WORKSPACE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATE = os.path.join(WORKSPACE, "state")
@@ -48,14 +102,23 @@ SDK_LOG_DIR = president_vault.SDK_LOG_DIR
 POLL_S = 60
 REFRESH_CHECK_S = 2
 MIN_TICK_SPACING_S = 10
-BACKOFF_MAX_S = 1800
+BACKOFF_MAX_S = 300  # 30s, 60s, 120s, 240s, then 5 min: not a 30-min wait after the network is back
 TAIPEI = timezone(timedelta(hours=8), "Asia/Taipei")  # no ZoneInfo: Windows has no tz database
 ROOTS = ("TXF", "MXF", "TMF")
 MAINTENANCE = (
     (dtime(5, 30), dtime(5, 50), "login"),
     (dtime(6, 0), dtime(7, 30), "account"),
 )
+CLOSES = ((dtime(13, 45), range(0, 5)), (dtime(5, 0), range(1, 6)))  # day Mon–Fri, night ends Tue–Sat
+LOGIN_RETRY_S = 300
 _RATE_LIMITED = "超過每分鐘限制"  # unitrade Error.MSG012
+_NO_DATA = "查無資料"  # unitrade's empty answer, sent as 「查無資料!」
+
+
+def _no_data(resp):
+    """The call answered 查無資料 and nothing else (the trailing ! the SDK adds, whitespace) — not an
+    error text that merely contains it."""
+    return resp is not None and not resp.ok and str(getattr(resp, "error", "") or "").strip().rstrip("!！").strip() == _NO_DATA
 MARGIN_CURRENCY = "NTT"
 
 
@@ -72,15 +135,77 @@ def maintenance(now=None):
     return None
 
 
+if hasattr(president_vault, "session_window"):
+    # the trading windows live in the vault: the order lib refuses a send outside them too
+    DAY_WINDOW, NIGHT_WINDOW = president_vault.DAY_WINDOW, president_vault.NIGHT_WINDOW
+    session_window = president_vault.session_window
+else:  # half-updated workspace (an older lib/president_vault.py)
+    DAY_WINDOW = (dtime(8, 30), dtime(14, 0))
+    NIGHT_WINDOW = (dtime(14, 45), dtime(5, 15))
+
+    def session_window(now=None):
+        """Start of the trading window `now` falls in (its scheduled login), or None — after
+        hours and weekends. Holidays are not known here: a holiday window logs in and reads."""
+        now = (now or datetime.now(TAIPEI)).astimezone(TAIPEI)
+        t, today = now.time(), now.date()
+        at = lambda d, hm: datetime.combine(d, hm, tzinfo=TAIPEI)  # noqa: E731
+        if now.weekday() < 5 and DAY_WINDOW[0] <= t < DAY_WINDOW[1]:
+            return at(today, DAY_WINDOW[0])
+        if now.weekday() < 5 and t >= NIGHT_WINDOW[0]:
+            return at(today, NIGHT_WINDOW[0])
+        yesterday = today - timedelta(days=1)
+        if t < NIGHT_WINDOW[1] and yesterday.weekday() < 5:
+            return at(yesterday, NIGHT_WINDOW[0])
+        return None
+
+
+def last_close(now=None):
+    """The latest session close at or before `now`."""
+    now = (now or datetime.now(TAIPEI)).astimezone(TAIPEI)
+    return max(datetime.combine(now.date() - timedelta(days=back), hm, tzinfo=TAIPEI)
+               for back in range(8) for hm, days in CLOSES
+               if (now.date() - timedelta(days=back)).weekday() in days
+               and datetime.combine(now.date() - timedelta(days=back), hm, tzinfo=TAIPEI) <= now)
+
+
+def _carried_snapshot():
+    """The snapshot on disk when it was read after the last close (the market has not moved
+    it since): a worker restarted after hours carries it instead of logging in."""
+    try:
+        snap = load_json(OUT_PATH, encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    if not isinstance(snap, dict) or not snap.get("ok") or snap.get("login_stopped"):
+        return None
+    return snap if float(snap.get("data_at") or 0) >= last_close().timestamp() else None
+
+
 class RateLimited(RuntimeError):
     """Unitrade's per-minute query cap — skip the tick, keep the last snapshot."""
+
+
+class BrokerRefused(RuntimeError):
+    """The broker answered a query with not-ok (_check). The SDK hands over its text only, no
+    HTTP status: a gateway's 503 page arrives as that text (2026-12-11)."""
+
+
+# the snapshot's error_class: lib.venue_errors.TRANSIENT / UNKNOWN, read by lib/account_president.classify
+ERROR_TRANSIENT, ERROR_UNKNOWN = "transient", "unknown"
+
+
+def error_class(exc):
+    """Class of a read that failed again right after a fresh, good login. Decided by where it failed,
+    never by the broker's text: a refused query or a failed link (OSError covers requests' and socket
+    errors) is the broker's side — the login just passed, so the credentials are not it — and the
+    reconciler skips the round; anything else (a row this lib cannot read) is unknown."""
+    return ERROR_TRANSIENT if isinstance(exc, (BrokerRefused, RateLimited, OSError)) else ERROR_UNKNOWN
 
 
 def _atomic_write(path, payload):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path + ".tmp", "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False)
-    os.replace(path + ".tmp", path)
+    atomic_replace(path + ".tmp", path)
 
 
 def _write_snapshot(payload):
@@ -94,7 +219,7 @@ def _check(resp, call):
         err = str(getattr(resp, "error", "") or "")
         if _RATE_LIMITED in err:
             raise RateLimited(f"{call}: {err}")
-        raise RuntimeError(f"{call} failed: {president_vault.sanitize(err) or 'no answer'}")
+        raise BrokerRefused(f"{call} failed: {president_vault.sanitize(err) or 'no answer'}")
     return resp
 
 
@@ -191,7 +316,7 @@ def read_account(api, actno):
     snap = {"ok": True, "error": None, "equity": None, "available": None,
             "initial_margin": None, "maintenance_margin": None, "day_flow": None,
             "margin_updated": None, "margin_updated_at": None, "margin_error": None, "currency": "TWD",
-            "positions": [], "maintenance": None,
+            "positions": [], "positions_no_data": False, "maintenance": None,
             # what the order lib and the reconciler compare with their last send
             "query_started_at": time.time()}
     # currency "NTT": "" answers 查無資料 on the live account too (10-02); .data is
@@ -214,33 +339,69 @@ def read_account(api, actno):
         snap["margin_error"] = president_vault.sanitize(
             getattr(m, "error", "") or ("optequity missing" if d is not None else "no data"))
     snap["listed"] = _listed_contracts(api)
-    p = _check(api.daccount.get_position(actno, "", ""), "get_position")
-    for row in p.data or []:
-        r = position_row(row)
-        if r and r["net"]:
-            snap["positions"].append(r)
+    p = api.daccount.get_position(actno, "", "")
+    # An account with no positions answers get_position with 查無資料 (Wei 11-19: a real user could not
+    # finish 「確認登入」 on it). It counts as an empty list ONLY when the same snapshot's margin says
+    # nothing is open: margin answered 查無資料 too, or it answered with iamt and mamt both present and 0.
+    # Margin in use (or a margin read that failed some other way) keeps it an error: a silent flat while
+    # positions exist would have the reconciler open them again. positions_no_data marks where it came from.
+    # A missing iamt / mamt is unknown, not 0: only two numbers that are both 0 say nothing is open.
+    margin_no_data = _no_data(m)
+    margin_flat = (d is not None and snap["equity"] is not None
+                   and snap["initial_margin"] == 0 and snap["maintenance_margin"] == 0)
+    if _no_data(p) and (margin_no_data or margin_flat):
+        snap["positions_no_data"] = True
+    else:
+        p = _check(p, "get_position")
+        for row in p.data or []:
+            r = position_row(row)
+            if r and r["net"]:
+                snap["positions"].append(r)
     snap["data_at"] = int(time.time())
     # which account, without writing the account number down
     snap["account_fp"] = hashlib.sha256(f"president-account-v1\0{actno}".encode()).hexdigest()[:16]
     return snap
 
 
-def _backoff_and_exit(error):
+def _backoff_state():
+    """(failures, no_account, first_at). A no-account run whose first strike is over
+    NO_ACCOUNT_WINDOW_S old counts as none: strikes kept across days of network errors
+    must not stop the worker on the next empty list."""
     try:
         with open(BACKOFF_PATH, encoding="utf-8") as f:
-            n = int(json.load(f).get("failures", 0))
-    except (OSError, ValueError, AttributeError, TypeError):
-        n = 0
+            d = json.load(f)
+        failures, strikes = int(d.get("failures", 0)), int(d.get("no_account", 0))
+        first_at = float(d["first_at"]) if strikes and d.get("first_at") is not None else None
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return 0, 0, None
+    if strikes and (first_at is None or time.time() - first_at > NO_ACCOUNT_WINDOW_S):
+        return failures, 0, None
+    return failures, strikes, first_at
+
+
+def _backoff_and_exit(error, no_account=None, first_at=None, error_class=None):
+    """no_account / first_at: the run of logins that found no futures account (None = keep
+    the stored run: a login that failed outright saw no account list either way).
+    error_class: written into the snapshot when the caller knows it (see error_class())."""
+    n, stored, stored_at = _backoff_state()
+    if no_account is None:
+        no_account, first_at = stored, stored_at
     try:
-        _atomic_write(BACKOFF_PATH, {"failures": n + 1})
+        _atomic_write(BACKOFF_PATH, {"failures": n + 1, "no_account": no_account,
+                                     "first_at": first_at if no_account else None})
     except OSError:
         pass
-    _write_snapshot({"ok": False, "error": president_vault.sanitize(error)})
+    snap = {"ok": False, "error": president_vault.sanitize(error)}
+    if error_class:
+        snap["error_class"] = error_class
+    _write_snapshot(snap)
     time.sleep(min(30 * 2 ** n, BACKOFF_MAX_S))
     sys.exit(1)
 
 
 LOGIN_STOPPED_EXIT = 3
+NO_ACCOUNT_STOP_AFTER = 3  # one empty account list can be an SDK hiccup; three in a row is the setup
+NO_ACCOUNT_WINDOW_S = 3600  # …within an hour of the first; an older run starts over at 1
 
 
 def _login_stopped(err):
@@ -250,13 +411,48 @@ def _login_stopped(err):
     sys.exit(LOGIN_STOPPED_EXIT)
 
 
+_QUOTE = {"api": None, "thread": None, "stop": False}
+
+
+def _quote_api(api):
+    """Hand the quote thread the current login (None while logged out); the
+    thread starts on the first login and lives with the process."""
+    _QUOTE["api"] = api
+    if api is not None and _QUOTE["thread"] is None:
+        t = threading.Thread(target=president_quote.loop, args=(_QUOTE,),
+                             kwargs={"pause": maintenance, "stop": lambda: _QUOTE["stop"]},
+                             daemon=True, name="president-quote")
+        _QUOTE["thread"] = t
+        t.start()
+
+
+class NoFuturesAccount(RuntimeError):
+    """The login passed but the ID has no futures account."""
+
+
+def _no_account(err, before, first_at=None):
+    """`before` logins in a row (the first at `first_at`) already found no futures account:
+    back off, or stop for good on the NO_ACCOUNT_STOP_AFTER-th (a timer retry is a real
+    login each time)."""
+    if not before:
+        first_at = time.time()
+    if before + 1 >= NO_ACCOUNT_STOP_AFTER:
+        try:
+            os.remove(BACKOFF_PATH)
+        except OSError:
+            pass
+        _login_stopped(err)
+    _log(f"login ok but {err} ({before + 1}/{NO_ACCOUNT_STOP_AFTER})")
+    _backoff_and_exit(err, no_account=before + 1, first_at=first_at)
+
+
 def _login(explicit=False):
     creds = president_vault.resolve()
     api = president_vault.login(creds, SDK_LOG_DIR, explicit=explicit)
     accounts = api.get_accounts() or []
     if not accounts:
         api.logout()
-        raise RuntimeError("login returned no futures account")
+        raise NoFuturesAccount("login returned no futures account")
     return api, accounts[0]
 
 
@@ -301,64 +497,123 @@ def run_once():
 
 
 def main():
-    last_good = None
-    api = actno = None
+    last_good = _carried_snapshot()
+    api = actno = held = None  # held: the window the session was logged in for
+    retry_at = 0.0
+    read_once = False
+
+    def drop():
+        nonlocal api, held
+        _quote_api(None)
+        if api is not None:
+            api.logout()
+        api = held = None
+
+    def retry_snapshot():
+        _write_snapshot({"ok": False, "waiting": "login_retry", "retry_at": retry_at,
+                         "error": f"統一期貨 login timed out — one more try at "
+                                  f"{datetime.fromtimestamp(retry_at, TAIPEI):%H:%M}"})
+
+    def login_retry(e):
+        nonlocal retry_at
+        retry_at = time.time() + LOGIN_RETRY_S
+        _log(f"{e} — one more try in {LOGIN_RETRY_S // 60} min")
+        retry_snapshot()
+        _sleep_until_refresh()
+
     try:
         while True:
             os.makedirs(os.path.dirname(HEARTBEAT_PATH), exist_ok=True)
             with open(HEARTBEAT_PATH, "w"):
                 pass
-            window = maintenance()
-            if window:
+            window = session_window()
+            label = maintenance() or (None if window else "closed")
+            if label:
+                if api is not None:
+                    _log("outside the trading window — logged out until the next one")
+                    drop()
                 if last_good:
-                    _write_snapshot(dict(last_good, maintenance=window))
+                    _write_snapshot(dict(last_good, maintenance=label))
                 else:
-                    _write_snapshot({"ok": False, "error": f"統一期貨 {window} maintenance — "
-                                                          f"no snapshot yet", "maintenance": window})
+                    # `waiting`: a planned gap, not a failed read — the reconciler skips the round
+                    _write_snapshot({"ok": False, "error": f"統一期貨 {label} — no snapshot yet",
+                                     "maintenance": label, "waiting": label})
+                _sleep_until_refresh()
+                continue
+            if api is not None and held != window:
+                _log("new trading window — fresh login")
+                drop()
+            if api is None and time.time() < retry_at:
+                retry_snapshot()
                 _sleep_until_refresh()
                 continue
             try:
+                if api is not None and president_vault.stopped():
+                    raise president_vault.LoginError("STOPPED")
                 if api is None:
                     api, actno = _login()
-                    try:
-                        os.remove(BACKOFF_PATH)
-                    except OSError:
-                        pass
+                    held = window
+                    _quote_api(api)
                 snap = read_account(api, actno)
             except RateLimited as e:
                 _log(f"tick skipped: {president_vault.sanitize(str(e))}")
                 _sleep_until_refresh()
                 continue
             except president_vault.LoginError as e:
-                if e.kind == "MAINTENANCE":
+                if e.kind in ("MAINTENANCE", "BUSY"):
                     _sleep_until_refresh()
                     continue
+                if e.retry:
+                    login_retry(e)
+                    continue
                 _login_stopped(president_vault.sanitize(str(e)))
+            except NoFuturesAccount as e:
+                _no_account(president_vault.sanitize(str(e)), *_backoff_state()[1:])
             except Exception as e:
                 if api is None:
                     err = president_vault.sanitize(f"{type(e).__name__}: {e}")
                     _log(f"login failed: {err}")
                     _backoff_and_exit(err)
-                # a session that went stale across a maintenance window gets one fresh login
-                api.logout()
-                api = None
+                # a session that dropped inside the window gets one fresh login
+                drop()
+                first = president_vault.sanitize(f"{type(e).__name__}: {e}")
                 try:
                     api, actno = _login()
+                    held = window
+                    _quote_api(api)
                     snap = read_account(api, actno)
                 except president_vault.LoginError as e2:
+                    _log(f"read failed: {first} / re-login: {president_vault.sanitize(str(e2))}")
+                    if e2.kind in ("MAINTENANCE", "BUSY"):
+                        _sleep_until_refresh()
+                        continue
+                    if e2.retry:
+                        login_retry(e2)
+                        continue
                     _login_stopped(president_vault.sanitize(str(e2)))
+                except NoFuturesAccount as e2:
+                    _log(f"read failed: {first}")
+                    _no_account(president_vault.sanitize(str(e2)), 0)  # this process's first login found one
                 except Exception as e2:
                     err = president_vault.sanitize(f"{type(e2).__name__}: {e2}")
-                    _log(f"tick failed: {president_vault.sanitize(f'{type(e).__name__}: {e}')} / retry: {err}")
-                    if api is not None:
-                        api.logout()
-                        api = None
-                    _backoff_and_exit(err)
+                    _log(f"tick failed: {first} / retry: {err}")
+                    drop()
+                    _backoff_and_exit(err, no_account=0, error_class=error_class(e2))
+            if not read_once:
+                read_once = True
+                # only a read clears the backoff: a login that passes while the account query
+                # keeps failing would otherwise reset the ladder to 30 s every restart
+                try:
+                    os.remove(BACKOFF_PATH)
+                except OSError:
+                    pass
             _write_snapshot(snap)
             last_good = snap
             _log(f"snapshot ok equity={snap['equity']} positions={len(snap['positions'])}")
             _sleep_until_refresh()
     finally:
+        _QUOTE["stop"] = True
+        _quote_api(None)
         if api is not None:
             api.logout()
 
@@ -377,11 +632,17 @@ def _nssm(*args, timeout=60):
 
 def _deployments(update):
     try:
-        with open(DEPLOYMENTS_PATH, encoding="utf-8") as f:
-            deps = json.load(f)
-    except (OSError, ValueError):
+        deps = load_json(DEPLOYMENTS_PATH, encoding="utf-8")
+    except FileNotFoundError:
         deps = {}
-    if not isinstance(deps, dict):
+    except ValueError:
+        deps = None
+    except OSError as e:  # still locked: skip rather than write the others away
+        _log(f"deployments.json not updated: {type(e).__name__}: {e}")
+        return
+    if not isinstance(deps, dict):  # = runtime atomic_file.load_json_for_update: set aside, start over
+        _log("deployments.json does not parse — set aside as .corrupt")
+        atomic_replace(DEPLOYMENTS_PATH, DEPLOYMENTS_PATH + ".corrupt")
         deps = {}
     update(deps)
     _atomic_write(DEPLOYMENTS_PATH, deps)

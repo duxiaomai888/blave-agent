@@ -85,6 +85,7 @@ import threading
 import time
 
 import atomic_file
+import hang_watch
 
 try:
     import fcntl
@@ -101,24 +102,38 @@ except ImportError:  # POSIX
 # there.
 ALLOWED = frozenset({
     "halt", "resume", "resume_wait", "downtime_hold", "amounts", "execution", "credentials",
-    "credentials_remove", "restart_reconciler", "retest_accounts", "close_all",
+    "credentials_remove", "close_then_unbind", "restart_reconciler", "retest_accounts", "close_all",
     "delete_strategy", "manage_optimize", "manage_backtest", "manage_cancel",
     "report_pause", "report_resume", "report_run_now", "report_delete",
     "report_edit_pending", "preferences_set", "tz_set", "reply_lang_set",
-    "book_account_confirm", "version_restore",
+    "book_account_confirm", "version_restore", "stats_refresh", "rename_strategy",
+    # 拉回:only the app's main process sends it (shell/daemon.js MAIN_ONLY_COMMANDS), with the files
+    # staged under state/transfer_in/ — a 16 KB command file cannot carry them
+    "strategy_import",
 })
-# In the api's list, refused here: the Capital (群益) and 統一期貨 connect steps
-# install broker components and an NSSM worker on a cloud Windows host —
+# In the api's list, refused here: the Capital (群益), 統一期貨 and 永豐期貨 connect steps
+# install broker components and a worker on a cloud host —
 # nothing of that on a user's own computer.
 CLOUD_ONLY = frozenset({
     "capital_setup", "capital_pfx_key", "capital_pfx", "capital_probe", "capital_finish",
     "president_setup", "president_pfx_key", "president_pfx", "president_pfx_local", "president_probe",
     "president_host", "president_test_order", "president_finish",
+    # 永豐期貨雲端開通(Linux 與 Windows 主機,runtime/sinopac_connect.py 隨 1.1.167 出、閘門關著每一步回 NOT_OPEN):本機沒有
+    "sinopac_setup", "sinopac_pfx_key", "sinopac_pfx", "sinopac_probe", "sinopac_sim_test", "sinopac_finish",
+    # 策略搬家:export 只有雲端有(本機的檔外殼自己讀)
+    "strategy_export",
+    # 更新雲端主機(runtime/ws_update.py):本機的 workspace 跟著 app 更新
+    "workspace_update",
+    # 多帳戶改帳戶名(api 多帳戶 E 批):多帳戶第一版只做 Linux 雲端,電腦版只有原本那個帳戶
+    "account_rename",
 })
 # Not in the api's list at all: the desktop's own 統一期貨 connect flow
 # (runtime/president_connect.local_dispatch). Only the app's main process sends
 # it (shell/daemon.js MAIN_ONLY_COMMANDS); its secrets arrive sealed.
-LOCAL_ONLY = frozenset({"president_local"})
+LOCAL_ONLY = frozenset({"president_local", "capital_local",   # 群益: runtime/capital_local.py, same shape
+                        "sinopac_local",                      # 永豐: runtime/sinopac_local.py (credentials)
+                        "touchance_local",                    # 達錢: runtime/touchance_local.py (quotes only)
+                        "ctpro_local"})                       # CTPro 送單: runtime/ctpro_local.py (the route file)
 UNSIGNED_OK = frozenset({"halt"})
 
 MAX_BYTES = 16 * 1024      # = the api's MAX_BYTES on the way in
@@ -128,12 +143,22 @@ SECRET_MIN_CHARS = 32
 POLL_S = 0.5
 STATUS_EVERY_S = 15
 ACCOUNT_EVERY_S = 60       # the cloud's account timer cadence
+# lib/tw_clock's TAIFEX entry gate checks this machine's clock against the api's Date header,
+# sampled off Blave data calls — a desktop without data access makes none, and its gate then
+# trusts a clock that may be minutes fast (a pre-open market IOC is queued to the open and sent
+# again every round). A sample every 10 min keeps the median of 3 inside SAMPLE_MAX_AGE_S.
+CLOCK_EVERY_S = 600
+CLOCK_PATH = "/fx_rates"   # public, Redis only, already called by lib/paper_data
+CLOCK_VENUES = {"CAPITAL", "PRESIDENT"}
 ACCOUNT_TIMEOUT_S = 180
 RESTART_DELAY_S = 10       # = manager/start_reconciler.sh's `sleep 10`
+CAPITAL_RESTART_EXIT = 76  # = manager/reconciler.py: 群益 9997, a fresh process logs in again
+TEST_HANG_ENV = "BLAVE_TEST_HANG_BEFORE_SEND"   # = manager/reconciler.py TEST_HANG_ENV
 # Shutdown has to fit between an app's SIGTERM and the SIGKILL that follows it:
 # the runner gets SWEEP_BUDGET_S to cancel its own resting orders, the daemon
 # waits STOP_GRACE_S for it, then kills.
 SWEEP_BUDGET_S = 3
+TG_EXIT_S = 1.5  # queued Telegram on the way out; SWEEP_BUDGET_S + this stays under the daemon's STOP_GRACE_S
 STOP_GRACE_S = 5
 SEEN_KEEP_S = 3600         # replay memory, well past TS_WINDOW_S
 LOCK_TAKE_S = 10           # Windows: how long a starting reconciler may wait for its lock
@@ -269,7 +294,7 @@ def _stamp():
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _workspace_first(ws):
+def _workspace_lib(ws):
     """`python local_daemon.py` puts runtime/ at sys.path[0] and nothing puts the
     workspace there — so a `from lib import …` made outside
     command_listener._in_workspace takes whatever `lib` sys.path finds first.
@@ -278,29 +303,29 @@ def _workspace_first(ws):
     package never re-points to a regular package found later, so after that
     `lib.guard` is ModuleNotFoundError for the rest of the process — halt /
     resume / close_all dead (0.1.18, the first such import being
-    president_connect's vault read). The workspace goes first, before any
-    sibling module is imported; a `lib` already bound somewhere else is dropped
-    so the next import resolves here. Returns where `lib` resolves."""
+    president_connect's vault read). Done before any sibling module is
+    imported; a `lib` already bound somewhere else is dropped so the next import
+    resolves here. Returns where `lib` resolves.
+
+    No workspace folder goes on sys.path at all (audit 2026-11-19 M1): this
+    process holds the broker passwords, and a name the stdlib and site-packages
+    lack (an optional requests dependency, a Windows-only module) would still be
+    found there. secret_imports puts a finder first that answers only `lib` and
+    `lib.<name>` from <ws>/lib, from source."""
     import importlib.util
+    import secret_imports
 
-    if ws not in sys.path:
-        sys.path.insert(0, ws)
-    want = os.path.join(ws, "lib") + os.sep
-
-    def _where():
-        try:
-            spec = importlib.util.find_spec("lib")
-        except (ImportError, ValueError):
-            return ""
-        return os.path.abspath(spec.origin) if spec and spec.origin else ""
-
-    origin = _where()
-    if origin.startswith(want):
-        return origin
-    _log(f"lib resolved outside the workspace ({origin or 'namespace package'}) — re-resolving")
-    for name in [n for n in sys.modules if n == "lib" or n.startswith("lib.")]:
-        del sys.modules[name]
-    origin = _where()
+    want = os.path.join(os.path.abspath(ws), "lib") + os.sep
+    bound = sys.modules.get("lib")
+    if bound is not None and not os.path.abspath(getattr(bound, "__file__", None) or "").startswith(want):
+        _log(f"lib resolved outside the workspace ({getattr(bound, '__file__', None) or 'namespace package'})"
+             " — re-resolving")
+    secret_imports.install(ws)
+    try:
+        spec = importlib.util.find_spec("lib")
+        origin = os.path.abspath(spec.origin) if spec and spec.origin else ""
+    except (ImportError, ValueError):
+        origin = ""
     if not origin.startswith(want):
         _log(f"lib still does not resolve to the workspace ({origin or 'nothing'})")
     return origin
@@ -382,9 +407,9 @@ def _funded_names(cfg):
 
 
 def strategy_kinds(strat_dir, cfg, cache):
-    """{folder: {type, market, bt, funded}} for the app's strategy telemetry (shell/telemetry.js
-    strat_*). type / market come from strategy_reporter — the rule the cloud report uses — and
-    are None when undecidable; bt = stats.json exists (same test as shell anyBacktest);
+    """{folder: {type, market, market_hint, bt, funded}} for the app's strategy telemetry
+    (shell/telemetry.js strat_*). type / market / market_hint come from strategy_reporter — the
+    rule the cloud report uses — and are None when undecidable (market_hint only when market is); bt = stats.json exists (same test as shell anyBacktest);
     funded = the folder or its STRATEGY_NAME is in _funded_names.
 
     None (not {}) whenever the answer is not known — strategies dir unreadable, config
@@ -435,21 +460,25 @@ def strategy_kinds(strat_dir, cfg, cache):
                 portfolio = False
                 if needs_stats and bsig is not None:
                     try:
-                        with open(os.path.join(strat_dir, name, "stats.json"), encoding="utf-8") as f:
-                            portfolio = sr.is_portfolio_stats(json.load(f))
+                        stats = atomic_file.load_json(os.path.join(strat_dir, name, "stats.json"),
+                                                      encoding="utf-8")
+                        portfolio = sr.is_portfolio_stats(stats)
                     except (OSError, ValueError):
                         portfolio = False
                 attrs = sr._type_market({"name": name, "code": src, "is_portfolio": portfolio})
                 sname = sr.strategy_consts(src).get("STRATEGY_NAME") or name
             except Exception:   # one pathological file (RecursionError in ast…) must not blank every strategy
                 needs_stats, attrs, sname = False, {}, name
-            # A live tick rewrites stats.json every bar, but the Type C verdict only follows the code:
-            # once a stats.json written after this strategy.py has been read, later bars change nothing.
+            # A performance refresh (or an old lib's live tick) rewrites stats.json, but the Type C verdict
+            # only follows the code: once a stats.json written after this strategy.py has been read,
+            # later rewrites change nothing.
             settled = not needs_stats or (bsig is not None and bsig[0] >= sig[0])
             hit = {"sig": sig, "bsig": bsig, "settled": settled, "sname": sname,
-                   "type": attrs.get("type"), "market": attrs.get("market")}
+                   "type": attrs.get("type"), "market": attrs.get("market"),
+                   "market_hint": attrs.get("market_hint")}
             cache[name] = hit
-        out[name] = {"type": hit["type"], "market": hit["market"], "bt": bsig is not None,
+        out[name] = {"type": hit["type"], "market": hit["market"], "market_hint": hit.get("market_hint"),
+                     "bt": bsig is not None,
                      "funded": name in funded or hit["sname"] in funded}
     for gone in set(cache) - set(out):
         del cache[gone]
@@ -517,6 +546,18 @@ def _pid_cwd(pid):
     return ""
 
 
+def secret_line_all():
+    """The reconciler's one stdin line: 統一's keys and 群益's in one JSON object
+    (each lib vault picks only its own); "" when neither has been handed over."""
+    import capital_local
+    import president_connect
+    d = {}
+    for line in (president_connect.secret_line(), capital_local.secret_line()):
+        if line:
+            d.update(json.loads(line))
+    return json.dumps(d) if d else ""
+
+
 def _take_president_line():
     """`--president-stdin`: the daemon's first line on our stdin → lib.president_vault,
     before the parent watch starts draining that pipe."""
@@ -527,6 +568,21 @@ def _take_president_line():
         president_vault.use_local_secrets(d if isinstance(d, dict) else {})
     except Exception as e:  # an older lib, a garbled line: 統一 orders fail closed, others go on
         _log(f"president credentials not taken ({type(e).__name__})")
+    try:  # the same line carries 群益's two keys (secret_line_all); each vault picks its own
+        from lib import capital_vault
+        capital_vault.use_local_secrets(d if isinstance(d, dict) else {})
+    except Exception as e:
+        _log(f"capital credentials not taken ({type(e).__name__})")
+
+
+def _reconciler_env(child_env, environ=os.environ):
+    """The reconciler's env builder. The test hang switch (TEST_HANG_ENV) comes only from this
+    daemon's own start (the shell's dev launch) and is taken out of it here, so no other child —
+    an agent turn included — can carry it; child_env's allowlist drops it for everyone else."""
+    test_hang = environ.pop(TEST_HANG_ENV, None)
+    if test_hang is None:
+        return child_env
+    return lambda **kw: child_env(**{TEST_HANG_ENV: test_hang, **kw})
 
 
 def run_reconciler(script, president_stdin=False):
@@ -545,7 +601,7 @@ def run_reconciler(script, president_stdin=False):
     import runpy
 
     ws = os.getcwd()
-    _workspace_first(ws)
+    _workspace_lib(ws)
     if president_stdin:
         _take_president_line()
 
@@ -560,8 +616,33 @@ def run_reconciler(script, president_stdin=False):
 
     gone = []  # the parent watch's reason; empty = a SIGTERM somebody sent us
 
+    def _finish(deadline):
+        # An order leg in flight finishes first (its lib/portfolio marker clears after the
+        # orders.jsonl write); the sweep gets what is left of the one budget. Past it the marker
+        # stays, and the next start's reap pauses trading on it.
+        ex = sys.modules.get("lib.execute")
+        active = getattr(ex, "sync_leg_active", None)
+        if callable(active) and callable(getattr(ex, "request_stop", None)):
+            ex.request_stop()  # no new leg (already set by _leave on the POSIX path)
+            while active() and time.monotonic() < deadline:
+                time.sleep(0.05)
+        t = threading.Thread(target=_sweep, daemon=True)
+        t.start()
+        t.join(max(0.0, deadline - time.monotonic()))
+        # the reconciler sends Telegram from a thread (manager/reconciler._tg_flush): what is queued gets
+        # the little left before the daemon's STOP_GRACE_S kill, then is logged as dropped — os._exit skips atexit
+        flush = getattr(sys.modules.get("__main__"), "_tg_flush", None)
+        if callable(flush):
+            try:
+                flush(time.monotonic() + TG_EXIT_S)
+            except Exception as e:
+                _log(f"notification flush skipped: {type(e).__name__}: {e}")
+        os._exit(0)
+
     def _leave(*_):
-        if threading.current_thread() is threading.main_thread():
+        deadline = time.monotonic() + SWEEP_BUDGET_S
+        on_main = threading.current_thread() is threading.main_thread()
+        if on_main:
             # a second SIGTERM must not re-enter; off the main thread (the
             # Windows watch) signal.signal() raises and nothing can re-enter anyway
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -569,10 +650,15 @@ def run_reconciler(script, president_stdin=False):
         # a SIGTERM with no such line above it came from another process.
         _log(f"{_stamp()} reconciler leaving (pid {os.getpid()}): "
              f"{gone[0] if gone else 'SIGTERM'}")
-        t = threading.Thread(target=_sweep, daemon=True)
-        t.start()
-        t.join(SWEEP_BUDGET_S)
-        os._exit(0)
+        ex = sys.modules.get("lib.execute")
+        active = getattr(ex, "sync_leg_active", None)
+        if callable(active) and callable(getattr(ex, "request_stop", None)):
+            ex.request_stop()  # before the handler returns to the leg: no next leg after it
+        if on_main and callable(active) and active():
+            # the leg runs on this (main) thread: return from the handler so it can finish
+            threading.Thread(target=_finish, args=(deadline,), daemon=True, name="leave").start()
+            return
+        _finish(deadline)
 
     ppid = os.getppid()
 
@@ -645,6 +731,75 @@ class SingleInstance:
         return True
 
 
+# Windows: what a pid is right now, from the kernel (no PowerShell: tick holds its lock)
+_TH32CS_SNAPPROCESS = 0x2
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+WIN_STAMP_SLACK_S = 120  # a reconciler writes its stamp within this of starting (imports, lock take)
+
+
+def _win_proc_info(pid):
+    """(parent pid, creation time epoch, image file name lowercased) of a live pid, None when
+    any of it cannot be read."""
+    import ctypes
+    from ctypes import wintypes
+
+    class PE(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k.OpenProcess.restype = wintypes.HANDLE
+    snap = k.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return None
+    ppid = image = None
+    try:
+        e = PE()
+        e.dwSize = ctypes.sizeof(PE)
+        ok = k.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            if e.th32ProcessID == pid:
+                ppid, image = int(e.th32ParentProcessID), e.szExeFile.lower()
+                break
+            ok = k.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k.CloseHandle(snap)
+    if ppid is None:
+        return None
+    h = k.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return None
+    try:
+        t = [wintypes.FILETIME() for _ in range(4)]
+        if not k.GetProcessTimes(h, *[ctypes.byref(x) for x in t]):
+            return None
+        created = ((t[0].dwHighDateTime << 32) | t[0].dwLowDateTime) / 1e7 - 11644473600
+    finally:
+        k.CloseHandle(h)
+    return ppid, created, image
+
+
+def _win_is_our_reconciler(pid, launcher_pid, doc, info=None):
+    """The stamp's pid is, right now, our launcher's python child that wrote this stamp: its parent
+    is the launcher, it was created after the launcher, it is a python image, and the stamp's own
+    start time (`at`, written once at its startup) falls just after its creation — a pid the OS
+    handed to something else fails at least one. Anything unreadable is False: no kill."""
+    try:
+        info = info or _win_proc_info
+        me, parent = info(pid), info(launcher_pid)
+        at = (doc or {}).get("at")
+        if not me or not parent or not isinstance(at, (int, float)) or (doc or {}).get("pid") != pid:
+            return False
+        ppid, created, image = me
+        return (ppid == launcher_pid and created >= parent[1] - 1 and image.startswith("python")
+                and created - 1 <= at <= created + WIN_STAMP_SLACK_S)
+    except Exception:
+        return False
+
+
 class ReconcilerSupervisor:
     """What systemd's Restart=always / start_reconciler.sh are on the cloud box.
 
@@ -665,12 +820,15 @@ class ReconcilerSupervisor:
         self._proc = None
         self._wanted = False
         self._respawn_at = None
+        self._spawn_fail_noted = None
+        self._start_block_noted = None
         self.restarts = 0
         self.last_exit_code = None
         self.last_exit_at = None
         self._lock_path = os.path.join(workspace, RECONCILER_LOCK)
         self._pid_path = os.path.join(workspace, "state", "local_reconciler.pid")
         self.asked_by = None  # the last command dispatched, for the stop reason
+        self._hang = hang_watch.Watch(self.ws)
 
     def _note(self, msg):
         """Into state/reconciler.log, next to the reconciler's own lines: our
@@ -687,10 +845,12 @@ class ReconcilerSupervisor:
     def restart_reconciler(self, why=None):
         with self._lock:
             self._wanted = False
+            self._respawn_at = None
             if not self._stop_locked(why or f"restart (last command: {self.asked_by})"):
                 raise RuntimeError("a reconciler is still running and could not be stopped")
             self._spawn_locked()
             self._wanted = True
+            self._spawn_fail_noted = None
 
     def stop_reconciler(self, why=None):
         with self._lock:
@@ -772,28 +932,134 @@ class ReconcilerSupervisor:
                     "restarts": self.restarts, "last_exit_code": self.last_exit_code,
                     "last_exit_at": self.last_exit_at}
 
-    def tick(self):
-        """Crash recovery; called about once a second."""
+    def idle_for_sure(self):
+        """No reconciler process for this workspace, and none about to be
+        spawned by us: not wanted (no crash respawn pending), no live child, our
+        lock and reconciler.py's singleton both free (an orphan or a hand-run
+        one holds one of them). Under our lock, so no spawn races it — the
+        reconciler.pid probe never meets a child of ours mid-start (which would
+        exit 75 and count as a restart here)."""
+        import command_listener as cl
         with self._lock:
-            if not self._wanted or self._proc is None or self._proc.poll() is None:
+            if self._wanted or (self._proc is not None and self._proc.poll() is None):
+                return False
+            fd = self._try_lock()
+            if fd is None:
+                return False
+            _release_fd(fd)
+            return cl.lock_file_free(os.path.join(self.ws, cl.RECONCILER_SINGLETON))
+
+    def tick(self):
+        """Crash recovery; called about once a second. A failed spawn can leave
+        _proc None while still wanted, so None means "retry", never "nothing to
+        do" — or the reconciler stays down for good with nobody told."""
+        with self._lock:
+            if not self._wanted:
                 return
+            if self._proc is not None and self._proc.poll() is None:
+                self._hang_check_locked(self._proc)
+                return  # running — or a child we gave up on, not dead yet: never start beside it
             if self._respawn_at is None:
+                self._respawn_at = time.time() + RESTART_DELAY_S
+                if self._proc is None:
+                    self._note(f"reconciler wanted but not running — starting in {RESTART_DELAY_S}s")
+                    return
                 self.last_exit_code = self._proc.returncode
                 self.last_exit_at = int(time.time())
-                self._respawn_at = time.time() + RESTART_DELAY_S
                 self._note(f"reconciler (pid {self._proc.pid}) exited (code "
                            f"{self.last_exit_code}) without this daemon stopping it — "
-                           f"restarting in {RESTART_DELAY_S}s")
+                           f"restarting in {RESTART_DELAY_S}s"
+                           + (" (76 = 群益 asked for an API restart after five failed logins, 9997)"
+                              if self.last_exit_code == CAPITAL_RESTART_EXIT else ""))
                 return
             if time.time() < self._respawn_at:
                 return
             self._respawn_at = None
             try:
-                self._spawn_locked()
-                self.restarts += 1
+                p = self._spawn_locked(confirm=False)
             except Exception as e:
-                _log(f"reconciler restart failed: {type(e).__name__}: {e}")
-                self._respawn_at = time.time() + RESTART_DELAY_S
+                self._respawn_failed(e)
+                return
+            if p is None:
+                self._respawned()
+                return
+        # Windows: the child takes the lock itself, which a CPU-starved box can stretch
+        # to LOCK_TAKE_S and past. Probe under the lock, wait outside it, so a stop
+        # (or the status loop) is never stuck behind a slow child.
+        deadline = time.time() + LOCK_TAKE_S + 2
+        while True:
+            with self._lock:
+                if self._proc is not p:
+                    return  # stopped or replaced meanwhile — whoever did that owns the state now
+                held = self._child_lock_state(p)
+                if held is True:
+                    self._started_locked()
+                    self._respawned()
+                    return
+                if held is None:
+                    self._respawn_failed(RuntimeError("reconciler exited before taking its lock"))
+                    return
+                if time.time() >= deadline:
+                    self._give_up_child(p)
+                    # stays _proc: tick waits for it to be dead before the next try
+                    self._respawn_failed(RuntimeError("reconciler did not take its lock — stopped"))
+                    return
+            time.sleep(0.2)
+
+    def _hang_check_locked(self, p):
+        """Under self._lock with _wanted and p alive: a child whose progress stamp has not moved
+        for hang_watch.HANG_STALL_S is killed; the exit branch of tick respawns it. Never while
+        respawn_when_idle holds its lock (it is stopping the child itself) or a hold is fresh."""
+        if self._idle_lock.locked() or self._hang.left_alone(p):
+            return
+        # Windows: p is the venv launcher, the reconciler its child (stamp ppid == p.pid)
+        stall = self._hang.stall(p.pid, via_parent=_nt(), key=p)
+        real = self._hang.target
+        if stall is None or stall < hang_watch.HANG_STALL_S:
+            return
+        import command_listener as cl
+        if cl.update_hold_fresh(os.path.join(self.ws, "state")):
+            return
+        if real != p.pid and not _win_is_our_reconciler(real, p.pid, hang_watch.stamp_doc(self.ws)):
+            # the stamp names a process we cannot prove is our launcher's child: never kill it
+            self._note(f"reconciler pid {real} from the progress stamp could not be confirmed as this "
+                       f"daemon's reconciler — not killed")
+            self._hang.handled(p, "skip")
+            return
+
+        def _trip():
+            from lib import guard
+            if os.path.exists(guard.HALT_PATH):  # a pause already on (the user's) keeps its source and reason
+                return False
+            guard.trip_halt(hang_watch.HALT_REASON, hang_watch.HALT_SOURCE)
+            return True
+
+        def _audit(event, **kw):
+            from lib import guard
+            guard.audit(event, **kw)
+
+        def _kill(_pid):
+            if real != p.pid:
+                os.kill(real, signal.SIGTERM)  # Windows: TerminateProcess on the confirmed reconciler
+            self._give_up_child(p)  # then the launcher, so tick sees the exit and respawns
+        done = hang_watch.act(self.ws, real, _kill, lambda: cl._in_workspace(_trip), self._note,
+                              now=self._hang.clock(), audit=lambda e, **kw: cl._in_workspace(_audit, e, **kw))
+        self._hang.handled(p, done)
+
+    def _respawned(self):
+        self.restarts += 1
+        if self._spawn_fail_noted:
+            self._note(f"reconciler started (pid {self._proc.pid}) after failed tries")
+        self._spawn_fail_noted = None
+
+    def _respawn_failed(self, e):
+        msg = f"{type(e).__name__}: {e}"
+        _log(f"reconciler restart failed: {msg}")
+        # once per reason: a CPU-starved machine can fail this every 10 s for minutes
+        if msg != self._spawn_fail_noted and str(e) != self._start_block_noted:
+            self._note(f"reconciler restart failed: {msg} — retrying every {RESTART_DELAY_S}s")
+        self._spawn_fail_noted = msg
+        self._respawn_at = time.time() + RESTART_DELAY_S
 
     def _try_lock(self):
         os.makedirs(os.path.dirname(self._lock_path), exist_ok=True)
@@ -881,7 +1147,17 @@ class ReconcilerSupervisor:
         _release_fd(fd)
         return True
 
-    def _spawn_locked(self):
+    def _spawn_locked(self, confirm=True):
+        """Starts one. confirm=False on Windows hands back the child before it
+        holds its lock — the caller confirms it (tick); None = started."""
+        import command_listener as cl
+        block = cl._contracts_start_block()  # a rolled-back lib/ must not trade a switch it ignores
+        if block:
+            if self._start_block_noted != block:  # once per reason, not every respawn try
+                self._start_block_noted = block
+                self._note(f"reconciler not started: {block}")
+            raise RuntimeError(block)
+        self._start_block_noted = None
         fd = self._free_lock()
         if fd is None:
             raise RuntimeError("another reconciler holds the lock — not starting a second one")
@@ -914,28 +1190,59 @@ class ReconcilerSupervisor:
         finally:
             _release_fd(fd)  # POSIX: the child's copy keeps the lock; Windows: the child takes it now
         if _nt():
+            if not confirm:
+                return self._proc
             self._confirm_child_lock()
+        self._started_locked()
+        return None
+
+    def _started_locked(self):
         with atomic_file.replacing(self._pid_path) as f:
             f.write(str(self._proc.pid))
         _log(f"reconciler started (pid {self._proc.pid})")
 
+    def _child_lock_state(self, p):
+        """Windows: True once the lock is held (by anyone: orphans were reaped
+        just before, so that is the child), None when the child is gone, False
+        while neither."""
+        if p.poll() is not None:
+            return None
+        fd = self._try_lock()
+        if fd is None:
+            return True
+        _release_fd(fd)
+        return False
+
+    def _give_up_child(self, p):
+        # EOF first: should the interpreter under the venv launcher ever outlive
+        # TerminateProcess (its job object failing), EOF is what makes it leave
+        if p.stdin:
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
+        p.kill()
+
     def _confirm_child_lock(self):
-        """Windows: the child locks the file itself — wait until it is held (by
-        anyone: orphans were reaped just before, so that is the child) or the
-        child is gone. A child that never takes it is killed and reported."""
+        """restart_reconciler's start (the user waits on that ack anyway): wait
+        for _child_lock_state under the lock. A child that never takes it is
+        stopped and reported; _proc is cleared only once it is dead."""
         deadline = time.time() + LOCK_TAKE_S + 2
+        p = self._proc
         while time.time() < deadline:
-            if self._proc.poll() is not None:
+            held = self._child_lock_state(p)
+            if held is None:
                 self._proc = None
                 raise RuntimeError("reconciler exited before taking its lock")
-            fd = self._try_lock()
-            if fd is None:
+            if held:
                 return
-            _release_fd(fd)
             time.sleep(0.2)
-        self._proc.kill()
-        self._proc.wait(3)
-        self._proc = None
+        self._give_up_child(p)
+        try:
+            p.wait(3)
+            self._proc = None
+        except subprocess.TimeoutExpired:
+            pass
         raise RuntimeError("reconciler did not take its lock — stopped")
 
 
@@ -948,6 +1255,7 @@ class Daemon:
         self.ack_dir = os.path.join(self.state, "local_cmd", "ack")
         self.status_path = os.path.join(self.state, "local_status.json")
         self.started_at = int(time.time())
+        self.sched_restarts = 0
         self.stop = threading.Event()
         self.stop_why = None
         self.dirty = threading.Event()
@@ -956,15 +1264,21 @@ class Daemon:
         self._kinds_cache = {}   # strategy_kinds(): folder -> classified entry
         self._seen = {}     # id -> taken at; the replay memory (see parse_command)
         self._ignored = set()  # non-regular entries in in/ we could not remove
+        self._reconcile_seen = None  # (snapshot mtime, round marker up) at the last _reconcile_watch
 
         import command_listener as cl
         import events
         import portfolio_reporter
         self.cl, self.events, self.reporter = cl, events, portfolio_reporter
         import president_connect
-        self.pc = president_connect
-        self.sup = ReconcilerSupervisor(workspace, cl._local_child_env, cl._pid_cmdline,
-                                        cl._child_kw, secret_line=president_connect.secret_line)
+        import capital_local
+        import sinopac_local
+        import touchance_local
+        import ctpro_local
+        self.pc, self.capl, self.spl, self.tcl = president_connect, capital_local, sinopac_local, touchance_local
+        self.ctpl = ctpro_local
+        self.sup = ReconcilerSupervisor(workspace, _reconciler_env(cl._local_child_env), cl._pid_cmdline,
+                                        cl._child_kw, secret_line=secret_line_all)
         try:
             with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION")) as f:
                 self.version = f.read().strip()
@@ -1097,6 +1411,32 @@ class Daemon:
             self.dirty.set()
             self.account_kick.set()
 
+    # — the scheduler thread's supervisor (spec data-sources-scripts §8.1, audit M6) —
+    SCHED_RESTART_S = 60
+    SCHED_RESTART_MAX_S = 600
+
+    def _keep_alive(self, fn):
+        """Runs fn (the scheduler loop) and brings it back when it ends or raises: a job file the agent
+        can write must not stop every strategy tick until the app restarts. 60 s between restarts,
+        doubling to 10 minutes while it keeps dying (a run of at least 10 minutes resets it). The count
+        goes into the status file's daemon block for the app's error report."""
+        delay, first = self.SCHED_RESTART_S, True
+        while not self.stop.is_set():
+            began = time.time()
+            try:
+                fn() if first else fn(restart=True)
+                _log(f"{fn.__name__} returned — restarting in {delay}s")
+            except Exception as e:
+                _log(f"{fn.__name__} died: {type(e).__name__}: {e} — restarting in {delay}s")
+            first = False
+            self.sched_restarts += 1
+            self.dirty.set()
+            if time.time() - began >= self.SCHED_RESTART_MAX_S:
+                delay = self.SCHED_RESTART_S
+            if self.stop.wait(delay):
+                return
+            delay = min(delay * 2, self.SCHED_RESTART_MAX_S)
+
     # — status —
     def write_status(self):
         with self._status_lock:
@@ -1115,8 +1455,22 @@ class Daemon:
                 "pid": os.getpid(), "started_at": self.started_at,
                 "heartbeat_at": int(time.time()), "version": self.version,
                 "signed": bool(self.secret), "reconciler": self.sup.info(),
+                "scheduler_restarts": self.sched_restarts,
             }
+            try:
+                doc["daemon"]["reports"] = self.cl.report_activity()
+            except Exception as e:   # absent = the app's scheduled update treats it as a report due
+                _log(f"report activity failed: {type(e).__name__}: {e}")
+            try:   # the 06:00 scheduled update waits out a close-all and an optimise; absent = none
+                doc["daemon"]["flattening"] = self.cl.flatten_running()
+                doc["daemon"]["optimizing"] = self.cl.optimize_running()
+            except Exception as e:
+                _log(f"long job state failed: {type(e).__name__}: {e}")
             doc["president_local"] = self.pc.local_info()
+            doc["capital_local"] = self.capl.local_info()
+            doc["sinopac_local"] = self.spl.local_info()
+            doc["touchance_local"] = self.tcl.local_info()
+            doc["ctpro_local"] = self.ctpl.local_info()
             try:
                 _write_json_atomic(self.status_path, doc)
             except (OSError, TypeError, ValueError) as e:
@@ -1125,15 +1479,16 @@ class Daemon:
                 _slide_events(self.events, doc.get("events"))
 
     def _status_loop(self):
+        """Rebuild every STATUS_EVERY_S and at once on `dirty` — a command's ack
+        (handle_file), the account read, a reconcile round's end
+        (_reconcile_watch), a listener push. `dirty` is cleared BEFORE the
+        build: triggers landing mid-build coalesce into one more rebuild right
+        after it — never a queue, never a cooldown the page has to sit out."""
         last_rotate = time.time()
         while not self.stop.is_set():
+            self.dirty.clear()
             self.write_status()
-            if self.dirty.wait(timeout=STATUS_EVERY_S):
-                self.dirty.clear()
-                # a command's downstream effect (reconcile snapshot) lands a few
-                # seconds later — same second look the cloud's report thread takes
-                self.write_status()
-                self.stop.wait(8)
+            self.dirty.wait(timeout=STATUS_EVERY_S)
             if time.time() - last_rotate > 3600:
                 last_rotate = time.time()
                 self.events.rotate()  # nothing acks locally; this is the 2MB cap only
@@ -1165,6 +1520,33 @@ class Daemon:
                 self.dirty.set()
             self.stop.wait(2)
 
+    def _clock_loop(self):
+        """clock_sample every CLOCK_EVERY_S while a TW futures broker is bound."""
+        while not self.stop.is_set():
+            try:
+                with open(os.path.join(self.ws, ".env"), encoding="utf-8") as f:
+                    bound = CLOCK_VENUES & set(self.cl._venue_cred_ids(f.read().splitlines()))
+            except (OSError, AttributeError):
+                bound = set()
+            if bound:
+                clock_sample(self.ws)
+            self.stop.wait(CLOCK_EVERY_S)
+
+    def _reconcile_watch(self):
+        """A reconcile round ended — read off disk, the reconciler being its own
+        process: the snapshot it writes (lib/portfolio) has a new mtime, or the
+        round marker went away (a round that raised writes no snapshot but may
+        have tripped HALT, which the page must show as soon). The first look
+        only records; a round shorter than one poll still shows in the snapshot."""
+        try:
+            snap = os.path.getmtime(os.path.join(self.ws, "manager", "last_reconcile.json"))
+        except OSError:
+            snap = None
+        marker = os.path.exists(os.path.join(self.ws, self.sup.ROUND_MARKER))
+        seen, self._reconcile_seen = self._reconcile_seen, (snap, marker)
+        if seen is not None and (snap != seen[0] or (seen[1] and not marker)):
+            self.dirty.set()
+
     def _supervise_loop(self):
         while not self.stop.is_set():
             self.sup.tick()
@@ -1172,6 +1554,19 @@ class Daemon:
                 self.pc.local_tick()
             except Exception as e:
                 _log(f"president tick failed: {type(e).__name__}")
+            try:
+                self.capl.local_tick()
+            except Exception as e:
+                _log(f"capital tick failed: {type(e).__name__}")
+            try:
+                self.spl.local_tick()
+            except Exception as e:
+                _log(f"sinopac tick failed: {type(e).__name__}")
+            try:
+                self.tcl.local_tick()
+            except Exception as e:
+                _log(f"touchance tick failed: {type(e).__name__}")
+            self._reconcile_watch()
             self.stop.wait(1)
 
     def _watch_parent(self):
@@ -1200,6 +1595,8 @@ class Daemon:
             os.makedirs(d, exist_ok=True)
         self.sup.reap_orphan()
         cl._LOCAL_HOST = self.sup
+        import reconciler_presence  # the reporter's presence check reads the host from here
+        reconciler_presence.LOCAL_HOST = self.sup
         # Real-money Binance opens for THIS process only. Every `credentials`
         # command that reaches it is HMAC-signed by the app, and the app's main
         # process runs its own permission check first for the UX
@@ -1213,27 +1610,59 @@ class Daemon:
         # and this daemon imports it, so a desktop user pressing 連接 again is
         # held off the wire by the same window the cloud path uses — on top of
         # binance_link.js's own lock in the app process.
-        # OKX / BingX / Gate.io / Bybit: command_listener._local_real_key_gate
+        # OKX / BingX / Gate.io / Bybit / StockCoin: command_listener._local_real_key_gate
         # (the venue's own signed account read, plus the key's withdrawal
         # permission where the venue exposes it) decides, before any write.
         # 統一期貨: only through president_local's cert step
         # (president_connect.local_bind_gate) — the chat bind still cannot.
+        # Bitget: only once its real-account run passed (venue_traits verified_modes) — the
+        # shell's connect screen and trusted set follow the same cell. Bitunix: the same gate
+        # (venue_traits bitunix verified_modes; the shell lists it once its connect screen opens).
+        # 永豐: only through sinopac_local's bind (sinopac_service.bind_gate)
         cl.LOCAL_OPEN_VENUES = frozenset(cl.LOCAL_OPEN_VENUES
-                                         | {"BINANCE", "OKX", "BINGX", "GATEIO", "BYBIT", "PRESIDENT"})
+                                         | {"BINANCE", "OKX", "BINGX", "GATEIO", "BYBIT", "STOCKCOIN", "PRESIDENT", "CAPITAL"}
+                                         | ({"BITGET"} if cl.venue_traits.verified_modes("bitget") else set())
+                                         | ({"BITUNIX"} if cl.venue_traits.verified_modes("bitunix") else set())
+                                         | ({"SINOPAC"} if "futures" in cl.venue_traits.verified_modes(cl.venue_traits.SINOPAC)
+                                            else set()))
         self.pc.set_seal_key(self.secret)
         self.pc._LOCAL["on_secrets"] = lambda: self.sup.respawn_when_idle("統一期貨 credentials handed over")
+        self.pc._LOCAL["on_ready"] = self.account_kick.set
         self.pc._LOCAL["worker"].reap_orphan(cl._pid_cmdline)
+        # 群益: only through capital_local's bind step (capital_local.local_bind_gate)
+        self.capl.set_seal_key(self.secret)
+        self.capl._LOCAL["on_secrets"] = lambda: self.sup.respawn_when_idle("群益 credentials handed over")
+        self.capl._LOCAL["on_ready"] = self.account_kick.set
+        self.capl._LOCAL["worker"].reap_orphan(cl._pid_cmdline)
+        # 永豐: wanted by its own rule (sinopac_service.wanted + the app's handover), started from the
+        # supervise loop; its credentials reach only the worker (sinopac_local)
+        self.spl.set_seal_key(self.secret)
+        self.spl.reap_orphan(cl._pid_cmdline)
+        # 達錢: quotes only, no credentials; a connected computer gets its worker back at every start
+        self.tcl.reap_orphan(cl._pid_cmdline)
+        try:
+            self.tcl.resume()
+        except Exception as e:
+            _log(f"touchance resume failed: {type(e).__name__}")
+        try:
+            self.capl.startup_sweep()
+        except Exception as e:
+            _log(f"capital log sweep failed: {type(e).__name__}")
         cl._send_ack = self.write_ack  # the transport swap, ack side
         cl._ON_APPLIED = cl._ON_PROGRESS = self.dirty.set
         cl._resume_mgmt_watch()
         cl._resume_restore_watch()
-        loops = [cl._scheduler_loop, self._status_loop, self._account_loop,
-                 self._supervise_loop]
+        cl._resume_perf_refresh()
+        cl._resume_auto_backtest()
+        loops = [self._status_loop, self._account_loop, self._supervise_loop, self._clock_loop]
         if watch_parent:
             self._ppid = os.getppid()
             loops.append(self._watch_parent)
         for fn in loops:
             threading.Thread(target=fn, daemon=True, name=fn.__name__).start()
+        # the strategy ticks, the reports and the collection scripts all live on this one thread: watched
+        threading.Thread(target=self._keep_alive, args=(cl._scheduler_loop,), daemon=True,
+                         name="_scheduler_loop").start()
         _log(f"started (pid {os.getpid()}, signed={bool(self.secret)})")
         last_beat = last_prune = 0.0
         while not self.stop.is_set():
@@ -1246,12 +1675,29 @@ class Daemon:
                 self._prune_acks()
             for path in self._pending():
                 self.handle_file(path)
+            try:
+                # on this thread, like the commands: its unbind swaps the cwd as dispatch does
+                cl.unbind_after_close_tick()
+            except Exception as e:
+                _log(f"close_then_unbind tick failed: {type(e).__name__}: {e}")
             self.stop.wait(POLL_S)
         _log("stopping")
         try:
             self.pc.local_shutdown()
         except Exception as e:
             _log(f"president worker not stopped ({type(e).__name__})")
+        try:
+            self.capl.local_shutdown()
+        except Exception as e:
+            _log(f"capital worker not stopped ({type(e).__name__})")
+        try:
+            self.spl.local_shutdown()
+        except Exception as e:
+            _log(f"sinopac worker not stopped ({type(e).__name__})")
+        try:
+            self.tcl.local_shutdown()
+        except Exception as e:
+            _log(f"touchance worker not stopped ({type(e).__name__})")
         if not self.sup.stop_reconciler(
                 f"the daemon is shutting down ({self.stop_why or 'SIGTERM / SIGINT'})"):
             _log("reconciler not confirmed stopped")
@@ -1297,6 +1743,28 @@ def _is_link(path):
 def _make_junction(target, path):
     import _winapi
     _winapi.CreateJunction(target, path)
+
+
+def clock_sample(ws):
+    """One lib/tw_clock skew sample off the api's Date header, into this workspace's
+    state/clock_skew.json. tw_clock is loaded by path into a private module with its skew file
+    made absolute (this thread must not depend on the cwd). False when nothing was sampled."""
+    path = os.path.join(ws, "lib", "tw_clock.py")
+    if not os.path.isfile(path):
+        return False
+    try:
+        import requests
+        import secret_imports
+        tc = secret_imports.load_source("_daemon_tw_clock", path)  # from source, never a planted __pycache__ entry
+        tc.SKEW_PATH = os.path.join(ws, "state", "clock_skew.json")
+        base = os.environ.get("BLAVE_API_BASE", "https://api.blave.org")
+        t0 = time.time()
+        r = requests.get(base + CLOCK_PATH, timeout=tc.SAMPLE_MAX_RTT_S)
+        tc.note_reply(r, t0, time.time())
+        return True
+    except Exception as e:
+        _log(f"clock sample failed: {type(e).__name__}")
+        return False
 
 
 def _read_line_fd0():
@@ -1347,7 +1815,7 @@ def main(argv=None):
         _log("another local daemon already owns this workspace — exiting")
         return 3
     os.chdir(ws)
-    _workspace_first(ws)  # before Daemon() imports command_listener / president_connect
+    _workspace_lib(ws)  # before Daemon() imports command_listener / president_connect
     atomic_file.sweep_runtime_temps(ws, os.environ.get("BLAVE_AGENT_STATE") or os.path.join(base, "state"))
     _link_current(base)
     daemon = Daemon(ws, secret)

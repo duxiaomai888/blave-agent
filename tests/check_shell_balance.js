@@ -46,11 +46,12 @@ const mk = (reply, o) => { const sent = []; let creds = (o && o.creds) || { toke
   }
   { const m = mk(() => { throw new Error("ECONNRESET"); }), s = screen(m.h); await s.M.balLoad(); ok("連不上(post 丟例外)→「—」,不炸", s.row() === "—"); }
   ok("錯誤不會被畫成 0:讀不到一律 null", [{ status: 503, body: { balance: 0 } }, { status: 401, body: { balance: 0 } }, null, undefined, { status: 200 }].every((r) => interpret(r) === null)
-    && JSON.stringify(interpret({ status: 200, body: { balance: 0, trial_ai_credit_left: null } })) === '{"balance":0,"trial":null}');
+    && JSON.stringify(interpret({ status: 200, body: { balance: 0, trial_ai_credit_left: null } })) === '{"balance":0,"trial":null,"free":null,"last4":null,"aiGranted":null,"aiLeft":null,"aiOver":null,"topup":null,"teamPct":null}'   // teamPct:0.2.0 團隊主機建立者的團隊池 %(不是團隊主機 = null;tests/check_shell_team.js)
+    && interpret({ status: 200, body: { balance: 1, card_last4: "4242" } }).last4 === "4242" && ["42", "424a", 4242, "12345", null].every((v) => interpret({ status: 200, body: { balance: 1, card_last4: v } }).last4 === null));
   // ---- 2
   { const m = mk(() => ({ status: 200, body: { balance: 10, trial_ai_credit_left: 3 } })); const r = await m.h.read();
     ok("打的是 /oauth/desktop/balance,body 只有 token 與 app_secret", m.sent.length === 1 && m.sent[0][0] === "https://api.test" + ENDPOINT && ENDPOINT === "/oauth/desktop/balance"
-      && JSON.stringify(m.sent[0][1]) === '{"token":"acct-A","app_secret":"appsec-A"}' && JSON.stringify(r) === '{"balance":10,"trial":3}');
+      && JSON.stringify(m.sent[0][1]) === '{"token":"acct-A","app_secret":"appsec-A"}' && JSON.stringify(r) === '{"balance":10,"trial":3,"free":null,"last4":null,"aiGranted":null,"aiLeft":null,"aiOver":null,"topup":null,"teamPct":null}');
     await m.h.read(); m.tick(HOLD_MS - 1); await m.h.read();
     ok("10 秒內重複讀:用上一次的答案,不再發請求", m.sent.length === 1 && HOLD_MS === 10000);
     m.tick(2); await m.h.read();
@@ -81,19 +82,24 @@ const mk = (reply, o) => { const sent = []; let creds = (o && o.creds) || { toke
   { const code = app.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
     ok("一個來源:畫面(帳號與方案那一列、模型選單底部)只經過 balNow(),讀只有 balLoad() 一處;餘額不再從帳號狀態讀", (code.match(/= (?:on \? )?balNow\(\)/g) || []).length === 2 && (code.match(/balNow\(\)/g) || []).length === 3
       && !/acct\.balance|balNum\(acct/.test(code) && (code.match(/window\.blave\.balance\(\)/g) || []).length === 1 && /window\.blave\.balance\(\)/.test(fn("balLoad"))); }
-  ok("什麼時候讀:打開帳號與方案、打開模型選單(引擎是 Blave AI)、Blave AI 的回合結束、登入回來;不輪詢", /if \(hasToken\) \{ acctCheck\(\); balLoad\(\); \}/.test(fn("setCat")) && /if \(cur === "blave" && hasToken\) balLoad\(\);/.test(fn("mpOpen"))
+  ok("什麼時候讀:打開帳號與方案、打開模型選單(引擎是 Blave AI)、Blave AI 的回合結束、登入回來;不輪詢", /if \(hasToken\) \{ acctCheck\(\); balLoad\(\);/.test(fn("setCat")) && /if \(cur === "blave" && hasToken\) balLoad\(\);/.test(fn("mpOpen"))
     && /draftPromote\(\);[^\n]*\n  if \(cur === "blave" && hasToken\) balLoad\(\);/.test(app) && (app.match(/await acctCheck\(\); balLoad\(\); \}/g) || []).length === 2 && !/setInterval\([^)]*balLoad/.test(app));
   ok("登出、登入、換帳號都把上一個數字清掉", (app.match(/acct = null; balLast = null;/g) || []).length === 3);
   // ---- 4
   ok("IPC 走 handle()(只收自家頁面);renderer 拿到的只有 balanceHost().read() 的結果", /handle\("balance", \(\) => balanceHost\(\)\.read\(\)\);/.test(mainSrc) && /balance: \(\) => ipcRenderer\.invoke\("balance"\)/.test(preload)
     && /require\("\.\/balance"\)\.createBalance\(\{ apiBase: API_BASE, post: \(u, b\) => postJSON\(u, b\),\n    getCreds: blaveCreds \}\);/.test(mainSrc));
-  ok("登出與登入換帳號都叫 reset()", (mainSrc.match(/if \(_balance\) _balance\.reset\(\);/g) || []).length === 2);
+  // 逐函式比,不數全檔:策略庫付完也會清快取(一步化),那幾處不算登出／換帳號
+  { const body = (name) => { const i = mainSrc.indexOf("async function " + name + "("); if (i < 0) return ""; let d = 0; for (let k = mainSrc.indexOf("{", mainSrc.indexOf(")", i)); k < mainSrc.length; k++) { if (mainSrc[k] === "{") d++; else if (mainSrc[k] === "}" && --d === 0) return mainSrc.slice(i, k + 1); } return ""; };
+    const calls = (s) => /if \(_balance\) _balance\.reset\(\);/.test(s);
+    ok("登出與登入換帳號都叫 reset()", calls(body("signOutBlave")) && calls(body("startOAuth")), { signOut: calls(body("signOutBlave")), login: calls(body("startOAuth")) }); }
   { const src = fs.readFileSync(path.join(SHELL, "balance.js"), "utf8").replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
     ok("balance.js 不寫檔、不 log、不 require 任何東西", !/require\(/.test(src) && !/console\.|writeFile|appendFile/.test(src)); }
   ok("打包清單有 balance.js(main.js require 它,漏了打包版一開就炸)", /files:\s*\[[^\]]*"balance\.js"/.test(fs.readFileSync(path.join(SHELL, "electron-builder.config.js"), "utf8")));
-  // 首次綁卡送多少 AI 額度:不寫死
+  // 登入那刻發的綁卡前額度:不寫死、跟連結畫面同一個來源(cnFreeQ),不是綁卡試用那池(planVars().q)
   { const strings = fs.readFileSync(path.join(SHELL, "renderer", "strings.js"), "utf8");
-    ok("cn.blave.descSet 的贈額是變數({q},來自 api);拿不到數字只講怎麼收錢那半句", (strings.match(/"cn\.blave\.descSet": "[^"]*\{q\} TWD[^"]*"/g) || []).length === 2 && !/"cn\.blave\.descSet": "[^"]*100/.test(strings)
-      && (strings.match(/"cn\.blave\.descSetNoNum":/g) || []).length === 2 && /const q = o\.desc === "cn\.blave\.descSet" \? planVars\(\)\.q : "";/.test(app)); }
+    // Wei 11-20:綁卡前送的額度也不寫數字;有沒有贈額仍看 api 的 free_ai_credit(cnFreeQ),拿不到就只講怎麼收錢那半句
+    ok("cn.blave.descSet 兩語都不寫額度數字({q}／TWD／數字都沒有);有沒有贈額看 cnFreeQ;拿不到只講怎麼收錢那半句", (strings.match(/"cn\.blave\.descSet": "[^"]*"/g) || []).length === 2
+      && (strings.match(/"cn\.blave\.descSet": "[^"]*"/g) || []).every((x) => !/\{q\}|TWD|\d/.test(x.split(": ")[1]))
+      && (strings.match(/"cn\.blave\.descSetNoNum":/g) || []).length === 2 && /const q = desc === "cn\.blave\.descSet" \? cnFreeQ\(\) : "";/.test(app)); }
   console.log(red ? `\n${red} FAILED` : "\nALL PASS"); process.exit(red ? 1 : 0);
 })().catch((e) => { console.log("FAIL  " + (e && e.stack)); process.exit(1); });

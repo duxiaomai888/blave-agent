@@ -1,60 +1,57 @@
+<div align="center">
+
+<img src="docs/icon.png" width="80" alt="">
+
 # Blave Agent
 
-**Agentic Quant Workspace**
+**Quant Infrastructure for AI Agents**<br>
+Use Claude Code, Codex or the built-in AI, with paper trading and live orders ready. Free and open source.
 
-## Turn Your Agent into a Quant
-
-Free and open source. Connect your Claude Code or Codex. You describe the idea; it writes the strategy, runs the backtest, and trades it live.
+<a href="https://github.com/Blave-TW/blave-agent/releases"><img src="https://img.shields.io/github/v/release/Blave-TW/blave-agent?filter=desktop-*&label=latest&color=555" alt="Latest release"></a>
 
 **English** | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [Español](README.es.md) | [Português](README.pt.md) | [Tiếng Việt](README.vi.md)
 
-![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-lightgrey) ![Platform: macOS | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey)
+<a href="https://download.blave.org/desktop/mac/Blave-universal.dmg?src=gh_readme_en"><img src="docs/readme-dl-mac.en.png" alt="Download for Mac" width="228"></a>&nbsp;&nbsp; <a href="https://download.blave.org/desktop/win/Blave-Setup.exe?src=gh_readme_en"><img src="docs/readme-dl-win.en.png" alt="Download for Windows" width="228"></a>
+
+</div>
 
 https://github.com/user-attachments/assets/7b33edb7-9c65-4e19-854a-40295c6e8b74
 
-[Download for macOS](https://github.com/Blave-TW/blave-agent/releases/latest) · [Download for Windows](https://download.blave.org/desktop/win/Blave-Setup.exe) · [Quick start (from source)](#quick-start) · [Run it with your computer off](https://blave.org/agent/en)
+<p align="center"><a href="https://blave.org/docs/en">Docs</a></p>
 
-Star the repo if this is useful — and Watch › Releases to get notified of new versions.
+## What You Get
 
-## What Makes It Different
+- **All your strategies in one app.** Backtest, trades, parameter scan and saved versions for each.
+- **Every new strategy, checked the same way.** Look-ahead check, MCPT p-value (single-symbol), parameter plateau and walk-forward.
+- **Real fees by default.** A fee of 0 gets a warning.
+- **Auto-trading already wired up.** Binance, OKX, Bybit, BingX, Gate.io, Bitget, StockCoin, Bitunix, plus Taiwan index futures: SinoPac Futures on Mac and Windows, Capital Futures and President Futures on Windows.
+- **Paper trading.** No keys needed.
+- **Ideas from the web.** The agent reads a few sites and brings back three you can backtest.
+- **Pick your AI.** Claude Code, Codex, a DeepSeek key, or Blave AI.
 
-### Backtests That Check for Overfitting and Use Real Fees
+![A BTC breakout strategy in the app](docs/readme-backtest.png)
 
-Overfitting: parameters that just happen to fit past data.
-
-- Every Type A backtest runs a Monte Carlo permutation test by default (MCPT, `lib/validation.py`) and records a p-value: could shuffled data have done as well?
-- A parameter scan (`lib/param_scan.py`) looks for a plateau of parameters that all work, not the single best cell.
-- Rolling walk-forward (`lib/walk_forward.py`) measures out-of-sample performance.
-- The fee should match the real market. `lib/quality_check.py` warns about a fee of 0 but does not force a change.
-- One idea gets one backtest by default. A poor result is reported as it is; the agent does not quietly re-tune the parameters until the numbers look good (see *Iteration Brakes* in [`AGENTS.md`](AGENTS.md)).
-
-### See Whether Live Runs the Code You Backtested
-
-A backtest pins a version of the strategy. If the code running live no longer matches that version, the strategy is flagged — the web workspace shows "Live · file changed" instead of a clean "Live". The flag does not stop the strategy from running. It applies only to strategy types that are backtested (Type A and C), and only to strategies that have been versioned.
-
-### No LLM in the Order Loop
-
-The agent does the research and writes the code. Scheduled runs are deterministic code on a scheduler; `manager/reconciler.py` moves the account toward the target positions. A kill switch (`state/HALT`) blocks new exposure at the order-library level, while closes and stops still go through.
-
-### Reports That Read the News First
-
-Ask for a morning brief, a market-close report, a single-symbol brief or a research write-up. The agent reads the news before it writes — at least three different sites — and every chart comes from the actual data series, never from the model's memory. Each report ends with a summary and one condition that would prove its reading wrong. The liquidation map draws what actually got liquidated and the model's estimate as two layers, labelled as such.
-
-### A Browser You Can Watch
-
-When the agent reads the web, it uses the app's built-in browser: the page it is reading is on your screen, not in a hidden process. Exchange account pages and private-network addresses are blocked. A URL on a site it has not visited this round, carrying long parameters, stops and asks you before it opens.
+<p align="center">⭐ If this saves you a weekend of wiring, star the repo. It helps other traders find it.</p>
 
 <a id="quick-start"></a>
 
-## Quick Start (From Source)
+## Quick Start
 
-You need:
+1. Download for [macOS](https://download.blave.org/desktop/mac/Blave-universal.dmg?src=gh_readme_en) or [Windows](https://download.blave.org/desktop/win/Blave-Setup.exe?src=gh_readme_en) and open it.
+2. Pick your AI.
+3. Describe an idea:
 
-- macOS 13 or later. The packaged app is a universal build: Apple Silicon and Intel, one download.
-- Or Windows 10 or 11, x64 (the versions Electron 44 supports; ARM not tested). The Windows installer is not code-signed yet, so SmartScreen warns on first install: choose More info › Run anyway.
-- Node.js 22.12 or later, with npm (`shell/package.json` › `engines`)
-- `python3` on your `PATH` (`python` on Windows). The packaged app bundles its own Python 3.12; running from source uses your system Python to create the venv.
-- Claude Code or Codex installed and signed in, a pay-as-you-go DeepSeek API key, or a Blave account
+> Backtest BTCUSDT on the 4h chart: long when SMA 20 crosses above SMA 60, flat when it crosses back. 0.05% fee per side.
+
+<details><summary>Platform notes</summary>
+
+macOS 13+ (universal build) or Windows 10/11 x64. The Windows installer is not code-signed yet: choose More info › Run anyway.
+
+</details>
+
+<details><summary>Build from source</summary>
+
+You need Node.js 22.12+ and Python 3 on your `PATH`.
 
 ```
 git clone https://github.com/Blave-TW/blave-agent.git
@@ -63,157 +60,50 @@ npm install
 npm start
 ```
 
-On Windows, in PowerShell (`npm.cmd` runs even when PowerShell's execution policy blocks the `npm` script):
+On Windows, run `npm.cmd install` and `npm.cmd start` in PowerShell.
 
-```powershell
-git clone https://github.com/Blave-TW/blave-agent.git
-cd blave-agent\shell
-npm.cmd install
-npm.cmd start
-```
+</details>
 
-On first launch you choose what powers the agent:
+## Safety
 
-- **Your own Claude Code or Codex.** No Blave account needed, and Blave charges nothing for the AI. The app only launches the CLI; your Claude Code or Codex credentials stay with it.
-- **Your own API key (DeepSeek).** Paste a pay-as-you-go key; DeepSeek bills you directly and Blave charges nothing for the AI. The key stays in this computer's keychain (stored encrypted on Windows) and never reaches the agent: the app relays its requests locally.
-- **Blave AI.** Sign in with a Blave account; billed by usage.
+- **Only you allocate funds or resume trading.** The agent can only stop it.
+- **Every order is checked with the exchange** and logged to `state/audit.jsonl`.
+- **A backtest describes the past.** Trading can lose all of your money.
 
-Then describe an idea. For example:
-
-- "Backtest BTCUSDT on the 4h chart: long when the 20-period SMA crosses above the 60-period SMA, flat when it crosses back below. Use a 0.05% fee per side."
-- "Build a portfolio of BTC, ETH and SOL with equal weights, rebalanced weekly, and backtest it."
-- "Scan both SMA lengths on that strategy and show me where the plateau is."
-
-The agent sorts every idea into one of three types before writing code:
-
-| Type | What it is | Backtest |
-|---|---|---|
-| A | One fixed symbol on a fixed interval; one position (long / short / flat) | Required |
-| C | A portfolio: N symbols and a weight vector that sums to at most 1, rebalanced on a schedule | Required |
-| B | Everything else: screeners, grids, arbitrage, alerts, one-off execution | None |
-
-The interface follows the system language (English or Traditional Chinese). To override: `BLAVE_LANG=en npm start` (PowerShell: `$env:BLAVE_LANG="en"; npm.cmd start`).
-
-## News
-
-- **2026-10-04** — Desktop 0.1.14: on Windows, Codex and Claude Code installed with npm are now detected (they used to show as not signed in), and Codex can read and write the workspace and run backtests; the Codex model picker appears after the first conversation without a restart; the installation ID moved to Settings › General; a close button on suggested next steps.
-- **2026-10-03** — Desktop 0.1.13: the library splits into "ready now" and "sign in first" — official free strategies on public exchange prices download without an account; ask the agent to search the web for backtestable ideas; leverage reminders at 1/5/10× with a checkbox above 10×; a Signal column in the amounts table and exchange rejections explained in plain words; engine updated to the new Claude Code.
-- **2026-10-03** — Windows version (x64) on the production track. The installer is not code-signed yet, so SmartScreen warns once: More info › Run anyway.
-- **2026-10-02** — Desktop 0.1.12: US stock daily-bar backtests (desktop only, backtest only); install progress on first launch; the built-in browser hands back to the agent in one click; success notes readable in the app; click a strategy name in Positions to see its trades; the parameter scan marks results from before a period or fee change.
-- **2026-10-01** — Desktop 0.1.11: out-of-sample results read on one line (efficiency and verdict); a validation run in the cloud is fetched when you switch back to the tab; a strategy with its amount set to 0 counts as not live yet, and the agent points you to set an amount.
-- **2026-09-30** — Desktop 0.1.10: an Out-of-Sample tab shows whether picking parameters from past data holds up on data it has never seen; "Restart to finish updating" now shows while auto-trading runs, and says first that the restart closes nothing and places no orders until you press Start trading.
-- **2026-09-29** — Desktop 0.1.9: restoring a version goes straight back to it and reruns the backtest on the latest data; Settings › Agent rules, where you see, add and delete the rules the agent keeps to; a menu bar icon with "Pause trading (keep positions)"; up to three suggested next steps after each reply.
-- **2026-09-28** — Desktop 0.1.8: every backtest is saved as a version you can compare and restore; export a single-symbol strategy to TradingView Pine, XQ or MultiCharts, and send the Pine script into TradingView, where it stops at "Add to chart" for you to press; save any report as PDF, and publish market and performance reports as a public link.
-- **2026-09-27** — Desktop 0.1.7: the agent reads the news before writing a report (morning, close, single-symbol, research); a built-in browser you can watch, with exchange account pages and private addresses blocked; a redesigned morning brief — crypto adds quotes, derivatives, liquidations, movers and news, Taiwan adds material announcements and ex-dividend dates, and the Taiwan brief is built from TWSE and TAIFEX public data when you have no Blave data access.
-- **2026-09-26** — Desktop 0.1.6: a Reports view in the app; an exchange key with withdrawal permission is refused when you connect it.
-- **2026-09-24** — Desktop 0.1.1: first public release, universal build (Apple Silicon and Intel), on GitHub Releases. Taiwan stock daily bars and the Crypto Fear & Greed index now come from free public sources on the desktop.
-- **2026-09-23** — Desktop 0.0.4, signed and notarized, on the test track.
-- **2026-09-21** — The desktop app can connect a real Binance account and trade from your Mac.
-- **2026-09-19** — Licensed under Apache-2.0.
-
-## Venues and Data
-
-**Venues with a tested order library** (`lib/account_*.py` + `lib/order_*.py`, verified on real accounts):
-
-- Binance, BingX, OKX, Gate.io, Bybit — futures and spot
-- Capital Futures (群益期貨) — Taiwan index futures and Taiwan stocks; Windows workspace only (its API is a Windows COM component, see `references/capital-broker.md`). On a cloud machine you upload your certificate in the app and the agent completes the setup — no remote desktop needed.
-
-How a venue gets connected depends on where the agent runs:
-
-- **Desktop app:** Binance, OKX, BingX, Gate.io and Bybit are connected in the app under Auto trading › Connect an exchange, which checks the key with the exchange first. A key pasted in chat is rejected — use Connect an exchange instead. Anything pasted stays in your chat history, so rotate a key you pasted by mistake. Portfolio (Type C) strategies cannot be auto-traded from the desktop app yet.
-- **Cloud machine:** bind a venue on the web workspace's Auto trading page, or paste a Binance, BingX, OKX, Gate.io or Bybit key in chat and the agent binds it with `lib.venue.bind`.
-
-For any other exchange or broker with an API, the agent can write a helper from `lib/account_TEMPLATE.py` and `lib/order_TEMPLATE.py`. That code has not been tested by Blave.
-
-**Paper trading** needs no keys. It ships as `lib/account_paper.py` + `lib/order_paper.py` and fills at the latest close from the strategy's own data source (`lib/paper_data.py`).
-
-**Data.**
-
-- Desktop app, no account needed: crypto klines from Binance (USDT-M perpetuals, all intervals, back to listing) and BingX public endpoints; Taiwan stock daily bars straight from TWSE and TPEx with the exchanges' own ex-dividend adjustment (listed from 2010, OTC from the 1990s); the Crypto Fear & Greed index from alternative.me (since 2018). Blave's indicators, Taiwan intraday and flow data, futures and the macro calendar need a Blave account with data access.
-- Cloud machine: market data comes from the Blave API through `lib/data.py` — crypto klines and indicators, Taiwan stocks, futures.
-
-## Safety and Limits
-
-- **Where exchange keys live depends on the surface.** Desktop app: in the workspace `.env` on your computer (`~/Blave/workspace/.env` on macOS, `%USERPROFILE%\Blave\workspace\.env` on Windows). Cloud machine: in the workspace `.env` on your own dedicated machine. A venue bound on the web page: stored encrypted by Blave. The agent can read the workspace `.env`; its rules forbid printing key values (`references/exchange-connect.md`). Give a key read and trade permission only, never withdrawal. A key with withdrawal permission is refused when you connect it (Binance, OKX, BingX, Bybit — desktop app, cloud machine and web page alike). Gate.io does not report the flag at all, so check that one yourself.
-- Funding amounts and resuming trading are done by you — in the desktop app's Auto trading page, or on the web workspace for a cloud machine. The agent refuses to do them for you, even when asked. The one thing it may always do by itself is trip the kill switch.
-- On the desktop app, orders only go out while Blave is running; after you quit and reopen it, trading stays paused until you press Start trading.
-- The agent verifies before it reports: it re-reads a file after editing it, and queries an order back from the exchange before saying it was placed. Every order attempt is logged to `state/audit.jsonl`.
-- A backtest describes the past. It does not predict or guarantee future results. MCPT checks whether a result is statistically significant, and parameter scans check for overfitting; both only lower the odds that a backtest is fooling you, and neither removes them.
-- Nothing here is investment advice. Trading can lose money, including all of it.
+Exchanges and keys: [docs](https://blave.org/docs/en/exchange_api) · Data sources: [crypto](https://blave.org/docs/en/data_crypto), [Taiwan stocks](https://blave.org/docs/en/data_twstock)
 
 ## Run It in the Cloud (Paid)
 
-If a strategy should keep running with your computer off, Blave Agent runs the same workspace on a dedicated cloud machine. You talk to the agent from the web workspace or Telegram; SSH is there if you want it. Reports can run on a schedule there: at the set time the agent reads the news and writes the report itself. You can also connect your own Claude Code, Codex or another MCP-capable agent to that machine — setup is in the web workspace under Settings › Connect, guide at [blave.org/docs/en/connect](https://blave.org/docs/en/connect). Plans and prices: [blave.org/agent/en](https://blave.org/agent/en).
+Keep strategies running with your computer off, and talk to them from the web or Telegram. [Plans](https://blave.org/agent/en)
 
-## Running From Source: What Goes Where
+## News
 
-The first time you connect, the app prepares `~/Blave/` (`%USERPROFILE%\Blave\` on Windows):
+Every version: [Releases](https://github.com/Blave-TW/blave-agent/releases). Watch › Releases to get notified.
 
-- `~/Blave/workspace/` — `lib/`, `manager/`, `references/`, `examples/`, `allocators/`, the strategy templates, `AGENTS.md`, `CLAUDE.md` and `VERSION`, copied from this checkout
-- `~/Blave/venv/` — created with `python3 -m venv` (`python -m venv` on Windows), then `claude-agent-sdk`, cryptography, pandas, numpy, matplotlib, pyarrow, requests, python-dotenv and scipy are installed with pip
-- `~/Blave/state/` — chat sessions, chat images and trading state
+## For Developers
 
-Your strategies end up in `~/Blave/workspace/strategies/<name>/`. When running from source, the official files are copied again on every launch, so edit `lib/` in the checkout, not in `~/Blave/workspace/`. Your strategies, `.env` and state are never overwritten.
+<details><summary>Repository layout, tests, contributing</summary>
 
-## Layout
+Start with `AGENTS.md`, then `examples/README.md` and `references/lib.md`. One test file per contract in `tests/`. Before a PR, run the tests that cover your change and `pre-commit install`.
 
-| Path | What is in it |
-|---|---|
-| `AGENTS.md` | The agent's rules: verify before reporting, iteration limits, data sources, deployment redlines. Start here. |
-| `lib/` | Shared library: data, backtest runner, MCPT, parameter scan, walk-forward, reports, charts, exchange account and order helpers (`account_*.py`, `order_*.py`), kill switch (`guard.py`) |
-| `strategies/` | Strategy templates. Your own strategies live here too and are git-ignored. |
-| `examples/` | Complete reference strategies (crypto, crude oil, Taiwan stocks, Taiwan index futures) and export templates — see [`examples/README.md`](examples/README.md) |
-| `references/` | What the agent reads before acting: library signatures, strategy code rules, deployment, broker guides, report contract |
-| `manager/` | Portfolio manager, reconciler, health check, stop / flatten tools |
-| `allocators/` | Template for a custom portfolio weighting method |
-| `runtime/` | The agent loop, web and Telegram bridges, reporters and job runner that ship to every cloud machine, plus the desktop app's local order daemon |
-| `shell/` | The desktop app (Electron) |
-| `tests/` | Small checks, one file per contract |
+</details>
 
-Versions: the workspace is [`VERSION`](VERSION) (date-based); the runtime is `runtime/VERSION`, history in [`runtime/CHANGELOG.md`](runtime/CHANGELOG.md); the desktop app is `shell/package.json`.
+## License
 
-About the `openclaw` name: it is the name of an earlier framework. Config files (`openclaw.json`), API paths (`/openclaw/...`) and SSH host names still carry it because those locations really are called that. The runtime in `runtime/` has been first-party since 2026-07-25 and is unrelated to that product.
+Apache-2.0. The strategies you write are yours. "Blave" is a trademark: rename your fork.
 
-## Just Reading the Code
-
-1. [`AGENTS.md`](AGENTS.md) — how the agent is expected to behave
-2. [`examples/README.md`](examples/README.md) — eight complete strategies, each showing one pattern
-3. [`references/lib.md`](references/lib.md) and [`references/strategy-code.md`](references/strategy-code.md) — library signatures and strategy code rules
-4. [`strategies/TEMPLATE_A.py`](strategies/TEMPLATE_A.py) and [`strategies/TEMPLATE_C.py`](strategies/TEMPLATE_C.py)
-
-Each file in `tests/` states how to run it in its header, for example `python tests/check_param_scan.py` or `node tests/check_shell_strings.js`.
-
-## Contributing
-
-Issues and pull requests are welcome. Before a PR:
-
-- run the checks in `tests/` that cover what you changed;
-- activate secret scanning once per clone: `pip install pre-commit && pre-commit install`;
-- leave the backtest-chain files (`lib/runner.py`, `param_scan.py`, `walk_forward.py`, `validation.py`, `analysis.py`) alone unless the change is about them — the web workspace reads their output files by contract.
+Claude Code and Codex are products of their respective owners. Blave Agent is not affiliated with or endorsed by them.
 
 ## Code Signing Policy
 
 The Windows build is not code-signed yet: we have applied to the [SignPath Foundation](https://signpath.org) open-source program, and until it is approved the Windows installer is unsigned. Once approved: free code signing on Windows provided by [SignPath.io](https://signpath.io), certificate by SignPath Foundation. Releases are built by the public GitHub Actions workflow in this repository from a tagged commit; each signing request is approved by the repository owner. Roles: Authors and Reviewers — the maintainers with write access; Approver — the repository owner. This program will not transfer any information to third parties except as described in the [privacy policy](https://blave.org/disclaimer/en/privacy_policy). The macOS build is signed and notarized with Blave's own Apple identity.
 
-## License
-
-**Apache-2.0** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). You may use, modify and redistribute it, commercially too; a patent grant is included. "Blave" and the Blave logo are trademarks: rename your fork.
-
-**The strategies you write are yours.** Anything you (or the agent on your behalf) write under `strategies/` is not part of this project and the license does not reach it.
-
-The paid parts are not in this repo: cloud machines, market data and Blave's LLM proxy are services of blave.org. This code runs on your own computer at no charge, with your own AI subscription and your own data sources.
-
-Claude Code and Codex are products of their respective owners. Blave Agent is not affiliated with or endorsed by them.
-
-## Links
-
-- Website: [blave.org](https://blave.org) · Blave Agent: [blave.org/agent/en](https://blave.org/agent/en)
-- Docs: [blave.org/docs/en](https://blave.org/docs/en) — [quick start](https://blave.org/docs/en/quickstart), [MCPT](https://blave.org/docs/en/mcpt), [walk-forward](https://blave.org/docs/en/walk_forward), [avoiding overfitting](https://blave.org/docs/en/avoid_overfitting)
-- Strategy Library: [blave.org/agent/en/library](https://blave.org/agent/en/library)
-
 ---
 
 ## For maintainers and existing machines
+
+<details>
+<summary>Releasing the runtime</summary>
 
 ### Releasing the runtime
 
@@ -232,7 +122,12 @@ Fresh installs are handled automatically by the provisioning script — no manua
 
 **Bump `VERSION` (date, `YYYY-MM-DD`, add `-b`/`-c` for same-day repushes) in the same commit as any change machines should pick up** — the platform compares each machine's reported VERSION against this repo's to light the web "update available" indicator; an unbumped push is invisible to users.
 
+</details>
+
 ### Updating an existing workspace
+
+<details>
+<summary>Update steps for an existing workspace</summary>
 
 This section is an operating contract: `references/updating.md` sends agents here, and the desktop app copies the same file list. Keep the heading and the list intact.
 
@@ -250,3 +145,5 @@ Tell your agent:
 > - `VERSION` — copy verbatim, always last and only if every step above succeeded (it declares the workspace up to date; drives the web "update available" indicator)
 >
 > When done, remove /tmp/oc-config.
+
+</details>

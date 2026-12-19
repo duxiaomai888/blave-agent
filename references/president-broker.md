@@ -5,14 +5,17 @@ integration uses the broker's official **Unitrade API** (`pip install unitrade`)
 
 Package docs: https://pfcec.github.io/unitrade/ · PyPI: https://pypi.org/project/unitrade/
 
-**Status: open on the Windows desktop app since 0.1.18; cloud machines are not open yet.** The
+**Status: open on the Windows desktop app since 0.1.18. On a Windows cloud machine it is usable
+only once the web 自動下單 page lists 統一期貨 in its connect menu (the certificate is uploaded
+from the user's own Windows PC — Step 2); until that page is live, send cloud users to the
+desktop app instead of to a page that is not there.** The
 shipped libs (`lib/order_president.py`, `lib/account_president.py`, `lib/president_worker.py`,
 `lib/president_vault.py`) have placed and closed a live order on a real account (2026-10-02) and
 run the broker's test host. The reconciler has a `president` block (`manager/reconciler.py`,
-hand-wired like 群益), but it only trades a venue the desktop onboarding wrote (the connect
-menu's 統一 entry); on a cloud machine the venue is not listed and `president_*` commands stay
-unexposed. A `.env` written by hand (Step 4) is enough for the probe and test orders, not for
-the reconciler; do not work around that. Everything marked *unverified* needs a live account.
+hand-wired like 群益), but it only trades a venue the platform's onboarding wrote (the desktop
+connect menu's 統一 entry, or the web page's `president_*` commands on a cloud machine). A `.env`
+written by hand (Step 4) is enough for the probe and test orders, not for the reconciler; do not
+work around that. Everything marked *unverified* needs a live account.
 
 ---
 
@@ -41,9 +44,9 @@ This covers the **domestic futures account** only. Unitrade also has overseas fu
   (https://pki.pscnet.com.tw/), which only runs on Windows 10 (Traditional Chinese) or later — no
   web or Mac version was found. A **new** certificate also needs the account holder to phone their
   broker rep or customer service ((02) 8172-4668) to have the application permission opened first.
-  On a Windows cloud machine the certificate gets there one of two ways, both through the web
-  自動下單 page: the user uploads a `.pfx` they already have, or — when they have none — the user
-  connects to the machine over RDP themselves and applies with 憑證e總管 there (see Step 2).
+  憑證e總管 does **not** work on Windows Server, which is what the cloud Blave Agent Windows machine
+  runs — on a cloud machine the certificate gets there only one way: the user applies for or exports
+  it on their own Windows PC and uploads the `.pfx` through the web 自動下單 page (see Step 2).
 - Certificates expire after one year and are renewed with the same Windows tool.
 - There is **no certificate-free simulation mode** — the test host needs the real certificate too.
 
@@ -70,20 +73,31 @@ Ask the user:
 
 - **Yes:** it is usually at `C:\Users\<name>\PSCCA\PSC_<ID>_<expiry>.pfx`. The file name contains
   the user's national ID — never print, log or echo it; refer to it as "the certificate file".
-- **No:** the user runs 憑證e總管 on this Windows machine (after the phone call in Step 1; it sends
-  an SMS, so the user must be present).
-- **Windows cloud machine with no certificate:** the user connects over RDP (logged in as
-  Administrator), installs 憑證e總管 from https://pki.pscnet.com.tw/ and applies themselves; the
-  tool saves the file under `C:\Users\Administrator\PSCCA\`. Back on the 自動下單 page they pick the
-  applied-on-the-machine option and enter only the certificate password. The platform command
-  `president_pfx_local` then **copies** the newest file in that folder that the password opens and
-  that has not expired to `<base>\credentials\president.pfx` (the original stays for next year's
-  renewal and for the user's own trading software) and logs in once read-only. Errors:
-  `PFX_NONE_FOUND` (no `.pfx` in that folder), `PFX_PASSWORD`, `PFX_EXPIRED`, `PFX_INVALID`.
-- **On a cloud machine you never touch this path.** Do not run, install, click through or log in to 憑證e總管, do
-  not apply or renew for the user, do not read, list or copy anything under `PSCCA\`, and do not
-  run `president_pfx_local` yourself. The user does the application over RDP; only the platform
-  command copies the file. If the user asks you to do any of it, send them to the page.
+- **No, and this is the user's own Windows 10/11 PC:** the user runs 憑證e總管 on it (after the
+  phone call in Step 1; it sends an SMS, so the user must be present).
+- **The certificate is on another computer:** the user exports it on the original PC (憑證e總管 ›
+  憑證匯出(備份); the file is `C:\Users\<name>\PSCCA\PSC_<ID>_<expiry>.pfx`), copies it over, and
+  double-clicks it on the new PC to import. Do **not** have the user log in to 憑證e總管 on the new
+  PC — that also returns `<54101> CN 為空值`.
+- **憑證e總管 officially requires Windows 10/11 (Traditional Chinese) and does not work on Windows
+  Server.** The cloud Blave Agent Windows machine runs Windows Server, so it cannot apply for or
+  log in to 憑證e總管: login returns `<54101> CN 為空值` regardless of credentials (verified
+  2026-10-13). Never tell the user to apply on the cloud machine or over RDP.
+- **`54101 CN 為空值`** means "this is not the computer the certificate was issued on / not a
+  supported Windows", not a wrong password — a wrong password shows 「密碼錯誤」.
+- **Windows cloud machine — the only path:** the user applies for (or exports) the certificate on
+  their own Windows PC, then uploads the `.pfx` on the web 自動下單 page (the platform command
+  `president_pfx`: the file is checked on the machine — password, expiry — and stored as
+  `<base>\credentials\president.pfx`; no login happens there). The page asks for the certificate
+  first, the account and trading password after it, and every login is the user's own press
+  (「確認登入」). The order program reads the `.pfx` directly; it never needs 憑證e總管. A user with
+  no Windows PC at all cannot use 統一 on the cloud. (`president_pfx_local`, which copied the newest
+  file under `C:\Users\Administrator\PSCCA\`, is retired: the platform no longer sends it, the
+  command only stays answered for an older web build.)
+- **On a cloud machine you never touch this path.** Do not run, install, click through or log in to
+  憑證e總管, do not apply or renew for the user, do not read, list or copy anything under `PSCCA\`,
+  and do not run `president_pfx` / `president_pfx_local` yourself. If the user asks you to do any of
+  it, send them to the page.
 - The **certificate password is separate from the trading password** (set at issuance; may be empty).
 
 ---
@@ -112,13 +126,13 @@ president_ca_password=<certificate password, may be empty>
 
 **On a Windows cloud machine the user binds 統一期貨 on the web 自動下單 page, not through you.**
 The platform's connect steps (`runtime/president_connect.py`) take the account and trading password
-from the form, the `.pfx` and its password as an encrypted upload (or, for a certificate the user
-applied for on the machine over RDP, only its password — Step 2), install `unitrade`, log in once
+from the form, the `.pfx` and its password as an encrypted upload (Step 2), install `unitrade`, log in once
 read-only and install the worker. Afterwards `.env` holds only sentinels (`president_password=vault:…`,
 `president_ca_password=vault:ca`), `president_ca_path` points at `<base>\credentials\president.pfx`,
 both hosts are written (`president_url` and `president_test_url`) and the secrets sit in the vault. Never rewrite those lines, never write the vault or the `.pfx`, never
 run the steps by hand; if the user asks you to bind it, send them to the page. Unbinding (or binding
-another venue) removes all seven lines, the vault, the `.pfx` and the worker service. The `.env` block
+another venue) removes all seven lines, the vault, the `.pfx` and the worker service, and empties
+Blave's 統一 book (`state/president_pending_sent.json` goes with it; see `manager.md` › self_ledger). The `.env` block
 above is for a machine set up by hand (development / test host).
 
 **Test environment first (cloud binding).** 統一 opens production API access only after the user
@@ -161,8 +175,8 @@ pair of surrounding quotes removed, nothing else interpreted) — a mapping pass
 ignored.
 
 **A failed login stops — nothing retries by itself.** 統一 locks an account after three wrong
-logins. ANY failed login (password, certificate, a refusal the libs can't classify, a timeout or no
-connection) writes `state/president_login_stop.json` with its class; from then on every login on
+logins. ANY failed login (password, certificate, a refusal the libs can't classify; a timeout
+on the second in a row) writes `state/president_login_stop.json` with its class; from then on every login on
 this machine — worker, orders, a flatten — is refused locally as `STOPPED` without contacting the
 broker, the worker exits and is not restarted, and the reconciler skips 統一 legs (one log line a
 round, no order_error per leg). Only the user's **「確認登入」** on the connect page (the platform's
@@ -175,6 +189,66 @@ Login errors come back as a class only (`PASSWORD`, `CERT`, `CERT_MISMATCH`, `UN
 `MAINTENANCE`; `STOPPED` for a login refused locally) — for display; every class stops the same
 way. The broker's own text for a certificate that is not this account's contains the national id,
 so it is never passed on. No login is attempted in 05:30–05:50 (that is not a failure).
+
+One exception: a `TIMEOUT` (unreachable, refused connection, read timeout, a login hanging past
+30 s) writes no stop the first time in a row — the worker tries once more 5 minutes later, an order
+fails that round and the next round's login is the retry. The second `TIMEOUT` in a row stops like
+any failure; any login that passes resets the count (`state/president_login_timeouts.json`, one
+per machine). A timeout may have delivered the password, so automatic logins can spend at most two
+of 統一's three tries before stopping; the third stays with the user's 「確認登入」, where a
+`TIMEOUT` stops at once. An `UNKNOWN` stop keeps the broker's text (sanitized) as `detail` in the
+stop file — local only, the platform gets the class.
+
+**When the worker holds a session.** Only inside a trading window, Mon–Fri Taipei: 08:30–14:00
+(day session 08:45–13:45) and 14:45–05:15 (night 15:00–05:00, Friday's runs into Saturday). Each
+window opens with one fresh login at 08:30 / 14:45; outside it the worker is logged out and keeps
+the last read as the snapshot (`maintenance`: `closed`, or the broker window). No session crosses
+統一's maintenance: on 2026-11-05 one held across 06:00–07:30 went stale and its 07:30 re-login was
+refused (`UNKNOWN`). Inside a window a read that fails gets one fresh login; if that read fails too,
+the worker backs off and writes `error_class` into the snapshot — `transient` for a refused query or a
+lost link (the reconciler skips the round, no HALT), `unknown` for anything else (the round fails, no
+HALT either). While logged out with
+nothing to carry, or while a TIMEOUT waits for its retry, the snapshot carries `waiting` and the
+reconciler skips the round (no failed-read count, no HALT). Every login on the machine — worker,
+orders, 「確認登入」 — takes one OS lock first and re-reads the stop and the TIMEOUT count inside it,
+so two logins never run at once (`BUSY` if the lock is not free in time; no stop). Logins per weekday:
+2 scheduled, +1 per TIMEOUT retry or dropped session, +1 per order (the order lib's own short
+session); none on weekends.
+
+**No order outside those windows.** `lib/order_president.place_futures_market_order` refuses every
+order (entry or close, reconciler, 全部平倉 or a script) outside the same windows with
+`SessionClosed` (a `PresidentError`; audit `order_denied_session`), before it claims the contract or
+logs in: the broker takes no order then, and a refused login stops every later one. An entry reads
+the machine's clock; a close reads the clock checked against the api's (`lib/tw_clock`), the
+machine's when that has no sample.
+The reconciler goes further for closes (`lib/tw_clock.close_hold`, 群益 too): while the broker takes
+no order at all — 13:45–14:51, 05:00–08:31, weekends — a close waits without an error row and the
+loop wakes at 14:51 / 08:31, one minute into the pre-open, where a close is taken and queued to the
+open (the market is shut meanwhile, so waiting adds no risk). A flip's entry waits with it. With
+no usable clock sample (`lib/tw_clock`: none; two that disagree by more than 60 s; a lone one more
+than 60 s off until a second reply confirms it — the gate asks the api right then), or a clock more
+than an hour off, closes wait on the machine's own clock (up to 15 minutes past each close, so a fast clock never holds a stop near
+13:45); a clock hours off can hold one in the session, so it is said once per spell, under HALT too
+(P1 `tw_clock_unchecked`; more than an hour off also pauses new positions). A clock 60 s to an
+hour off writes one P1 row (`clock_skew_hold`: new positions paused, closes go on the corrected
+clock); moving between the two bands is a new row. Holidays and typhoon closures are not known here: the broker refuses those.
+Known limit: the 統一 worker (`lib/president_worker`) logs in and reads by the machine's own clock, so on a skewed clock a close's fill shows only once that clock's window opens. 全部平倉
+(暫停並關閉部位, and the close before an unbind) sends the TW futures close whatever the time: the
+lib's trading window does not apply to it (`user_close`; a strategy's close still waits for the
+window). If 統一 refuses it (9876 / 9901 / 9902, or the login itself off hours — that writes no login
+stop), that is a failure: one order_errors row (`[order_reject:market_closed]`), the position stays
+open, and nothing resends it at the open. After 暫停並關閉部位 HALT stays (no stop). After 平倉並解除
+the keys stay and nothing is unbound; if trading was not paused before that press and every position
+left is such a refusal, the pause that press set is lifted and strategies trade on (Wei 11-16) — the user closes it in the session (in 統一's own app). Tell the user exactly that; never say
+it closes at the open. Sent in the pre-open, 統一 may queue it to the open — accepted. A close an
+older lib deferred to the open (`state/paper_tw_close.json`) is dropped at the first round, never
+sent, with one failure row per symbol (in a round with no readable book, every symbol is said).
+
+While stopped nothing goes out on 統一, closes included: the reconciler skips the whole round
+(no HALT, no order_error) until the login is confirmed, then converges to the current target once.
+The stop raises one P1 `venue_login_blocked` (`lib/president_vault.notify_stopped`; class and held
+rows only), never for a failed 「確認登入」; a running worker exits at its next tick when an order's
+login wrote the stop.
 
 ---
 
@@ -225,13 +299,52 @@ print(r["status"], r["symbol"], r["fill_qty"], r["ack"])
   order goes out, so a slow login (up to 30 s) cannot eat the margin. Expect a close right after another order to be refused for ~20–22 s; retry, never force.
 - `status='filled'` only on a real match; `status='sent'` means no fill was seen in time;
   `status='unknown'` means the broker answered a status code the SDK does not define — none of
-  them is resubmitted; check the position first. `unknown` is **P3 today** (the lib's
+  them is resubmitted; check the position first. The reconciler parks the unfilled lots
+  (`state/president_pending_sent.json`) and claims them from the next caught-up snapshot: account
+  net moved by exactly those lots → booked (`late_fill_adopted`); unchanged → dropped; three
+  distinct snapshots fitting neither → one `order_errors` row (P1) + HALT. No entry for that root
+  goes out while lots are parked; closes still do. If the park record cannot be saved after a send,
+  the row goes to the park file's side file (`<park file>.unsaved`) and HALT is tripped; a restart
+  reads it back, and the next save the park file takes merges it in and removes the side file. Until
+  the claim settles that row (its fill booked, or cleared as not filled), pressing Start Trading
+  while the park file still refuses it trips HALT again; once it is settled, trading goes on even if
+  the park file still refuses. Never delete either file by hand. If the side file is refused too (a
+  full disk), the row is kept in the reconciler process only and a restart forgets it.
+  **A side file that cannot be read has no way out in the app.** If the side file
+  (`state/president_pending_sent.json.unsaved`) exists but cannot be opened, does not parse as a
+  JSON object, or holds an entry that is not itself a JSON object (`null`, a number, a string),
+  every press of Start Trading is followed by HALT again in the next reconciler round — closes and
+  stops are not sent either — and doing what the pause reason says (check the position, press Start
+  trading) only repeats it. This is not something the user did wrong. Confirm it read-only before
+  saying so: `state/HALT` has `source` `reconciler` and the "no fill report, may not be booked"
+  reason — naming `TXF/MXF/TMF` when the file does not read at all, the bad entry's own key when one
+  entry is not an object; `state/audit.jsonl` shows `halt_tripped` again after each `halt_cleared`;
+  the side file is there and fails `json.load`, or loads with an entry that is not an object; the
+  reconciler log has a line naming the side file itself, `….unsaved does not parse (…) while … is
+  held outside the park file — HALT`. Do not go by the reason alone: a pause that was already on
+  keeps its own source and reason, so this one may only appear after the user has pressed Start
+  trading once, and with a bad entry it reads exactly like the ordinary case. The side file and the
+  log line are what settle it: the ordinary case (a side file that loads and holds only rows and
+  marks) logs `park file not saved … is held outside it — HALT` and ends when the claim settles the
+  row; a park file that does not read names the park file in that line, not `.unsaved`, and ends
+  when it reads again. A file another program holds for a moment clears by itself — look again after
+  a minute before concluding. Where that log is: on the desktop app, `state/reconciler.log` (`.1`
+  beside it is the one before); on a cloud Linux machine, the output of the
+  `blave-agent-reconciler.service` unit, or the `reconciler` tmux session on a machine without the
+  unit; a cloud Windows machine keeps no reconciler log (the `blaveclaw-reconciler` service has no
+  output file) — there, go by the side file and `state/audit.jsonl`. Then tell the user that while
+  this lasts Blave sends nothing on any venue — no entry, no close, no stop — so they must watch and
+  handle their positions in the broker's own app, and ask them to write to info@blave.org to have it
+  cleared. Never delete, edit or move the side file or the park file yourself (they may hold a send
+  that filled: removed, it goes out again), and never suggest unbinding the broker to get past it —
+  that empties the bot's book as well.
+  `unknown` is **P3 today** (the lib's
   `order_unknown_status` audit line + a reconciler log warning; it is deliberately not written to
   `manager/order_errors.json`, because the platform turns every row there into a P1 下單失敗 TG +
   email). Raising it to P2 needs, in this order: api routing that `kind` to its own P2 event,
   `notifications.md` ranking it, then the machine writing it. Entries and closes both return the broker's
   `ack` (first status code) and `statuscode` (last).
-- Entries are blocked while `state/HALT` is set; reduces always pass.
+- Every order is blocked while `state/HALT` is set; a reduce passes only inside the user's explicit close (`manager/flatten.py`).
 
 ### Near month
 
@@ -297,6 +410,10 @@ print(r["status"], r["symbol"], r["fill_qty"], r["ack"])
   before a 統一 futures strategy goes live, and whenever they mention trading the same contract by
   hand: the bot cannot tell its lots from theirs inside one contract month; keep manual positions in
   another month or another root (MXF / TMF), never the opposite side in the month the bot trades.
+  The same gap reaches the parked-order claim (above): it compares the raw net of that one
+  contract, so a manual order in the same contract while lots are parked is misread — a hand
+  +1 is adopted as the bot's fill (and later closed by it), a hand −1 next to a real bot fill
+  reads as "not filled" and the entry is sent again. Other months and roots are unaffected.
 - **One account, two machines** (cloud + desktop on the same 統一 account): safe only when they
   trade **different roots** (TXF vs MXF vs TMF — separate contracts, separate books). On the same
   root the two books net at the broker: no order ever exceeds what the account holds, but one
@@ -328,6 +445,12 @@ print(r["status"], r["symbol"], r["fill_qty"], r["ack"])
    `ot_qty_s`, `current_buy_open_position` / `current_sell_open_position`,
    `open_buy_position_average_cost`, `floating_pnl`, `product_base_number`). The test account comes
    preloaded with 1 long MXF.
+   **An account with no positions answers `get_position` with `ok=False` `查無資料!`** (a user's
+   「確認登入」 failed on it, 2026-11-19). `read_account` takes that as an empty list only when the same
+   snapshot's margin shows nothing open (margin also `查無資料!`, or `iamt` and `mamt` both 0 / None) and
+   marks the snapshot `positions_no_data: true`; margin in use, a failed margin read, or any other error
+   text still fails the read. `manager/flatten.py` never books such an empty read as flat while the bot's
+   book holds 統一 rows.
 3. **The open interest is `current_buy_open_position` / `current_sell_open_position`, not `ot_qty`.**
    Live account, 2026-10-02: an MXFJ6 row read `ot_qty_b=3`, `current_buy_open_position=2`, and the
    broker's app showed **2**. The libs reconcile on `current_*`; `ot_qty` is kept in the snapshot
@@ -339,7 +462,15 @@ print(r["status"], r["symbol"], r["fill_qty"], r["ack"])
    have no table: 0000 委託成功, 0001 減量成功 (not terminal), 0002 刪單成功, 0003 部份成交,
    **0004 完全成交**, 0006 改價成功; rejections 9999 (SDK error reply), ERR1/2/3/5 (委託傳送失敗 /
    尚未開盤 / 驗章失敗 / 已收盤) and server 99xx (the official dtrade page's example: 9902
-   `TTO0002:尚未開始接收委託或者不接受此種委託`). **Live, 10-02: the first reply to a market IOC was
+   `TTO0002:尚未開始接收委託或者不接受此種委託`; live 11-10: 9901 `TTO0001:交易時間已結束`). Also a
+   rejection: **9876 `FUT0083:該商品交易時間已結束`** (live 11-10, a close after the day close).
+   9876 and 9901 mean the market is shut (a holiday or a typhoon included — the clock knows only
+   the weekly hours): `SessionClosed` with `from_broker`; close-all reports it as a failed close
+   (the position stays), and the reconciler tries a strategy's leg again only at the next session — 9876 (one product, e.g. the
+   expiring month after a settlement day's 13:30) holds only that contract, 9901 all of 統一 — with one
+   order_errors row (kind `broker_session_closed`) for the leg that did not fill.
+   9868 `FUF0092 無足夠口數留倉平倉` is the over-close refusal (`[order_reject:reduce_only_rejected]`).
+   **Live, 10-02: the first reply to a market IOC was
    already 0004** — the order filled before an 0000 was seen — so success is any of
    0000/0001/0003/0004/0006, not 0000 alone. Any other code: not a success, not a rejection —
    `status='unknown'`, audited, never resent.
@@ -381,6 +512,78 @@ print(r["status"], r["symbol"], r["fill_qty"], r["ack"])
 
 ---
 
+## Quote feed (live 1-minute bars)
+
+The worker's login also feeds the live tick (`lib/president_quote.py`, a daemon thread in
+`lib/president_worker.py`; `--once` never starts it). Every 12 s inside a trading session
+(08:40–13:50 and 14:55–05:05 Taipei, weekdays plus the early hours that end a weekday's night)
+it asks `api.dquote.get_history_bardata("1K", start, end, "1", <contract>, 100)` for the **TXF**
+series contract (`president_contracts.series_contract`: the expiring month all settlement day, the
+next month from 15:00 — the Blave cache's roll, neither `front_month` nor `computed_near`; TXF only —
+MXF / TMF strategies read the TXF series like their backtests, and every extra root is one more
+call per round against an unmeasured server cap) and writes `state/president_bars_TXF_1m.json`:
+`root`, `productid`, `written_at`, `ok`, `error`, `earliest`, `latest`, `paged_back_to`, `rows` =
+`[ts, open, high, low, close, volume]` (ts = UTC epoch of the minute's END, the cache's convention),
+a rolling window of the last 2 calendar days. A contract contributes only the bars from the moment
+it became the series month (the previous month's settlement-day 15:00): after a roll the new
+month's own settlement-day 08:45–13:44 is never fetched into the series, and a bar whose END label
+is still ahead of the clock is dropped. Outside a session, and inside the worker's maintenance
+windows, the snapshot is re-stamped every round with `paused: closed|login|account` (rows kept) so
+a tick reads "no session", not "feed stale". `get_history_bardata` is one `requests.get` on its own
+HTTP client, so the thread shares the account thread's login without touching its clients; a
+failed poll only lands in `ok` / `error` next to the last good rows and never stops the worker.
+
+**What the broker gives (measured 2026-10-08, night session, live account):**
+- quotes need `auth_dquote` on the login (`api._usersettings.auth_dquote`); with it off the
+  snapshot says `ok: false, error: QUOTE_NOT_ENABLED` and the tick reads the Blave cache as before;
+- `get_history_bardata` is an HTTP GET (not the quote TCP), ≤100 bars and a span ≤100 minutes per
+  call, ~0.3 s, no per-minute cap hit in 20+ calls in a row; `count` takes the first N from `start`;
+  a closed-market span answers `ok=False` 查無資料 — an empty page here, the walk goes on and stops
+  after 4 empty pages in a row (a weekend); `"5K"` is not an interval (answers 1-minute bars), only
+  `"1K"` is used;
+- a bar's `date` `YYYYMMDD` + `time` `HHMMSS` is the minute's START in Taipei wall clock; the night
+  session's `date` is the calendar day (verified 15:00–24:00; 00:00–05:00 assumed the same — the
+  conversion is by absolute time, so either reading gives the same UTC label); the forming minute
+  is not returned; the server is <1 s behind;
+- one extra closing-match bar per session (start 13:45:00 day, 05:00:00 night; 13:30:00 on the
+  expiring month's settlement day) the Blave series does not have — dropped. The cache's day
+  session is the 08:46…13:45 END labels, the night session 15:01…05:00.
+
+**Alignment with the Blave cache (口徑 A, accepted):** OHLC match except the open, which differs
+by 1–6 points now and then; volume is systematically ~0.6 % higher (calendar-spread legs,
+presumably; the cache counts outright contracts only). Acceptance when the feed is compared bar by
+bar against `/studio/market/twfutures/ohlcv/TXF/1m` over a full day and night session: OHLC within
+6 points on ≥95 % of bars, volume ratio 1.000–1.010. What a strategy sees: 1-minute price signals
+drift at most marginally; a volume indicator sees a ~+0.6 % step where the broker's bars begin.
+
+**How the tick uses it (`lib/data.fetch_twfutures_ohlcv`, intraday schemas, only when
+`BLAVE_MODE=live`, `BLAVE_AGENT_LOCAL=1`, not a scheduled run, and `BLAVE_TW_BROKER=president` —
+the desktop daemon passes the hand-wired venue to every live tick, `command_listener._tw_broker_flag`):** the Blave series is fetched as always (cache + delta); then, if the snapshot is `ok`,
+written within 90 s, its earliest bar is not later than Blave's last bar and it passes the price-level and
+overlap checks (`references/twfutures.md` › *Live 1-minute tail*; TOUCHANCE, when connected, is tried first), the broker's bars fill
+the minutes Blave does not have (its last minutes, and any hole inside the window) — Blave's values
+win wherever both have the minute. Otherwise the tick is Blave alone; a snapshot that cannot be read
+at all (a bad field) is the same, never a failed tick. Either way `state/twfutures_live_source.json`
+records `source` (`president` / `blave`), `reason` (`no_file`, `stale`, `not_enabled`,
+`not_ok:<error>`, `empty`, `no_overlap`, `price_mismatch`, `label_mismatch`, `paused`, `error:<Type>`), `at`, `root`, `traded`,
+`schema`, `added`, `last_bar`; the desktop's trade page shows it as one line (`paused` reads as
+the normal line — no session is not a fallback). Schemas above 1m are resampled from the broker's
+minutes the way the server does, whole bins only — a bin counts as whole when its last minute is
+in the rows or had passed at the snapshot's `written_at` (not the wall clock), and the first bin is
+dropped unless the rows start on its first label or on a session's opening bar. The broker's bars
+never enter the parquet cache — a backtest reads exactly what a cloud machine reads. MXF / TMF
+strategies read the TXF series and the TXF snapshot, as their backtests did.
+
+**Unverified:** how deep 1K history goes (`paged_back_to` in a snapshot records how far a backfill
+got — read it off a machine after a session); the `date` of 00:00–05:00 bars; whether a page's
+`start` / `end` are inclusive (the walk asks from a minute before the span and overlaps a bar in
+steady state, so either way loses nothing — confirm once on a machine); the quote server's
+per-minute cap under a 12 s poll over a whole session (grep the worker log for 超過每分鐘限制);
+a real settlement day (2026-10-21: the snapshot must stop at the 13:30 label and start `TXFK6`
+with the 15:01 label).
+
+---
+
 ## Limits & Gotchas
 
 - **No broker attribution** — 統一 is the broker itself; `note` (≤10 chars) is only a label.
@@ -394,9 +597,10 @@ print(r["status"], r["symbol"], r["fill_qty"], r["ack"])
 - **Per-minute query/order caps** come from the server at login (`dtrade_limit_counts`,
   `daccount_limit_counts`); over the cap the SDK answers `超過每分鐘限制!` without a network call.
   The worker skips that tick and keeps the last snapshot.
-- **Maintenance (Taipei):** login 05:30–05:50; account queries 06:00–07:30; domestic futures
-  trading 07:00–07:27. The worker does not query inside these windows and does not report them as
-  a disconnect.
+- **Maintenance (Taipei, 統一's published schedule — PFCEC/unitrade `說明/系統維護時程與時間格式說明.md`):**
+  login 05:30–05:50 daily; account queries 06:00–07:30; domestic futures trading 07:00–07:27
+  (weekends Sat 07:00 – Mon 07:27). The worker does not query inside these windows and does not report them as
+  a disconnect; it holds no session outside 08:30–14:00 / 14:45–05:15 (see Step 4).
 - **Trading hours:** day 08:45–13:45, night 15:00–05:00 (Mon–Fri).
 
 ---
@@ -427,7 +631,7 @@ Trading-layer checklist (`venue-onboarding.md` §3):
 |---|---|
 | confirmed fills reported (not intent), single market IOC buy + close | ✓ live 10-02 |
 | close-only (`"1"`) close of a held position, snapshot-checked | ✓ live 10-02 |
-| HALT blocks entries, closes pass; restart gate; audit trail | ✓ tests (no live HALT run) |
+| HALT blocks every order (closes only in the user's explicit close); restart gate; audit trail | ✓ tests (no live HALT run) |
 | unit = 口, canonical TXF/MXF/TMF ↔ month code | ✓ live (TMFJ6) |
 | IOC not filled → cancel report | ✗ never observed |
 | partial fills | ✗ not seen |
@@ -444,5 +648,7 @@ Margin fields other than `optequity` against the app; `dwamt` as a flow source; 
 wrong password (so `PASSWORD` is classified from it, not counted as `UNKNOWN`);
 partial fills and the IOC-cancel report; order recovery after a restart (`query_reply` /
 `query_match`); behaviour on a real settlement day and on holiday-shifted settlements; production
-connection/rate limits and IP registration; the worker's behaviour across the daily maintenance
-windows and weekends.
+connection/rate limits and IP registration; the worker's behaviour across weekends, and when 統一
+takes logins again after the account window (one data point, 2026-11-05: a session read through
+05:30–05:50, went stale across 06:00–07:30, and a login at 07:30 was refused as `UNKNOWN`); whether 統一
+counts a timed-out login toward its three.

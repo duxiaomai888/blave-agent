@@ -82,17 +82,17 @@ const write = (dir, obj) => fs.writeFileSync(path.join(dir, FILE), JSON.stringif
 // 接線(原文列舉):main.js 不再自己讀寫 connect.json;token 進環境的判斷吃的是 connStore 的 kind
 { const mainSrc = fs.readFileSync(path.join(__dirname, "..", "shell", "main.js"), "utf8"), main = mainSrc.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
   t("main.js 沒有第二條讀寫 connect.json 的路", !/connect\.json/.test(main) && /const loadConnection = \(\) => connStore\(\)\.load\(\);/.test(main));
-  t("save-connection:過 fromOurPage,path 用當下偵測到的、不用畫面送來的", /handle\("save-connection"/.test(main) && /agentPath = \(\(await detectAgents\(\)\)\[kind\] \|\| \{\}\)\.path \|\| null; if \(!agentPath\) return false;/.test(main) && !/save\(\{[^}]*choice\.path/.test(main));
-  t("send-message:版本閘那一段拋例外也會還原 turnStarting(不然之後每次送出都回 busy)", /\} catch \(err\) \{ turnStarting = false; throw err; \}/.test(main));
+  t("save-connection:過 fromOurPage,path 用當下偵測到的、不用畫面送來的", /handle\("save-connection"/.test(main) && /d = await detectAgents\(\); agentPath = \(d\[kind\] \|\| \{\}\)\.path \|\| null; if \(!agentPath\) return false;/.test(main) && !/save\(\{[^}]*choice\.path/.test(main));
+  t("startTurn:版本閘那一段拋例外也會把回合表那一筆拿掉(不然那條之後每次送出都回 busy)", /\} catch \(err\) \{ turns\.delete\(sid\); turnPump\(\); throw err; \}/.test(main));
   t("codex 的執行檔用當下偵測到的,不用連結紀錄裡的 path(舊明文檔遷移來的 path 是 agent 寫得到的字)", /const codexBin = conn\.kind === "codex" \? await codexBinNow\(\) : null;/.test(main) && /"--codex-bin", codexBin\]/.test(main) && !/"--codex-bin", conn\.path/.test(main));
   // 稽核 ①:連的是 Codex 卻偵測不到時,**不可以**靜默改跑 Claude(換一家供應商、換一條帳,而畫面還寫著 Codex)
   t("連的是 codex 但偵測不到 → 整輪失敗,不跑 Claude", /if \(conn\.kind === "codex" && !codexBin\) throw new Error\("AGENT_BIN_MISSING"\);/.test(main)
     && main.indexOf('throw new Error("AGENT_BIN_MISSING")') < main.indexOf('const useCodex = !!codexBin;')
     && main.indexOf('const useCodex = !!codexBin;') < main.indexOf('path.join(REPO, "runtime", "agent_turn.py")'));
-  t("每一輪只解路徑、不跑 login status(detectAgents 一次開到四個子行程);連 Claude 的人一次都不開", /async function codexBinNow\(\) \{ return codexPath\(await loginShellPath\(\)\); \}/.test(mainSrc)
+  t("每一輪只解路徑、不跑 login status(detectAgents 一次開到四個子行程);連 Claude 的人一次都不開", /async function codexBinNow\(\) \{ return codexBundled\(true\); \}/.test(mainSrc)
     && !/detectAgents\(\)/.test(mainSrc.slice(mainSrc.indexOf("async function runTurn("), mainSrc.indexOf('], { env: childEnv(env), cwd: WS, windowsHide: true })'))));
   { const app = fs.readFileSync(path.join(__dirname, "..", "shell", "renderer", "app.js"), "utf8");
-    t("畫面把它講成人話,不丟代碼給用戶看", /AGENT_BIN_MISSING\/\.test\(r\.errTail \|\| ""\) \? t\("AGENT_BIN_MISSING"\)/.test(app)); }
+    t("畫面把它講成人話,不丟代碼給用戶看", /AGENT_BIN_MISSING\/\.test\(tail\) \? t\("AGENT_BIN_MISSING"\)/.test(app)); }
   t("重新登入之後 reseal", /saveToken\(r\.body\.access_token\)[\s\S]{0,600}connStore\(\)\.reseal\(\);/.test(main));
   const unguarded = (main.match(/ipcMain\.handle\("([^"]+)",\s*(?:async\s*)?\(([^)]*)\)\s*=>\s*(\{?[^\n]*)/g) || []).filter((l) => !/fromOurPage\(e\)/.test(l) && !/ipcMain\.handle\(channel,/.test(l));
   // 直接用 ipcMain.handle 的只剩「拒絕時要回特定形狀」的那幾支,每一支第一行就要驗

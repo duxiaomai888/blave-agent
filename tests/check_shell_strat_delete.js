@@ -3,7 +3,7 @@
 //   本機:main.js deleteStrategy 擋還在組合裡的(規則同機器端 _cmd_delete_strategy)
 const fs = require("fs"), path = require("path"), os = require("os");
 const R = path.join(__dirname, "..", "shell", "renderer");
-const trSrc = fs.readFileSync(path.join(R, "trade.js"), "utf8"), appSrc = fs.readFileSync(path.join(R, "app.js"), "utf8");
+const trSrc = fs.readFileSync(path.join(R, "trade.js"), "utf8"), appSrc = fs.readFileSync(path.join(R, "app.js"), "utf8"), busySrc = fs.readFileSync(path.join(R, "busy.js"), "utf8");
 const mainSrc = fs.readFileSync(path.join(__dirname, "..", "shell", "main.js"), "utf8"), html = fs.readFileSync(path.join(R, "index.html"), "utf8");
 let red = 0; const ok = (n, c, why) => { console.log((c ? "PASS  " : "FAIL  ") + n); if (!c) { red++; if (why !== undefined) console.log("      ", why); } };
 const pending = [];   // 非同步的段落:收尾前等它們跑完
@@ -32,10 +32,15 @@ ok("組合成員:都沒有 = false;config 讀不到 = null(交給機器裁決)",
     && /if \(k === "rejected"\) \{\s*delete CDEL\.ids\[name\];/.test(run) && /\/\/ 沒送到[^\n]*\n\s*if \(res && typeof res\.requestId === "string"\) CDEL\.ids\[name\] = res\.requestId;/.test(run));
   ok("機器回「還在組合裡」→ 重開擋下那一態;成功 → 壓抑 + 選中那支收掉", /\/remove it there first\/\.test\(err\)/.test(run) && /CDEL\.gone\.set\(name, Date\.now\(\)\)/.test(run) && /RPC\.name === name[^\n]*rpCloudSelect\(null\)/.test(run));
   const side = fnOf(trSrc, "envPaintSide");
-  ok("列尾刪除鈕:機器在跑、不在回合中、名字合規、不在刪除中才畫;跟 HO 旗標無關", /const canDel = kind === "running" && !\(typeof running !== "undefined" && running === true\);/.test(side)
+  ok("列尾刪除鈕:機器在跑、名字合規、不在刪除中才畫;回合中照畫、是鎖(aria-disabled;點了只記 lock_del、不講原因,Wei 10-24);跟 HO 旗標無關", /const canDel = kind === "running";/.test(side)
+    && /busyLock\(d, busyOn\(\)\); d\.onBusy = \(\) => busyHit\("del"\);/.test(side)
     && /if \(canDel && !deleting && \/\^\[A-Za-z0-9_-\]\{1,64\}\$\/\.test\(x\.name\)/.test(side) && !/hoDownBtn/.test(side));
   ok("刪除框帶雲端記號、開框前先預檢組合成員", /if \(cdelInUse\(cfg, x\.name\) === true\) return cdelBlocked\(x, opener\);/.test(fnOf(trSrc, "cdelAsk")) && /env: "cloud"/.test(fnOf(trSrc, "cdelAsk"))
-    && /okDisabled: true/.test(fnOf(trSrc, "cdelBlocked")) && /trOpen\("pos"\)/.test(fnOf(trSrc, "cdelBlocked"))); }
+    && /okDisabled: true/.test(fnOf(trSrc, "cdelBlocked")) && /poOpen\("cfg"\)/.test(fnOf(trSrc, "cdelBlocked"))); }   // 0.1.24:金額搬到策略組合 › 配置
+
+// 刪成功(本機、雲端)→ 灰字建議作廢(renderer/suggest.js):句子可能正指著剛刪掉的那支
+{ const okBranch = (src) => (src.match(/if \(res && res\.ok\) \{[\s\S]*?\n {2}\}/) || [""])[0];
+  ok("刪成功:本機那條與雲端 cdelRun 的成功分支都呼叫 sugCollapse", /if \(r === true\) \{[^\n]*sugCollapse\(\)/.test(appSrc) && /sugCollapse\(\)/.test(okBranch(fnOf(trSrc, "cdelRun")))); }
 
 // ── confirmBox 的 single(只有一顆鈕)──
 ok("confirmBox single:藏取消、焦點給確認;關框時取消鈕還原", /\$\("del-cancel"\)\.hidden = !!single;/.test(appSrc) && /if \(single\) \$\("del-ok"\)\.focus\(\); else \$\("del-cancel"\)\.focus\(\);/.test(appSrc)
@@ -50,7 +55,7 @@ ok("confirmBox single:藏取消、焦點給確認;關框時取消鈕還原", /\$
   cfg({ amounts: { a: 0 }, weights: { w: 1 }, exchanges: { e: "binance" } });
   ok("本機:amounts / weights / exchanges 任一張有它(金額 0 也算)→ 在組合裡", inPortfolio("a") === true && inPortfolio("w") === true && inPortfolio("e") === true && inPortfolio("z") === false);
   ok("B2 本機:檔案裡的 STRATEGY_NAME 不等於資料夾名時,用它也比(組合的 key 是它)", inPortfolio(["foo", "a"]) === true && inPortfolio(["foo", null]) === false);
-  { eval(fnOf(mainSrc, "stratMeta")); ok("B2 stratMeta 讀得出 STRATEGY_NAME;行尾帶註解也讀得到(runtime 用 ast 讀得到)", stratMeta('STRATEGY_NAME = "bar"\nDISPLAY_NAME = "x"').strategyName === "bar"
+  { eval(fnOf(mainSrc, "stratMeta")); eval(fnOf(mainSrc, "stratLogic")); ok("B2 stratMeta 讀得出 STRATEGY_NAME;行尾帶註解也讀得到(runtime 用 ast 讀得到)", stratMeta('STRATEGY_NAME = "bar"\nDISPLAY_NAME = "x"').strategyName === "bar"
     && stratMeta('STRATEGY_NAME = "bar"  # 組合的 key').strategyName === "bar" && stratMeta("STRATEGY_NAME = 'b' # x\n").strategyName === "b"); }
   ok("B2 deleteStrategy 把 STRATEGY_NAME 一起交給組合檢查", /const inPf = inPortfolio\(\[name, sn\]\);/.test(fnOf(mainSrc, "deleteStrategy")));
   cfg("{ half-written");
@@ -60,7 +65,7 @@ ok("confirmBox single:藏取消、焦點給確認;關框時取消鈕還原", /\$
   ok("deleteStrategy:在組合裡回 IN_PORTFOLIO、讀不懂回 CONFIG_UNREADABLE,都在丟垃圾桶之前", del.indexOf('code: "IN_PORTFOLIO"') > 0 && del.indexOf('code: "CONFIG_UNREADABLE"') > 0 && del.indexOf("IN_PORTFOLIO") < del.indexOf("trashItem")); }
 
 // ── 本機刪策略:沒刪成的每一條路都要講原因(Wei 10-01 按「移到垃圾桶？」完全沒反應:主行程回裸 false,畫面無從講起)──
-{ const mainRun = (S) => new Function("S", "path", `let activeTurn = S.activeTurn, turnStarting = S.turnStarting;
+{ const mainRun = (S) => new Function("S", "path", `const anyTurn = () => !!(S.activeTurn || S.turnStarting);
     const stratNames = () => S.names, STRAT_DIR = () => "/ws/strategies", fs = { readFileSync: () => "" }, stratMeta = () => ({ strategyName: null });
     const inPortfolio = () => S.inPf, stratStopRerun = () => {}, shell = { trashItem: S.trash }, stratCache = new Map();
     async ${fnOf(mainSrc, "deleteStrategy")}\nreturn deleteStrategy("a");`)(S, path);
@@ -81,7 +86,7 @@ ok("confirmBox single:藏取消、焦點給確認;關框時取消鈕還原", /\$
   const mk = (tag) => { const n = { tag, className: "", hidden: false, disabled: false, dataset: {}, attrs: {}, kids: [], on: {}, textContent: "", innerHTML: "", title: "", type: "", parent: null, cls: new Set(),
     style: { p: {}, setProperty(k, v) { this.p[k] = v; }, removeProperty(k) { delete this.p[k]; } },
     classList: { add: (c) => n.cls.add(c), remove: (c) => n.cls.delete(c), contains: (c) => n.cls.has(c), toggle: () => {} },
-    setAttribute(k, v) { n.attrs[k] = String(v); }, removeAttribute(k) { delete n.attrs[k]; }, getBoundingClientRect: () => ({ width: 90 }), focus() { focused = n; },
+    setAttribute(k, v) { n.attrs[k] = String(v); }, removeAttribute(k) { delete n.attrs[k]; }, getAttribute(k) { return k in n.attrs ? n.attrs[k] : null; }, getBoundingClientRect: () => ({ width: 90 }), focus() { focused = n; },
     get isConnected() { let x = n; while (x.parent) x = x.parent; return x === dom["strat-list"] || x.root === true; },
     addEventListener(ev, fn) { (n.on[ev] = n.on[ev] || []).push(fn); }, fire(ev) { return Promise.all((n.on[ev] || []).map((f) => f({}))); },
     append(...c) { c.forEach((x) => n.appendChild(x)); }, appendChild(c) { c.parent = n; n.kids.push(c); return c; }, remove() { if (n.parent) n.parent.kids = n.parent.kids.filter((x) => x !== n); n.parent = null; },
@@ -91,10 +96,10 @@ ok("confirmBox single:藏取消、焦點給確認;關框時取消鈕還原", /\$
   let items = ["a", "b", "c"].map(ETH), result = false, lists = 0, idSeen = null; const boxes = [];
   const scope = { $, document: { createElement: mk, createDocumentFragment: () => Object.assign(mk("#frag"), { frag: true }) }, t: (k, v) => { if (v && "id" in v) idSeen = v.id; return k; },
     RP: { list: [], name: null }, stratNameFill: (nm, x) => { nm.textContent = x; }, stratTip: (d) => d, sideReclick: () => {}, stratSelect: () => {},
-    trOpen: () => {}, confirmBox: (o) => boxes.push(o),
+    trOpen: () => {}, confirmBox: (o) => boxes.push(o), told: [], hits: [], busySlot: (id) => { scope.told.push(["slot", id]); return { id }; }, busyTell: (slot, kind) => scope.told.push(["tell", kind]), busyHit: (kind) => scope.hits.push(kind),
     window: { blave: { platform: "darwin", listStrategies: async () => { lists++; return items.slice(); }, deleteStrategy: async () => result } } };
   const hasSync = /\nfunction stratDelSync\(/.test(appSrc), hasAt = /\nasync function stratRefreshAt\(/.test(appSrc);
-  const api = new Function(...Object.keys(scope), ["var running = false;", fnOf(appSrc, "armedDelete"), fnOf(trSrc, "trEl"), fnOf(trSrc, "cdelBoth"), ...["stratDelBody", "stratBlockedNote"].filter((f) => appSrc.includes("\nfunction " + f + "(")).map((f) => fnOf(appSrc, f)),   // 舊版(修之前)沒有 stratDelBody:照樣跑完、逐條紅
+  const api = new Function(...Object.keys(scope), ["var running = false; function csAnyTurn() { return running === true; }", fnOf(busySrc, "busyLock"), fnOf(busySrc, "busyLocked"), fnOf(appSrc, "armedDelete"), fnOf(trSrc, "trEl"), fnOf(trSrc, "cdelBoth"), ...["stratDelBody", "stratBlockedNote"].filter((f) => appSrc.includes("\nfunction " + f + "(")).map((f) => fnOf(appSrc, f)),   // 舊版(修之前)沒有 stratDelBody:照樣跑完、逐條紅
     hasSync ? fnOf(appSrc, "stratDelSync") : "function stratDelSync() {}", hasAt ? "var stratRefreshAt = async " + fnOf(appSrc, "stratRefreshAt") : "",
     "var stratRefresh = async " + fnOf(appSrc, "stratRefresh").replace(/^async /, ""), "return { stratRefresh, stratDelSync, setRunning: (v) => { running = v; } };"].join("\n"))(...Object.values(scope));
   const wrapOf = (name) => $("strat-list").kids.find((w) => w.kids[0].dataset.name === name), delOf = (name) => wrapOf(name).kids[1], rowOf = (name) => wrapOf(name).kids[0];
@@ -104,13 +109,17 @@ ok("confirmBox single:藏取消、焦點給確認;關框時取消鈕還原", /\$
   pending.push((async () => {
     await api.stratRefresh(false);
     const d0 = delOf("a"); api.setRunning(true); api.stratDelSync();
-    const hidMid = d0.disabled === true;
+    const lockMid = d0.attrs["aria-disabled"] === "true" && d0.disabled === false;
+    result = true; boxes.length = 0; scope.told.length = 0; scope.hits.length = 0; const lMid = lists; await d0.fire("click"); await d0.fire("click");
+    const toldMid = scope.told.length === 0 && scope.hits.join() === "del,del" && !d0.cls.has("is-armed") && boxes.length === 0 && lists === lMid && wrapOf("a") === d0.parent;
     api.setRunning(false); api.stratDelSync();
-    ok("回合開始:回合前畫好的列,刪除鈕跟著收起;結束後回來(以前只在重建列時看一次 running,回合中照樣按得到)", hasSync && hidMid && d0.disabled === false);
-    api.setRunning(true); await api.stratRefresh(false); api.setRunning(false); api.stratDelSync();
-    ok("回合結束那次重讀趕在 running 歸零前畫好列:歸零後鈕要回來", hasSync && delOf("a").disabled === false);
+    ok("回合開始:回合前畫好的列,✕ 照畫、轉成 aria-disabled(硬鎖);點了不武裝、不刪、不出任何字或框(只記 lock_del);結束後解鎖", hasSync && lockMid && toldMid && !("aria-disabled" in d0.attrs), { told: scope.told, hits: scope.hits, boxes: boxes.length });
+    api.setRunning(true); await api.stratRefresh(false);
+    const drawnBusy = delOf("a").attrs["aria-disabled"] === "true";
+    api.setRunning(false); api.stratDelSync();
+    ok("回合中重建的列:✕ 一樣畫、一樣鎖;回合結束那次重讀趕在 running 歸零前畫好列:歸零後解鎖", hasSync && drawnBusy && !("aria-disabled" in delOf("a").attrs));
     const flips = appSrc.split("\n").filter((l) => /(^\s*|[;{]\s*)running = (true|false);/.test(l) && !/^let running/.test(l));
-    ok("列舉:每一個改 running 的地方都同步刪除鈕(" + flips.length + " 處)", flips.length >= 3 && flips.every((l) => /stratDelSync\(\)/.test(l)), flips.filter((l) => !/stratDelSync\(\)/.test(l)).map((l) => l.trim().slice(0, 80)));
+    ok("列舉:每一個改 running 的地方都叫 turnUiSync(它同步刪除鈕;" + flips.length + " 處)", flips.length >= 3 && flips.every((l) => /turnUiSync\(\)/.test(l)) && /function turnUiSync\(\) \{[\s\S]{0,80}stratDelSync\(\)/.test(fs.readFileSync(path.join(__dirname, "..", "shell", "renderer", "chattabs.js"), "utf8")), flips.filter((l) => !/turnUiSync\(\)/.test(l)).map((l) => l.trim().slice(0, 80)));
     const tryDel = async (r, name) => { result = r; boxes.length = 0; await api.stratRefresh(false); const d = delOf(name || "a"); await d.fire("click"); await d.fire("click"); return boxes; };
     const want = { TURN_RUNNING: "lines:strat.delBusy", NOT_FOUND: "lines:strat.delGone", TRASH_FAILED: "red:strat.delFailed|plain:strat.delFailedHint",
       IN_PORTFOLIO: "red:strat.delInPf", CONFIG_UNREADABLE: "red:strat.delCfgUnread" };
@@ -142,7 +151,7 @@ ok("confirmBox single:藏取消、焦點給確認;關框時取消鈕還原", /\$
     ok("資料夾不在了:最後一列 → 上一列;清單空了 → 新增鈕", prev && boxes[0] && boxes[0].opener === $("strat-add"));
     { const css = fs.readFileSync(path.join(R, "app.css"), "utf8"), tcss = fs.readFileSync(path.join(R, "trade.css"), "utf8");
       ok("滑過列只在真的有 ✕ 時讓位(回合中 ✕ 收起不留 72px 空白,兩邊清單都是);條件包 :where,武裝那條仍蓋得過",
-        /\n\.strat-wrap:is\(:hover, :has\(:focus-visible\)\) \.strat-row \{ background: var\(--surface-muted\); color: var\(--ink\); \}/.test(css)
+        /\n\.strat-wrap:is\(:hover, :has\(:focus-visible\)\) \.strat-row \{ background: color-mix\(in srgb, var\(--surface-card\) 50%, transparent\); color: var\(--ink\); \}/.test(css)
         && /\n\.strat-wrap:is\(:hover, :has\(:focus-visible\)\):where\(:has\(\.cs-del:not\(:disabled\)\)\) \.strat-row \{ padding-right: 72px; \}/.test(css)
         && !/\n\.strat-wrap:is\(:hover, :has\(:focus-visible\)\) \.strat-row \{[^}]*padding-right/.test(css)
         && /#strat-list-cloud \.strat-wrap:is\(:hover, :has\(:focus-visible\)\):where\(:has\(\.cs-del:not\(:disabled\)\)\) \.strat-row \{ padding-right/.test(tcss)
@@ -195,9 +204,9 @@ ok("confirmBox single:藏取消、焦點給確認;關框時取消鈕還原", /\$
 { const css = fs.readFileSync(path.join(R, "app.css"), "utf8"), strings = fs.readFileSync(path.join(R, "strings.js"), "utf8");
   const STR = new Function(strings + "\nreturn STRINGS;")();
   const mk = () => { const n = { cls: new Set(), style: { p: {}, setProperty(k, v) { this.p[k] = v; }, removeProperty(k) { delete this.p[k]; } }, on: {}, attrs: {}, textContent: "", innerHTML: "",
-    classList: { add: (c) => n.cls.add(c), remove: (c) => n.cls.delete(c), contains: (c) => n.cls.has(c) }, setAttribute: (k, v) => { n.attrs[k] = v; }, addEventListener: (e, f) => { n.on[e] = f; }, getBoundingClientRect: () => ({ width: 83.2 }) }; return n; };
+    classList: { add: (c) => n.cls.add(c), remove: (c) => n.cls.delete(c), contains: (c) => n.cls.has(c) }, setAttribute: (k, v) => { n.attrs[k] = v; }, getAttribute: (k) => (k in n.attrs ? n.attrs[k] : null), addEventListener: (e, f) => { n.on[e] = f; }, getBoundingClientRect: () => ({ width: 83.2 }) }; return n; };
   const document = { createElement: () => mk() }, t = (k) => STR.zh[k];
-  eval(fnOf(appSrc, "armedDelete"));
+  eval(fnOf(busySrc, "busyLocked")); eval(fnOf(appSrc, "armedDelete"));
   let ran = 0; const row = mk(), del = armedDelete(row, "x", async () => { ran++; }, false, "strat.delConfirm");
   del.on.click();
   const armed = del.cls.has("is-armed") && del.textContent === "移到垃圾桶？" && row.style.p["--armed-w"] === "84px" && ran === 0;
@@ -229,8 +238,8 @@ ok("confirmBox single:藏取消、焦點給確認;關框時取消鈕還原", /\$
   ok("listStrategies 用它排", /\}\)\.sort\(stratOrder\);/.test(mainSrc) && !/sort\(\(a, b\) => b\.mtime - a\.mtime\)/.test(mainSrc)); }
 
 // ── 沒有回測時,分頁列正下方那一句(兩個視角同一段)──
-ok("rp.noBt:在 #rp-tabs 正下方、跟分頁 disabled 用同一個 has", /<\/div>\s*<!--[^>]*-->\s*<p class="rp-nobt" id="rp-nobt" data-i18n="rp\.noBt" hidden><\/p>\s*<div class="rp-panel" id="rp-bt"/.test(html)
-  && /rpNobtPaint\(B, has\);/.test(fnOf(appSrc, "rpShowTab")) && /nb\.classList\.remove\("is-miss"\); nb\.hidden = has;/.test(fnOf(appSrc, "rpNobtPaint")));
+ok("rp.noBt:在 #rp-tabs 正下方、跟分頁 disabled 用同一個 has;0.1.54 起拉回來的第一次回測跑著時也不出(搬家那一行在講)", /<\/div>\s*<!--[^>]*-->\s*<p class="rp-nobt" id="rp-nobt" data-i18n="rp\.noBt" hidden><\/p>\s*<div class="rp-panel" id="rp-bt"/.test(html)
+  && /rpNobtPaint\(B, has\);/.test(fnOf(appSrc, "rpShowTab")) && /nb\.classList\.remove\("is-miss"\); nb\.hidden = has \|\| \(B === RP && typeof hoPullRunning === "function" && hoPullRunning\(B\.name\)\);/.test(fnOf(appSrc, "rpNobtPaint")));
 
 // ── 側欄:再點一次選中的那支 = 取消選取、中欄回 welcome(Wei 09-23)。真的跑 stratRefresh 畫列、按列上的 click ──
 (async () => {
@@ -252,8 +261,9 @@ ok("rp.noBt:在 #rp-tabs 正下方、跟分頁 disabled 用同一個 has", /<\/d
   const window = { blave: { listStrategies: async () => [{ name: "a", displayName: "A", mtime: 1 }, { name: "b", displayName: "B", mtime: 2 }],
     loadStrategy: async (n) => { loads++; return { name: n, stats: null, code: "x" }; }, deleteStrategy: async () => true } };
   const armedDelete = () => mkEl("button"), stratTip = (d) => d, stratNameFill = (nm, x) => { nm.textContent = x; }, trLeave = () => {}, rpBag = () => RP, rpPaintHead = () => {}, rpShowTab = () => {}, rpTab = (B) => (B.data && B.data.stats ? B.tab : "code"), confirmBox = () => {};
-  const document = doc;
+  const document = doc, busyLock = () => {}, csAnyTurn = () => false;
   eval(fnOf(trSrc, "envShowMain").replace(/^function envShowMain/, "var envShowMain = function"));
+  eval(fnOf(trSrc, "envNavMark").replace(/^function envNavMark/, "var envNavMark = function"));
   eval("var stratRefresh = async " + fnOf(appSrc, "stratRefresh").replace(/^async /, ""));
   eval("var stratSelect = async " + fnOf(appSrc, "stratSelect").replace(/^async /, ""));
   const envCanSwitch = () => true;   // 再點選中那支走 sideReclick(展開層 / 守門那幾態在 check_shell_side_reclick)
@@ -277,11 +287,11 @@ ok("rp.noBt:在 #rp-tabs 正下方、跟分頁 disabled 用同一個 has", /<\/d
   { const dom2 = {}; const $2 = (id) => dom2[id] || (dom2[id] = mkEl("div"));
     ["rp", "tr", "main-empty"].forEach((id) => { $2(id).hidden = id !== "tr"; }); $2("cv-empty").hidden = true; $2("rp-wait").hidden = true;
     const pendingLoads = []; let said = [];
-    const C = { alertSrc: null, alertText: "", st: { cloud: { strategies: [{ name: "a", display_name: "策略 A" }, { name: "b", display_name: "策略 B" }] } },
+    const C = { open: true, alertSrc: null, alertText: "", st: { cloud: { strategies: [{ name: "a", display_name: "策略 A" }, { name: "b", display_name: "策略 B" }] } },
       api: { loadStrategy: (n) => new Promise((res) => pendingLoads.push({ n, res })) } };
     const scope = { $: $2, document: doc, t: (k) => k, ENV: { cur: "cloud", sig: {} }, TR_BAGS: { cloud: C, local: { open: false } }, RP: { name: null }, RPC: { name: null, data: null, tab: "bt", drawn: {} },
-      trAlert: () => {}, srSay: (x) => said.push(x), hoPaint: () => {}, window: {} };
-    const code = [fnOf(trSrc, "envShowMain"), fnOf(trSrc, "envCloudList"), appSrc.match(/^const rpBag = [^\n]*$/m)[0].replace(/^const /, "var "), fnOf(appSrc, "rpPaintHead"), appSrc.match(/^const RP_WAIT_DELAY_MS = [^\n]*$/m)[0].replace(/^const /, "var "), "var rpWaitShownAt = 0;", fnOf(appSrc, "rpWaitHold"), fnOf(appSrc, "rpBodyPaint"), fnOf(appSrc, "rpTab"), fnOf(appSrc, "rpShowTab"), fnOf(appSrc, "rpMissKey"), fnOf(appSrc, "rpNobtPaint"),
+      trAlert: () => {}, srSay: (x) => said.push(x), hoPaint: () => {}, trPaintHead: () => {}, window: {} };
+    const code = [fnOf(trSrc, "envShowMain"), fnOf(trSrc, "envNavMark"), fnOf(trSrc, "trLeave"), fnOf(trSrc, "envCloudList"), appSrc.match(/^const rpBag = [^\n]*$/m)[0].replace(/^const /, "var "), fnOf(appSrc, "rpPaintHead"), appSrc.match(/^const RP_WAIT_DELAY_MS = [^\n]*$/m)[0].replace(/^const /, "var "), "var rpWaitShownAt = 0;", fnOf(appSrc, "rpWaitHold"), fnOf(appSrc, "rpBodyPaint"), fnOf(appSrc, "rpTab"), fnOf(appSrc, "rpShowTab"), fnOf(appSrc, "rpMissKey"), fnOf(appSrc, "rpNobtPaint"),
       appSrc.slice(appSrc.indexOf("const RPC_CACHE = new Map();"), appSrc.indexOf("async function rpCloudSelect(")).replace(/^const |^let /gm, "var "),
       "var rpCloudSelect = async " + fnOf(appSrc, "rpCloudSelect").replace(/^async /, ""),
       "var trPaint = () => envShowMain();"].join("\n");
@@ -345,7 +355,7 @@ ok("rp.noBt:在 #rp-tabs 正下方、跟分頁 disabled 用同一個 has", /<\/d
     { const h = new Function(fnOf(appSrc, "rpWaitHold") + appSrc.match(/^const RP_WAIT_DELAY_MS = [^\n]*$/m)[0] + "\nreturn rpWaitHold;")();
       ok("rpWaitHold:沒出現過 0;出現 100ms → 再等 200;出現超過 300ms → 0", h(0, 5000) === 0 && h(1000, 1100) === 200 && h(1000, 1400) === 0); }
     api.rpCloudSelect(null);
-    ok("收掉選取:回雲端自動下單頁", $2("rp").hidden === true && $2("tr").hidden === false); }
+    ok("收掉選取:回雲端的歡迎頁(0.1.30;選了策略就離開自動下單頁,同這台電腦)", $2("rp").hidden === true && $2("tr").hidden === true && $2("main-empty").hidden === false && C.open === false); }
   await Promise.all(pending);
   console.log(red ? red + " 紅" : "ALL PASS"); process.exit(red ? 1 : 0);
 })();

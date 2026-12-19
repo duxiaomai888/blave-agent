@@ -3,9 +3,10 @@
 Use this document when a user asks to connect their **Capital Securities (群益證券)** and/or
 **Capital Futures (群益期貨)** account to Blave Agent — same corporate group, same underlying API,
 one certificate covers both markets. The integration uses the official **Capital API**
-(`SKCOM.dll`, a Windows COM component) — **Windows-only**, so this broker requires a
-**Windows cloud machine**. The desktop app (`BLAVE_AGENT_LOCAL=1`) cannot connect to Capital on
-any OS, Windows PC included — see Step 0. There is no cross-platform package (unlike SinoPac/President).
+(`SKCOM.dll`, a Windows COM component) — **Windows-only**: a **Windows cloud machine** (Steps 1–8
+below, walked by the agent), or the **desktop app on a Windows PC** (app 0.1.50 and later list 群益
+in the connect menu), where the app's own connect flow does the whole setup and the agent does none
+of it — see Step 0. Not on a Mac, not on a Linux cloud machine. There is no cross-platform package (unlike SinoPac/President).
 
 Steps 1–6 (verification test + agreement, certificate, component install, login, accounts) are
 **shared** by both markets. Order placement diverges — see Step 7a (Futures) / Step 7b (Securities).
@@ -59,15 +60,31 @@ prefer the near-month aliases, or the V2.13.54+ `bstrCIDTandem`(`FITX`) + `bstrS
 
 ## Step 0 — Determine Platform, then Scope
 
-**First, before asking anything**, confirm the workspace is a **Windows x64 cloud machine**:
+**First, before asking anything**, confirm where this workspace runs:
 
-- **Desktop app** (`BLAVE_AGENT_LOCAL=1`, Mac or Windows PC) — two cases, told apart by the runtime's
-  view line. Either way stop here: ask nothing more, install nothing, download nothing, touch neither
-  this computer nor the cloud machine.
-  - **Connecting Capital on this computer** (no cloud-view line this turn): tell the user
-    「電腦版還不能連群益。要連群益，得用 Windows 雲端主機：在網頁開雲端主機時選 Windows（開好之後不能換）。」
-    / "The desktop app can't connect to Capital yet. Capital needs a Windows cloud machine: choose Windows
-    when you launch one on the web (it can't be changed afterward)."
+- **Desktop app** (`BLAVE_AGENT_LOCAL=1`) — two cases, told apart by the runtime's view line.
+  Either way stop here: ask nothing more, install nothing, download nothing, never ask for the ID or the
+  trading password, touch neither this computer nor the cloud machine.
+  - **Connecting Capital on this computer** (no cloud-view line this turn):
+    - **Windows PC**: app 0.1.50 and later list it; older builds don't, and you cannot see the app's
+      menu — so say it in one reply: 「到 app 的 自動下單 › 連接帳戶，選群益，照畫面開通。選單裡沒有群益的話，先把電腦版更新到最新版。」
+      / "Go to Auto trading › Connect Account in the app, pick Capital and follow the steps on screen. If
+      Capital isn't in the menu, update the desktop app to the latest version first." The app connects it, not you: it
+      installs the component for this Windows account, finds, imports or issues the certificate, takes the
+      ID and trading password, runs the login check and keeps the account reader running
+      (`runtime/capital_local.py`; everything runs as the signed-in user — no switching to the Administrator
+      account, no NSSM, no schtasks; a PC missing Microsoft's VC++ 2010 runtime shows one Windows permission
+      prompt while it installs, where a standard account needs an administrator password). Orders go out
+      only while Blave is open and this Windows account is signed in; a sleeping or shut-down PC sends
+      nothing, stops included.
+    - The app installs only the 群益 component files Blave has pinned (each checked by SHA256). When the
+      app says 「群益更新了元件，要等 Blave 更新後才能安裝。」 / "Capital updated its components. Install will
+      work after Blave updates.", 群益 changed a pinned file or dropped that version's zip: retrying will not
+      help until a new desktop app version ships. Do not download, extract or register the component yourself,
+      and do not point them at 群益's installer.
+    - **Mac**: 「Mac 不能連群益（群益的元件只有 Windows 版）。可以在 Windows 電腦上用電腦版，或在網頁開雲端主機時選 Windows（開好之後不能換）。」
+      / "Capital can't be connected on a Mac (its component is Windows-only). Use the desktop app on a
+      Windows PC, or choose Windows when you launch a cloud machine on the web (it can't be changed afterward)."
   - **Setting up Capital on the user's existing Windows cloud machine from the cloud view** (the runtime
     says this turn was sent in the 雲端主機 view — e.g. the desktop app's Capital setup box handed it to
     you): the setup has to be walked by the agent on that machine. Do not tell them to launch a Windows
@@ -334,6 +351,9 @@ the account. 300: ask the user for the correct password and re-save it. 307: the
 群益 first; if the password did not change, the app's 「繼續」 grants exactly ONE retry
 (`capital_probe` with `after_unlock`) — if that fails too, only a changed password gets another
 try. Never delete or edit the block file to "retry", and never grant the retry yourself.
+While the block stands only 群益 stops: the reconciler skips 群益's reads and orders (no HALT, other
+venues trade on), and a block hit by the worker or an order (not a probe) sends the user one P1
+(`venue_login_blocked`, reason `PASSWORD` for 300, `LOCKED` for 307).
 
 **Ask the user (in one message):**
 > 請提供你的身分證字號和群益交易密碼（跟登入群益下單軟體同一組）。
@@ -489,7 +509,7 @@ LOGIN_ID, ACCOUNT_NO. Manual warns 可資沖/可券沖 were swapped in v2.13.42�
 component version before trusting those two. Do NOT use `GetBalanceQuery` — no longer provided
 after v2.13.54, `GetRealBalanceReport` is its replacement. Futures open interest is a different call
 (`GetOpenInterest(bstrLogInID, bstrAccount)`, account = the full `TF` OnAccount string e.g.
-`F0200001603963`, rows via `OnOpenInterest`) — verified 2026-08-13 on an empty account: call
+`F0000000000001`, rows via `OnOpenInterest`) — verified 2026-08-13 on an empty account: call
 returns 0; an empty account delivers one `001,查無資料,<account>` row and the report — like the other reports — ends with a comma-padded `##` terminator row (observed live 2026-08-13; wait for it, don't stop at the first row). The message field is Big5/CP950
 in console redirects — inside Python the BSTR is proper unicode; the mojibake is console-encoding
 only. Non-empty row fields (official manual V2.13.59 §4-2-x, comma-separated): 市場別, 帳號, 商品,
@@ -577,6 +597,9 @@ declarations the prior evening).
 
 ## Step 7b — Place Stock (Securities) Orders
 
+**Reference only — never send a stock order yourself.** Blave places no TW stock orders (Step 8);
+the user trades stocks in 群益's app.
+
 ```python
 pOrder = sk.STOCKORDER()
 pOrder.bstrFullAccount = OrderEvents.stock_accounts[0]
@@ -633,24 +656,73 @@ TC odd-lot), 0-based:
   (stock `N` rows)
 - 23 date, 24 time (HH:MM:SS), 30 exchange seq (`1010/2110...`=委託, `1020/2120...`=成交),
   32/33 futures: series+month (`FITM`,`202608`), 38 成交編號 (`D` rows only),
-  45 KeyNo, 46 time with milliseconds
+  45 KeyNo, 46 time with milliseconds (as seen on 2.13.58)
+
+**The seq column moves between component versions — match it by value, never by index.** On
+2.13.58 (8/14) the 13-digit seq sat at idx45. On 2.13.59 idx45 is empty on fill rows (the manual
+lists SeqNo at idx47); the 10-30 live fill row had 49 fields with 13-digit values at idx30 and
+idx47. `lib/order_capital` books a `D` row under every 13-digit numeric field it carries, and the
+`order_filled` audit's `seq_idx` says which column held our seq. A report of more lots than were
+sent is never booked as reported: `manager/reconciler` parks the whole send and trips HALT (only
+the lots sent can be claimed later, on an account read that moved by exactly that much), and
+`close_position_partial` returns flatten's close as `sent` with 0 lots. Flatten parks every 群益
+close that did not report its whole fill (that `sent`, a plain `sent`, a short fill) in the
+reconciler's `state/capital_pending_sent.json` as a `reduce` leg, so the reconciler's claim settles
+it on an account read exactly as it does its own sends, and its close gate holds the next close.
+If the park record cannot be saved after a send, the row goes to the park file's side file
+(`<park file>.unsaved`) and HALT is tripped; a restart reads it back, and the next save the park
+file takes merges it in and removes the side file. Until the claim settles that row (its fill
+booked, or cleared as not filled), pressing Start Trading while the park file still refuses it
+trips HALT again; once it is settled, trading goes on even if the park file still refuses. Never
+delete either file by hand. If the side file is refused too (a full disk), the row is kept in the
+reconciler process only and a restart forgets it.
+
+**A side file that cannot be read has no way out in the app.** If the side file
+(`state/capital_pending_sent.json.unsaved`) exists but cannot be opened, does not parse as a JSON
+object, or holds an entry that is not itself a JSON object (`null`, a number, a string), every press
+of Start Trading is followed by HALT again in the next reconciler round — closes and stops are not
+sent either — and doing what the pause reason says (check the position, press Start Trading) only
+repeats it. This is not something the user did wrong. Confirm it read-only before saying so:
+`state/HALT` has `source` `reconciler` and the "no fill report, may not be booked" reason — naming
+`TXF/MXF/TMF` when the file does not read at all, the bad entry's own key when one entry is not an
+object; `state/audit.jsonl` shows `halt_tripped` again after each `halt_cleared`; the side file is
+there and fails `json.load`, or loads with an entry that is not an object; the reconciler log has a
+line naming the side file itself, `….unsaved does not parse (…) while … is held outside the park
+file — HALT`. Do not go by the reason alone: a pause that was already on keeps its own source and
+reason, so this one may only appear after the user has pressed Start Trading once, and with a bad
+entry it reads exactly like the ordinary case. The side file and the log line are what settle it:
+the ordinary case (a side file that loads and holds only rows and marks) logs `park file not saved …
+is held outside it — HALT` and ends when the claim settles the row; a park file that does not read
+names the park file in that line, not `.unsaved`, and ends when it reads again. A file another
+program holds for a moment clears by itself — look again after a minute before concluding. Where
+that log is: on the desktop app, `state/reconciler.log` (`.1` beside it is the one before); on a
+cloud Linux machine, the output of the `blave-agent-reconciler.service` unit, or the `reconciler`
+tmux session on a machine without the unit; a cloud Windows machine keeps no reconciler log (the
+`blaveclaw-reconciler` service has no output file) — there, go by the side file and
+`state/audit.jsonl`. Then tell the user that while this lasts Blave sends nothing on any venue — no
+entry, no close, no stop — so they must watch and handle their positions in the broker's own app,
+and ask them to write to info@blave.org to have it cleared. Never delete, edit or move the side file
+or the park file yourself (they may hold a send that filled: removed, it goes out again), and never
+suggest unbinding the broker to get past it — that empties the bot's book as well.
 
 **Two consumer-side rules (both live-observed):** ① `SKReplyLib_ConnectByID` **replays every
 report from the whole session day** on each connect — a fresh process re-receives this morning's
 fills; ② stock (`TS`) reports arrived **duplicated** (same row delivered twice back-to-back).
-Any consumer MUST dedupe on (KeyNo idx45, type idx2, exchange seq idx30) before acting.
+Any consumer MUST dedupe on (the row's 13-digit seqs, type idx2, exchange seq idx30) before acting.
 
 ---
 
 ## Step 8 — Wire into Portfolio
 
-`portfolio_config.json` — futures and stock strategies both route through `"capital"`:
+The user does this step: binding 群益 and saving the strategy in 下單設定 on the 自動下單 page writes
+`exchanges` (and `asset_specs`) for them — never write these yourself, even when asked
+(AGENTS.md › Deployment redline; walk them through `references/portfolio-steps.md`). What it
+writes, for reading only — automatic trading through `"capital"` is futures-only (台指期 TXF/MXF/TMF):
 
 ```json
 {
   "exchanges": {
-    "txf_strategy": "capital",
-    "tsmc_strategy": "capital"
+    "txf_strategy": "capital"
   },
   "asset_specs": {
     "txf_strategy": {
@@ -658,25 +730,23 @@ Any consumer MUST dedupe on (KeyNo idx45, type idx2, exchange seq idx30) before 
       "contract_value": 200,
       "currency": "TWD",
       "lot_size": 1
-    },
-    "tsmc_strategy": {
-      "type": "tw_stock",
-      "lot_size": 1000,
-      "currency": "TWD",
-      "capital_symbol": "2330"
     }
   }
 }
 ```
 
-`contract_value` and the Capital order code (futures only) derive MECHANICALLY from the strategy's
+**Never route a stock strategy (台股 shares or ETFs) or a portfolio to `"capital"`** — saving 下單設定
+refuses it, and the reconciler has no stock path. A stock strategy going to a real account has no
+script and you never place it yourself: point the user to 策略組合 to see the strategy's holdings
+and place those orders themselves in 群益's app. The stock functions in `lib/order_capital.py` and
+Step 7b are not for you to call.
+
+`contract_value` and the Capital order code derive MECHANICALLY from the strategy's
 `SYMBOL` — which declares the traded contract; data auto-aliases to the TXF series
 (`references/lib.md`): `TXF` → `TX00` / 200, `MXF` → `MTX00` / 50, `TMF` → `TM0000` / 10.
-`lot_size` for stocks is 1000
-(整股/張) — for a strategy trading 零股 exclusively, use `lot_size: 1` and treat `nQty` as raw
-shares. The order library ships as `lib/order_capital.py` (live-tested paths only — surface and
-units in `references/lib.md`; do NOT hand-write SKCOM order calls anymore); reconciler wiring is
-the hand-wired signed-diff pattern per `references/manager.md`, and the reconciler service needs
+The order library ships as `lib/order_capital.py` (live-tested paths only — surface and
+units in `references/lib.md`; do NOT hand-write SKCOM order calls anymore); the reconciler's 群益
+wiring ships with it (read-only for you, `references/manager.md`), and the reconciler service needs
 the `.\Administrator` ObjectName exception there (602).
 
 **Contract months and settlement in the book** (`references/manager.md` § Contract months): each
@@ -724,8 +794,8 @@ nssm start blave-agent-capital
 Resolve `<python.exe>` to the machine's actual interpreter (`where python`) and adjust the
 workspace path if `BLAVE_AGENT_WORKSPACE` differs; read the password from
 `C:\blave-agent\credentials\rdp_password.txt` — never reset it (Step 2). On any tick failure the
-worker writes an error snapshot, backs off 30 s, and exits so NSSM restarts it with a fresh COM
-session — a stale/error snapshot therefore means the service is down or the venue is failing,
+worker writes an error snapshot, backs off (30 s, doubling per consecutive failure, capped at
+5 min), and exits so NSSM restarts it with a fresh COM session — a stale/error snapshot therefore means the service is down or the venue is failing,
 never a silently-wrong number.
 
 Each snapshot carries `query_started_at` (when that read began). Every 群益 futures order on the
@@ -740,12 +810,72 @@ the service restarts.
 
 `lib/capital_worker.py` touches `state/heartbeat/capital_worker` at the top of each 60 s loop
 tick (`references/deployment.md`'s daemon heartbeat convention). Register it once in
-`state/deployments.json` so `manager/healthcheck.py` alerts on a dead worker instead of it going
-silently stale:
+`state/deployments.json` (nothing alerts on a stale heartbeat — `references/deployment.md` ›
+Deployment Healthcheck):
 ```json
 {"capital_worker": {"type": "daemon", "expect_every_minutes": 5,
                     "registered_at": "<UTC now, %Y-%m-%dT%H:%M:%S>"}}
 ```
+
+
+### Quote feed (live 1-minute bars)
+
+The worker's login also feeds the live tick: a second thread in `lib/capital_worker.py` (its own
+COM apartment and message pump; `--once` never starts it) runs `lib/capital_quote.QuoteFeed` on
+`SKQuoteLib` — `EnterMonitorLONGByMarket(1)` (domestic futures only), wait for `OnConnection`
+3003, `RequestStockList(2)`, `RequestTicks(0, "TX00")` — and every 15 s writes
+`state/capital_bars_TXF_1m.json` in the same contract as `state/president_bars_TXF_1m.json`
+(`references/president-broker.md` › Quote feed): `rows` = `[ts, o, h, l, c, v]`, ts = UTC epoch of
+the minute's END, 2-day rolling window, plus `broker`, `source: ticks`, `conn`, `last_event_at`,
+`alias_month`. `lib/data` reads it on a 群益-bound machine's live tick (desktop and cloud; the
+daemon passes `BLAVE_TW_BROKER`), Blave first and the feed only for the minutes Blave lacks, after the
+price-level and overlap checks (`references/twfutures.md` › *Live 1-minute tail*). Bars
+are built from trades (`OnNotifyTicksLONG` + the day's replay in `OnNotifyHistoryTicksLONG`,
+de-duplicated by `nDate`/`nPtr`/time), not from `OnNotifyLiveKLineData`: the trades give the
+closing auction the way the Blave cache has it. The quote thread never logs in and never calls
+`LeaveMonitor` (it also drops the order-reply link); a drop it waits 90 s for SKCOM's own
+reconnect, then calls `EnterMonitorLONGByMarket` again (30 s → 5 min backoff) and re-subscribes
+after `CancelRequestTicks`. Every (re)subscription replays the trading day in order before the
+first live trade (40–46 s measured); until that first live trade the snapshot says
+`QUOTE_BACKFILL` (rows kept, not ok), so no half-replayed minute reaches a tick. Silence while a
+trade is due (the sessions minus 13:45–15:00 and 05:00–08:45) for 6 minutes is taken for a dead
+link SKCOM never reported: a plain re-subscribe and a full `EnterMonitorLONGByMarket` take turns,
+spaced 6 / 15 / 30 / 60 min, also when that EnterMonitor gets no 3003 (a 3003 does not reset the
+spacing — a holiday is all silence; a live trade or a reported drop does). After the
+close a quiet feed stays `ok`, so the 13:45 / 05:00 bin is read from 群益; a feed that ended the
+session bad reads `not_ok:<error>`, not `paused`, so the app does not name 群益 as the source.
+On the cloud, `manager/update_workspace.py` restarts the `blave-agent-capital` service when a
+file the worker imports changes (one 群益 login).
+
+**What the broker gives (measured 2026-11-06, win-test-6, live account, day and night session):**
+- `EnterMonitorLONGByMarket(1)` answers 0, 3001 then 3003 within ~3 s; no `LoginSetQuote` needed;
+  `GetQuoteStatus` answers `[0, False, 0]` (not over the limit); account reads on the same login
+  every 60 s kept working while quotes streamed, on the main thread and on a second thread alike;
+- `nDate` is the CALENDAR day for live K and for ticks (23:xx stamped the evening, 00:xx the next
+  day) — not the 交易日期 the manual says for ticks; `nTimehms` is Taipei wall clock;
+- live K (`OnNotifyLiveKLineData`) labels a bar by its END minute (1501 = the night's first bar,
+  0500 its last, 0846 the day's first); nType 1 arrives 0.1–0.6 s after that minute; its `nQty` is
+  the bar's volume (nType 2's grows through the minute); prices are raw integers ÷ 100;
+- `RequestTicks` replays the whole trading day first (from the previous 15:00); trial-match ticks
+  (`nSimulate` 1) come 08:30–08:44:59 and 14:50–14:59:55 and are never counted; the 08:45:00
+  opening auction belongs to the 08:46 bar;
+- trades folded into minutes equal the broker's own live K bar for bar (890 bars, OHLC and volume),
+  and both equal the Blave cache on every label (Close identical 99.3 %, within 6 points 99.8 %,
+  volume ratio 1.000; the same fixed signal on 1m and 5m differed on 0 bars);
+- the history K (`RequestKLineAMByDate(code, 0, 1, 0, from, to, 1)`, new format
+  `2026/11/02 15:01, 45227.00, …, 237`) uses END labels and calendar dates, stops at the previous
+  trading day, and **leaves the 13:45:00 closing auction out of the 13:45 bar, which the Blave cache
+  includes** (11-05: close 41882 / volume 2874 vs 41915 / 2891). The trade path folds the 13:45:00
+  print (13:30:00 on settlement day) into the bar ending then;
+- products (`RequestStockList(2)`): `TX00` = near month (OrderID `TXFK600`), `TX11` / `TX12` the
+  explicit months; 小台 `MTX00`/`MTX11`/…, 微台 `TM0000`/`TM2611`/…; the `…AM` codes are day session only.
+
+**Roll guard:** when `TX00` switches months is not measured yet. From 15:00 the day before a
+settlement day to the end of the settlement day's own night session, and whenever `TX00`'s OrderID does not name the
+series month (`president_contracts.series_contract`), the snapshot says
+`ok: false, error: QUOTE_ROLL_GUARD` and the tick reads the Blave cache; the app shows the source
+and why. Inside that window, and whenever TX00's OrderID is known and is not the series month,
+trades are not folded into bars at all. To be lifted once a settlement day is recorded.
 
 ---
 
@@ -760,14 +890,28 @@ silently stale:
 | 股票盤後定價 | 14:00 – 14:30 |
 | 股票盤後零股 | 13:40 – 14:30（盤中零股未成交不會 carry over 到這個時段）|
 
+The reconciler sends a 台指期 close only while the broker takes orders: from one minute into each
+pre-open (08:31, 14:51) to the close. In between (13:45–14:51, 05:00–08:31, weekends) the close
+waits without an error row and goes at the pre-open; a flip's entry waits with it
+(`lib/tw_clock.close_hold`, the same rule as 統一, the machine's clock when it has no sample). 全部平倉
+(暫停並關閉部位, and the close before an unbind) sends the 台指期 close whatever the time; 群益's
+refusal is a failure row and nothing resends it at the open. 群益 gives no session code, so a
+refusal while the fixed weekly session table says shut (`lib/tw_clock`, holidays not known) is
+written as the market being shut (`[order_reject:market_closed]`), the same as 統一's; a refusal
+inside the session is an ordinary failure. After 暫停並關閉部位 HALT stays (no stop). After 平倉並解除
+the keys stay and nothing is unbound; if trading was not paused before that press and every
+position left is a shut-market refusal, the pause that press set is lifted and strategies trade on
+(Wei 11-16) — the user closes it in the session (in 群益's own software). Never tell the user it
+closes at the open.
+
 ---
 
 ## Limits & Gotchas
 
 - **No confirmed simulation environment.** A `morder1` sim server existed historically but its
   docs were removed and a "停止模擬平台服務" warning code exists — assume production-only. Validate
-  the order path with a 1-lot micro futures order (TM0000) or a 1-share 零股 stock order the user
-  approves, or an intentionally rejected order (e.g. unfunded account → 保證金不足).
+  the order path with a 1-lot micro futures order (TM0000) the user approves, or an
+  intentionally rejected order (e.g. unfunded account → 保證金不足).
 - Futures agreement activation is **next-day**; securities activation delay is **unconfirmed**
   (GAP — no source pins it, test on first real onboarding and update this doc). Certificate
   expires **yearly**. All recurring support cases, not one-time.
@@ -792,12 +936,14 @@ silently stale:
    `state/capital_account.json` fresh** → Step 8's "Account Snapshot Worker" section. **This is
    what makes the platform's web dashboard show "connected" instead of a failure card — do this
    right after Step 6/6c, before order testing or strategy wiring, not as an afterthought.**
-7. One user-approved minimal live order per market being used (or intentional rejection)
-   confirms the order path → Step 7a / 7b
-8. 用戶確認後，方可設定 reconciler 上線（參考 `references/deployment.md`）
+7. One user-approved minimal live futures order (or intentional rejection) confirms the order
+   path → Step 7a（台股不由 Blave 下單，不做 7b）
+8. 用戶確認後，方可設定 reconciler 上線（參考 `references/deployment.md`）；自動下單只接台指期
+   TXF/MXF/TMF，台股策略請用戶到策略組合看持股、自己在群益 App 下單
 9. Libs are SHIPPED (verified live 2026-08-14, uid=1) — do not hand-write SKCOM calls:
    `lib/order_capital.py` (futures IOC market / whole-lot limit+market / intraday odd-lot limit;
-   everything else raises NotImplementedError), `lib/capital_worker.py` (NSSM service
+   everything else raises NotImplementedError; its stock functions are never called by you),
+   `lib/capital_worker.py` (NSSM service
    `blave-agent-capital` → `state/capital_account.json`, install commands in Step 8) and
    `lib/account_capital.py` (snapshot reader). Both the worker and any reconciler service need
    the `.\Administrator` ObjectName exception (`references/manager.md`).

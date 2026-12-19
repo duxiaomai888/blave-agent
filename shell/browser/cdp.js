@@ -69,6 +69,7 @@ function createPage(wc) {
   });
 
   async function attach() {
+    if (wc.isDestroyed()) throw new Error("page closed");   // 銷毀途中 dbg.attach 會 CHECK 失敗(SIGTRAP),不是丟例外
     if (!dbg.isAttached()) dbg.attach("1.3");
     await send("DOM.enable"); await send("Page.enable"); await send("Runtime.enable"); await send("Accessibility.enable");
     // 用戶改過欄位的紀錄(inpage.watchEdits)要從文件一開始就聽:裝在同名的 isolated world(worldName 同 world() 的,
@@ -348,7 +349,7 @@ function createPage(wc) {
       }
       await run(function (ms) {
         const host = document.createElement("div"); host.id = "__blave_marks"; host.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647";
-        for (const m of ms) { const s = document.createElement("span"); s.textContent = m.r; s.style.cssText = "position:fixed;left:" + m.x + "px;top:" + m.y + "px;font:600 10px monospace;background:#111;color:#fff;padding:0 2px"; host.appendChild(s); }
+        for (const m of ms) { const s = document.createElement("span"); s.textContent = m.r; s.style.cssText = "position:fixed;left:" + m.x + "px;top:" + m.y + "px;font:600 11px monospace;background:#111;color:#fff;padding:0 2px"; host.appendChild(s); }
         document.documentElement.appendChild(host); return true;
       }, [marks]);
       cleanup = () => run(function () { const h = document.getElementById("__blave_marks"); if (h) h.remove(); return true; }).catch(() => {});

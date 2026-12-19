@@ -1,7 +1,7 @@
 # 台股資料 — Taiwan Stock Data
 
 > 台股資料（三大法人、融資融券、股權分級、財報、月營收、分點買賣超）由 [FinMind](https://finmindtrade.com) 提供；
-> **日K（`fetch_twstock_price` / `fetch_twstock_price_adj`）直接來自臺灣證券交易所、證券櫃檯買賣中心，在本機抓、不經 Blave、不需 Blave key**（見下節，引用時要標示資料來源）；
+> **Daily bars (`fetch_twstock_price` / `fetch_twstock_price_adj` and their `*_batch` twins) are the Taiwan Stock Exchange's and Taipei Exchange's own numbers and need no Blave key** — on every machine first from Blave's daily copy of the exchanges' files (Blave CDN), on the desktop else straight from the exchanges (next section; anything citing them carries the source line);
 > 股票清單/基本資料（industry_code、listing_date）來自 TWSE/TPEx 官方公司資料，非 FinMind。
 
 **⚠️ 一律優先用下面這些 `lib/data.py` 函式(不只是寫策略時,單純聊天問答也一樣),函式裡沒有的資料才去外面找。** `lib/data.py` 已經做好新鮮度、fallback、cache,手寫腳本沒有這層保護,拿到舊資料或直接崩潰都有可能。若 `lib/data.py` 的呼叫本身失敗,回報失敗,不要改用手寫腳本、更不要拿崩潰前的部分輸出當答案。
@@ -32,34 +32,15 @@ tech = df[df['industry_code'].isin(['24', '25'])].index.tolist()
 台股代碼按產業群組排列（1xxx 水泥/食品、2xxx 紡織/化工/電子、9xxx 其他），直接取前 N 支會集中在少數產業。**回測 universe 必須依產業抽樣**，不得直接用 `[:100]` 截斷：
 
 ```python
-import random, collections
+from lib.data import fetch_twstock_list
+from lib.strategy import twstock_universe_by_sector
 
 df = fetch_twstock_list(headers)
-stocks = df[df['industry_code'].notna()]  # 排除 ETF 等無產業別的證券
-
-# 依產業別分組
-by_sector = collections.defaultdict(list)
-for stock_id, row in stocks.iterrows():
-    by_sector[row['industry_code']].append(stock_id)
-
-# 每個產業等比例抽樣，合計 N 支
-def sample_by_sector(by_sector, total=100, seed=42):
-    rng = random.Random(seed)
-    n_sectors = len(by_sector)
-    per_sector = max(1, total // n_sectors)
-    result = []
-    for sids in by_sector.values():
-        result.extend(rng.sample(sids, min(per_sector, len(sids))))
-    # 若不足 total，從各產業再補
-    all_ids = [s for sids in by_sector.values() for s in sids if s not in result]
-    rng.shuffle(all_ids)
-    result.extend(all_ids[:total - len(result)])
-    return result[:total]
-
-universe = sample_by_sector(by_sector, total=100)
+universe = twstock_universe_by_sector(df, total=100)                      # every industry, ETFs out
+tech = twstock_universe_by_sector(df, total=60, industries=['24', '25'])  # the user named industries
 ```
 
-固定 `seed` 確保回測可重現。若用戶有指定產業，改用產業篩選後再抽樣。
+Equal draw per industry, the shortfall topped up at random; a fixed `seed` (default 42) gives the same ids from the same list. Run it once in a probe and paste the printed ids into `UNIVERSE` — the universe is a fixed list at backtest start, never drawn at import.
 
 單支股票基本資料查詢用 `fetch_twstock_info(stock_id, headers)` —— 回傳
 `{stock_id, name, close, industry_code, listing_date}` 或 `None`（查無此股）；內部直接查
@@ -71,13 +52,15 @@ universe = sample_by_sector(by_sector, total=100)
 
 | 函式 | 來源 | 何時使用 |
 |---|---|---|
-| `fetch_twstock_price(sid, start, end, hdrs)` | TWSE `STOCK_DAY` / TPEx `tradingStock` | **畫圖、走勢查詢** — 原始市價，符合用戶在 app 看到的價格；欄位 Open/High/Low/Close/Volume（股；上櫃為仟股 ×1,000） |
-| `fetch_twstock_price_adj(sid, start, end, hdrs)` | 同上 + TWSE `TWT49U` / TPEx `exDailyQ` 除權息表 | **回測** — 向後除權息還原價（係數 = 除權息前收盤價 ÷ 除權息參考價; for cash and stock dividends the same factor as the Blave adjusted series, but the exchange tables also carry other ex-rights events such as 現金增資 that Blave leaves out, so from such a date the two series differ by that event's factor），歷史報酬可比較；欄位 Open/Close |
+| `fetch_twstock_price(sid, start, end, hdrs)` | Blave CDN (TWSE `MI_INDEX` / TPEx `dailyQuotes`), else TWSE `STOCK_DAY` / TPEx `tradingStock` | **Charts, "how has it moved"** — actual market prices, what the user sees in a broker app; columns Open/High/Low/Close/Volume (shares; exact from the CDN, TPEx rounded to 1,000 on the `tradingStock` fallback) |
+| `fetch_twstock_price_adj(sid, start, end, hdrs)` | same + the exchanges' price-continuity tables: 除權息 (TWSE `TWT49U` / TPEx `exDailyQ`), 減資 (`TWTAUU` / `revivt`), 變更面額 (`TWTB8U` / `pvChgRslt`), ETF 分割・反分割 (`TWTCAU` / `etfSplitRslt`, `etfRvsRslt`) | **Backtests** — backward-adjusted, returns comparable across those dates (factor = the table's 前收盤價 ÷ 參考價, from the event date on; the Blave adjusted series uses the same exchange events, so the two agree except on bars no exchange event reaches (mostly pre-2010 and 興櫃-era history, where Blave falls back to its dividend formula) and on an event day before 17:55, when Blave already carries the morning-listed event); columns Open/Close |
 
 > 除權息後原始價格會向下跳空，還原價則平滑消除跳空，適合計算指標與回報。  
 > 用戶問「台積電最近走勢怎樣」→ `fetch_twstock_price`；要跑 SMA 回測 → `fetch_twstock_price_adj`。
 
-**免費、免 key、不經 Blave。** 日K 由本機直接向該股所屬交易所逐月抓（上市/上櫃用當日全市場檔判斷，本機快取一天），過去月份抓一次永久快取、當月每次重抓；證交所 3 秒 1 次、櫃買 1 秒 1 次請求（上市 2010 → 今天一檔約 200 次、約 10 分鐘，之後只重抓當月）。**跑之前先估時間**（只算逐檔的 `fetch_twstock_price` / `fetch_twstock_price_adj`；`*_batch` 走 Blave、全市場也是幾分鐘，不套這個估法）：先看 `cache/twstock_daily_<代號>_<twse|tpex>/` 已有哪些月份，只算缺的月份（當月每次重抓，算一個）——上市每檔每月約 3 秒（每年 36 秒）、上櫃約 1 秒；五檔上市股從 2015 年起全缺約 35 分鐘，超過一輪能跑的上限（單一指令 30 分鐘）。超過約 25 分鐘就先跟用戶講要多久，並提議先用較短的期間（例如近 3 年，五檔約 9 分鐘）跑第一版，之後拉長期間時已抓的月份不會重抓。每個月抓到就寫進快取，中途被切斷也留著，重跑從斷掉的那個月接續（`references/deployment.md` › *When the job does not finish in the turn*）。**引用這些數字的報告或回覆一律附「資料來源:臺灣證券交易所、證券櫃檯買賣中心(政府資料開放授權)」**——兩所條款對開放資料的豁免以標示來源為條件。限制:TWSE 端點沒有 2010-01-04 以前的資料（更早的 `start` 自動改走下一個來源）、上櫃成交量四捨五入到仟股、上櫃轉上市的股票只有轉上市後的月份。來源順序:交易所 → FinMind 免費層（raw `TaiwanStockPrice`，無 token 每小時 300 次，1994 起；還原係數仍用兩所除權息表）→ Blave 端點（訂閱戶）。**免費來源只在用戶自己的電腦上抓（電腦版 `BLAVE_AGENT_LOCAL=1`）;雲端主機用 Blave 資料**，與改版前一樣；`BLAVE_TWSTOCK_DAILY_SOURCE=public|blave` 兩個方向都可強制。`df.attrs['source']` 寫著實際供應者（`TWSE` / `TPEx` / `FinMind` / `Blave`），退到下一來源時會印 ⚠️。`*_batch` 版本與 `fetch_twstock_ohlcv(…, '1d')` 不變（Blave）。當日 K 在台北 17:35 起才算可用（`FEED_TIMING['twstock_price']`：TWSE 每日收盤行情 14:00 / 15:30 / 17:30 三版，取第三版 + 5 分）。
+**Adjusted level.** On the CDN the factors accumulate from the stock's first CDN day (2010-01-04 at the earliest) whatever `start` is, so two runs with different starts get the same adjusted price on every day they share. The Blave endpoint accumulates from before 2010 (and through 興櫃 days the CDN does not carry), so its adjusted prices are on another level (2330 ≈ 0.77, 2317 ≈ 0.48, CDN ÷ Blave), and since each series is rounded to 2 decimals on its own level, a low-priced stock's daily returns differ too (up to ~0.4% a day). The chain never joins the two: a late CDN keeps its history and takes only the missing days from Blave, put on the CDN's level. Never carry an adjusted price level from one source to another (a stop price, a fixed price threshold) — work in returns or in the unadjusted price. An ex-date on a day the stock did not trade (a halt) takes effect on its next traded day on both sources. The exchange fallback path (no CDN) still accumulates from the window start.
+
+**Free, no key.** The default chain, on every machine, is: **Blave CDN** → the Blave endpoint (a desktop without data access falls straight through, no wait) → on the desktop only (`BLAVE_AGENT_LOCAL=1`) the exchanges month by month → a third-party free source (last resort). The CDN is Blave's daily copy of the exchanges' whole-market closing files (TWSE `MI_INDEX`, TPEx `dailyQuotes`) plus their price-continuity tables, published at `download.blave.org/data/twstock/daily/v1/` around 17:55 Taipei once the exchanges' 17:30 final version is out, from 2010-01-04 on (delisted stocks included): one small file per stock, so five cold stocks take seconds, not the exchange path's ~10 minutes per listed stock. Between 17:35 and the CDN publication (or while the CDN is late) a call that needs today's bar takes just the missing final days from the exchange on the desktop (still short, or a cloud machine: just those days from the Blave endpoint, put on the CDN's adjustment level, so a backtest gives the same numbers whatever the hour; `df.attrs['tail_via'] == 'Blave'` marks it) — never a bar before its 17:35 final. `*_batch` is CDN-first too — per stock up to 40 ids (late days filled the same way), from the whole-market year files above that; the Blave batch takes the rest: ids the CDN does not list (興櫃, a listing newer than the manifest), a start before 2010-01-04, a CDN that is down; an id whose CDN frame is short of the latest final takes only the missing days from Blave, as above. Without Blave access the desktop goes on through the exchange chain for those; a cloud machine gets the access error. A start earlier than the cache is back-filled through the batch endpoint, 50 ids a request, never one request per id. A CDN-served frame (single or batch) that still stops before the latest final carries `df.attrs['asof']` (the day it is complete through) and a ⚠️ line; in a live tick it raises `FeedNotPublished` instead, so the strategy waits rather than trading on the older day. Ids the CDN chain hands to the key-free fallback stop at the latest final too (no 14:00 / 15:30 bar). Before 2010-01-04, an id the CDN does not list, or a CDN that is unreachable or switched off (its manifest says `enabled: false`) goes to the next source with a ⚠️ line. The exchange path: past months fetched once and cached, the current month re-fetched only after the next 17:35 final; TWSE one request per 3 s, TPEx one per second; TWSE has nothing before 2010-01-04; TPEx volume rounded to the thousand; a stock that moved from TPEx to TWSE has only its post-transfer months there (the CDN has both). **Before estimating a long run, check the source:** a cold exchange-path backfill is ~36 s per listed stock-year — only estimate that way when the CDN is not serving (a ⚠️ line names the fallback); if it exceeds ~25 minutes, tell the user how long and offer a shorter first run. **Any report or reply citing these numbers carries 「資料來源:臺灣證券交易所、證券櫃檯買賣中心」** (en: `Source: Taiwan Stock Exchange, Taipei Exchange`), whichever of the exchange sources answered — CDN or exchange path, the data is the exchanges' and naming them is the licence condition. **Cloud machines take the CDN first as well** — it is Blave's own `download.blave.org`, not an exchange site — and fall back to the Blave endpoint only, never to the exchanges or the third-party source: a late CDN takes the missing days from Blave, and Blave's holiday table (not an exchange probe) tells a late CDN from a closed day — a typhoon day included, once Blave adds it that evening or the next morning; `BLAVE_TWSTOCK_DAILY_SOURCE=cdn|public|blave` forces a chain either way (`public` = the old exchange → third-party source → Blave order). `df.attrs['source']` names the supplier (`TWSE` / `TPEx` / `Blave`, or the third-party source's own tag on the last-resort path; `df.attrs['via'] == 'Blave CDN'` when the CDN served it). Today's bar counts from 17:35 Taipei (`FEED_TIMING['twstock_price']`: TWSE 每日收盤行情 versions 14:00 / 15:30 / 17:30, third + 5 min).
 
 ---
 
@@ -87,10 +70,14 @@ universe = sample_by_sector(by_sector, total=100)
 |---|---|---|
 | `fetch_twstock_quote(sid, headers)` | `/twstock/quote/<sid>` | Single stock — current price check before a trade decision, "what's it trading at right now" |
 | `fetch_twstock_quote_batch(stock_ids, headers)` | `/twstock/quote` | Multiple stocks in one call (max 50) — checking several holdings at once |
+| `fetch_twstock_quote_all(headers)` | `/twstock/quote/all` | The whole market (~2,800 rows) in ONE request — today's top movers, volume-ratio scans, any "which stocks right now" question |
 
-Both return a plain **dict** (or `{stock_id: dict}` for batch), not a DataFrame — there is
-no date range to index on, only the current snapshot. Refreshes approximately every 10
-seconds during market and post-market sessions; there is no history endpoint variant.
+The first two return a plain **dict** (or `{stock_id: dict}` for batch), not a DataFrame — there is
+no date range to index on, only the current snapshot. `fetch_twstock_quote_all` returns a
+**DataFrame indexed by `stock_id`** with the same fields as columns (never loop
+`fetch_twstock_quote_batch` over the market — one `quote_all` call replaces ~56 of them).
+Refreshes approximately every 10 seconds during market and post-market sessions; there is no
+history endpoint variant.
 
 ```python
 quote = fetch_twstock_quote('2330', headers)
@@ -150,76 +137,46 @@ df = fetch_twstock_ohlcv('2330', '5m', headers, start='2025-01-01', end='2025-06
 
 ---
 
-## 台股分K（1分鐘 OHLCV）— legacy endpoint
+## 1-minute bars — use `fetch_twstock_ohlcv`
 
-> Superseded for most uses by the minute-line section above (`fetch_twstock_ohlcv`
-> supports 1m–60m/1d resampling, caching, and retry). Kept for reference only.
-
-```python
-import requests
-
-def fetch_twstock_kbar(stock_id: str, start: str, end: str, headers: dict) -> pd.DataFrame:
-    """最多 31 天，資料從 2019-01-01 起（與 minute/ohlcv 同一份資料）。欄位：date, minute, stock_id, open, high, low, close, volume"""
-    r = requests.get(
-        f"https://api.blave.org/studio/market/twstock/kbar/{stock_id}",
-        params={"start": start, "end": end},
-        headers=headers,
-        timeout=60,
-    )
-    r.raise_for_status()
-    data = r.json().get("data", [])
-    if not data:
-        return pd.DataFrame()
-    df = pd.DataFrame(data)
-    df["datetime"] = pd.to_datetime(df["date"] + " " + df["minute"])
-    return df.set_index("datetime").sort_index()
-```
-
-**注意事項：**
-- `minute` 格式為 `HH:MM:SS`（例如 `09:00:00`），為該分鐘 bar 的起點標籤
-- 一天最多 271 筆（09:00–13:30，含 13:30 收盤撮合那根）；冷門股只有有成交的分鐘才有列
-- 非交易日（週末、假日）自動略過，不返回資料
-- 超過 31 天會回 400 錯誤；長期回測需分段呼叫
-- 資料與 `minute/ohlcv` 同一份（伺服器本地分線庫，不打上游）：涵蓋股票以 `/studio/market/twstock/minute/ohlcv/symbols` 為準，不在名單內或已下市的代碼回 400
-- 當日（盤中）資料為暫定值，16:10 後才換成官方分 K；回測請用昨日以前的資料
+The `/studio/market/twstock/kbar/{stock_id}` endpoint reads the same minute-line store as
+`fetch_twstock_ohlcv`, 31 days per request, with no cache, chunking or `adjust`. There is no lib
+wrapper for it on purpose: call `fetch_twstock_ohlcv(stock_id, '1m', headers, start=…, end=…)`
+(section above) for 1-minute bars of any span.
 
 ---
 
-## 台股新聞
-
-每天多篇，`date` 為 datetime 字串（含時間）。最多 31 天。
+## Stock news (個股新聞)
 
 ```python
-def fetch_twstock_news(stock_id: str, start: str, end: str, headers: dict) -> pd.DataFrame:
-    """欄位：date（datetime string）, title, source, link"""
-    r = requests.get(
-        f"https://api.blave.org/studio/market/twstock/news/{stock_id}",
-        params={"start": start, "end": end},
-        headers=headers,
-        timeout=60,
-    )
-    r.raise_for_status()
-    data = r.json().get("data", [])
-    return pd.DataFrame(data) if data else pd.DataFrame()
+from lib.data import fetch_twstock_news
+
+news = fetch_twstock_news("2330", "2026-10-01", None, hdrs)   # 2026-10-01 to today
+latest = fetch_twstock_news("2330", None, None, hdrs)          # start None = the last 7 days
+# index: publication time (naive, Taipei); columns: stock_id, title, source, link
 ```
+
+- Per-stock headlines with a link to the outlet's article; outlets vary, and one story can
+  appear twice when two outlets ran it.
+- The api serves at most 31 days per request; a longer span (at most a year per call) goes in 31-day windows inside the
+  call. No local cache.
+- Not `fetch_news`: that one is the licensed market headline feed (all markets, titles and
+  times only, no link — filter it with `q="台積電"`). Use `fetch_twstock_news` for one stock's
+  coverage with links, `fetch_news` for a market-wide scan.
 
 ---
 
-## 市值
+## Market cap history (市值)
 
 ```python
-def fetch_twstock_market_value(stock_id: str, start: str, end: str, headers: dict) -> pd.DataFrame:
-    """欄位：date, market_value（元，NTD）。資料從 2004-01-01 起。"""
-    r = requests.get(
-        f"https://api.blave.org/studio/market/twstock/market_value/{stock_id}",
-        params={"start": start, "end": end},
-        headers=headers,
-        timeout=60,
-    )
-    r.raise_for_status()
-    data = r.json().get("data", [])
-    return pd.DataFrame(data).set_index("date") if data else pd.DataFrame()
+from lib.data import fetch_twstock_market_value
+
+mv = fetch_twstock_market_value("2330", "2020-01-01", None, hdrs)
+# index: date (naive); one column market_value (NTD 元). History from 2004-01-01.
 ```
+
+Cached one file per stock like `fetch_twstock_per`. For a ranking or a top-N pool use the
+whole-market call below — never this one per stock across the market.
 
 ### Whole-market market-cap ranking (全市場市值排名)
 
@@ -273,34 +230,54 @@ Notes:
 
 ---
 
-## 八大行庫買賣超
+### ETF holdings (0050 / 0051 持股)
 
-每天 8 筆（一家銀行一筆）。FinMind 不支援單股查詢，後台會拉整天全市場資料再 filter，**最多 31 天**。
+台灣 50, 中型 100 and their ETFs' members ("0050 成分股", "台灣 50 有哪些") → `lib/tw_etf.py`, ONE call.
+Blave itself has no index constituent list; the sector and theme lists (`fetch_twstock_sector_constituents`,
+`fetch_twstock_theme_constituents`) are not 台灣 50 — never use them, or a market-cap top 50, as a stand-in.
 
 ```python
-def fetch_twstock_gov_bank(stock_id: str, start: str, end: str, headers: dict) -> pd.DataFrame:
-    """欄位：date, bank_name, buy（張）, buy_amount（元）, sell（張）, sell_amount（元）"""
-    r = requests.get(
-        f"https://api.blave.org/studio/market/twstock/gov_bank/{stock_id}",
-        params={"start": start, "end": end},
-        headers=headers,
-        timeout=60,
-    )
-    r.raise_for_status()
-    data = r.json().get("data", [])
-    return pd.DataFrame(data) if data else pd.DataFrame()
+from lib.tw_etf import etf_holdings, HoldingsUnavailable
+
+df = etf_holdings("0050")        # or "0051"
+# columns: stock_id, name, weight (% of the fund), shares — largest weight first
+df.attrs["as_of"]                # the issuer's trade date, 'YYYY-MM-DD'
+df.attrs["source"]               # attribution line every reply or report citing it carries
 ```
 
-常用分析：
+- **It is the ETF's holdings today**, read from the issuer's public page (元大投信, `df.attrs["url"]`) — call it
+  "0050 持股", not "台灣 50 指數成分", and give the date and the source line. Desktop app and the user's own cloud
+  machine alike; nothing passes through Blave.
+- **Only today's list exists.** A backtest over past years on it has survivorship bias (stocks that left the
+  index are missing, ones that joined later are in from the start): use it only when the user accepts that, and
+  say it in the reply with the backtest. Never present it as the historical list `references/strategy-code.md` ›
+  *Lookahead Bias Warning* asks for.
+- **`HoldingsUnavailable`** (issuer unreachable, its page changed, the answer does not look like that ETF's list):
+  say it could not be fetched, then offer the market-cap ranking above as the fallback and say plainly it is not
+  the ETF's list. Only 0050 and 0051 are covered (`ValueError` for any other code).
+
+---
+
+## Government bank trading (八大行庫買賣超)
+
 ```python
+from lib.data import fetch_twstock_gov_bank
+
 df = fetch_twstock_gov_bank("2330", "2025-01-01", "2025-01-31", hdrs)
+# index: date (naive); one row per bank per day
+# columns: stock_id, bank_name, buy / sell (shares 股), buy_amount / sell_amount (NTD 元)
 
-# 每日八大行庫合計淨買超（張）
-daily_net = df.groupby("date").apply(lambda x: (x["buy"] - x["sell"]).sum())
-
-# 各銀行累計淨買超
-bank_net = (df.groupby("bank_name")["buy"].sum() - df.groupby("bank_name")["sell"].sum())
+net = df["buy"] - df["sell"]
+daily_net = net.groupby(level="date").sum() / 1000   # the eight banks together, in 張 (lots)
+bank_net = net.groupby(df["bank_name"]).sum()        # per bank over the span
 ```
+
+- Only the eight banks' own rows come back — there is no total row; sum them.
+- `start` None = the last 7 days. The api caps a request at 31 days and builds each day from the
+  whole market, so a longer span (split into 31-day windows inside the call, at most a year per
+  call — a longer one raises) is slow; ask only for the span you need. No local cache.
+- Published after the close: in a strategy, use a day's rows from the next trading day on. There is
+  no `FEED_TIMING` entry, so `align_feed` / `join_tw_flow` do not take this table.
 
 ---
 
@@ -354,48 +331,86 @@ Notes:
 
 ---
 
-## 借券成交明細
-
-每天多筆，`transaction_type` 為 `競價` 或 `議借`，每筆費率/張數不同。
+## Securities lending trades (借券成交明細)
 
 ```python
-def fetch_twstock_lending(stock_id: str, start: str, end: str, headers: dict) -> pd.DataFrame:
-    """欄位：date, transaction_type, volume, fee_rate, close, original_return_date, original_lending_period"""
-    r = requests.get(
-        f"https://api.blave.org/studio/market/twstock/lending/{stock_id}",
-        params={"start": start, "end": end},
-        headers=headers,
-        timeout=60,
-    )
-    r.raise_for_status()
-    data = r.json().get("data", [])
-    return pd.DataFrame(data) if data else pd.DataFrame()
-```
+from lib.data import fetch_twstock_lending
 
-常用分析：
-```python
 df = fetch_twstock_lending("2330", "2025-01-01", "2025-05-30", hdrs)
+# index: date (naive); several rows per day
+# columns: stock_id, transaction_type ('競價' / '議借'), volume (張), fee_rate (%), close,
+#          original_return_date, original_lending_period (days)
 
-# 每日借券總量
-daily_volume = df.groupby("date")["volume"].sum()
-
-# 競價 vs 議借 分布
-by_type = df.groupby(["date", "transaction_type"])["volume"].sum().unstack(fill_value=0)
-
-# 加權平均費率（借券成本）
-df["value"] = df["volume"] * df["fee_rate"]
-avg_fee = df.groupby("date").apply(lambda x: x["value"].sum() / x["volume"].sum())
+daily_volume = df["volume"].groupby(level="date").sum()
+by_type = df.groupby([df.index, "transaction_type"])["volume"].sum().unstack(fill_value=0)
+w = df["volume"] * df["fee_rate"]
+avg_fee = w.groupby(level="date").sum() / daily_volume   # volume-weighted fee rate
 ```
+
+History from 2001-05; `start` / `end` None = the whole history / up to today. One request for any
+span, no local cache.
+
+- Published after the close: in a strategy, use a day's rows from the next trading day on. There is
+  no `FEED_TIMING` entry, so `align_feed` / `join_tw_flow` do not take this table.
+
+---
+
+## Per-stock margin trading (個股融資融券)
+
+One stock's daily 融資 / 融券 — balances, the day's buys and sells, limits. This is NOT the
+whole-market total (`fetch_twmarket_margin`, next section): a question about one stock's
+融資餘額 / 融資使用率 / 券資比 is answered here.
+
+```python
+import numpy as np
+from lib.data import fetch_twstock_margin
+
+m = fetch_twstock_margin('2330', '2024-01-01', None, hdrs)   # naive date index, one row per trading day
+m['margin_util'] = m['margin_balance'] / m['margin_limit'].replace(0, np.nan)            # 融資使用率
+m['short_margin_ratio'] = m['short_balance'] / m['margin_balance'].replace(0, np.nan)    # 券資比
+```
+
+API: `GET /studio/market/twstock/margin/<stock_id>`. **Every column is in lots (張), not shares.**
+
+| Column | Meaning |
+|---|---|
+| `margin_buy` / `margin_sell` | 融資買進 / 賣出 |
+| `margin_cash_repay` | 融資現金償還 |
+| `margin_balance` / `margin_prev_balance` | 融資今日 / 前日餘額 |
+| `margin_limit` | 融資限額 — the cap published on that row's date for the NEXT business day |
+| `short_buy` / `short_sell` | 融券買進 / 賣出 |
+| `short_cash_repay` | 融券現金償還 |
+| `short_balance` / `short_prev_balance` | 融券今日 / 前日餘額 |
+| `short_limit` | 融券限額 |
+| `offset_loan_short` | 資券相抵 |
+
+Notes:
+- Take every figure of a ratio from the same row: `margin_limit` is re-published daily and changes over time.
+- History depth is per stock, not one fixed date (`2330`: from 2001-01-05, observed). A deep-end
+  question → one narrow probe (`references/lib.md` › *Data-depth discipline*), never a remembered date.
+- Per-stock only, no `*_batch` variant: for many stocks, narrow the pool first (Whole-market
+  Screening below) and call it on the narrowed pool only, one stock at a time.
+- **A limit of 0 is real:** a stock under 停止融資／停止融券 (e.g. moved to 全額交割) keeps its daily row,
+  with `margin_limit` / `short_limit` 0 and the old balance winding down — divide only with the
+  zero replaced by NaN (as above), never let a 0 limit become `inf`.
+- A stock that was never eligible for margin trading (a new listing in its first months, most
+  創新板 stocks, some -KY / DR) has no rows at all: the fetch raises an HTTP 404. Leave it out of a
+  margin universe; it is not a fetch to retry.
+- Never sum it across stocks to get the market — `fetch_twmarket_margin` is the official total.
+- In a strategy: `join_tw_flow(df, 'stock_margin', INTERVAL, START, END, hdrs, id='2330')` adds the
+  columns prefixed `sm_` (`sm_margin_balance` …), attached by publication time (D 21:05 Taipei) —
+  `references/strategy-code.md` › *Taiwan daily flows*.
 
 ---
 
 ## Market-wide data (大盤)
 
-**In a strategy, attach 三大法人 / 融資融券 / 本益比 / 分點 / PCR with `lib.data.join_tw_flow` (one call, by publication time) — `references/strategy-code.md` › *Taiwan daily flows*; many stocks at once (Type C) → `align_feed` in the same section.**
+**In a strategy, attach 三大法人 / 融資融券 / 本益比 / 分點 / PCR with `lib.data.join_tw_flow` (one call, by publication time) — `references/strategy-code.md` › *Taiwan daily flows*; many stocks at once (Type C) → `align_feed` in the same section. 融資融券 has two kinds there: `margin` = the whole market, `stock_margin` = one stock (previous section).**
 
 Whole-market series — no `stock_id` dimension. Use these for index level, market breadth /
-turnover, and market-wide institutional or margin flows; the per-stock `fetch_twstock_*`
-functions above answer a different question and must not be summed as a substitute.
+turnover, and market-wide institutional or margin flows; the per-stock functions
+(`fetch_twstock_institutional`, `fetch_twstock_margin` above, …) answer a different question
+and must not be summed as a substitute.
 
 ```python
 from lib.data import (
@@ -403,6 +418,7 @@ from lib.data import (
     fetch_twmarket_turnover,       # (start, end, headers) → volume, value, trades
     fetch_twmarket_institutional,  # (start, end, headers) → foreign, investment_trust, dealer, total
     fetch_twmarket_margin,         # (start, end, headers) → margin/short balances
+    fetch_twmarket_margin_maintenance,  # (start, end, headers) → maintenance_ratio (%)
 )
 
 taiex = fetch_twmarket_index("2024-01-01", "2026-07-28", hdrs)   # DatetimeIndex, daily
@@ -414,6 +430,7 @@ taiex = fetch_twmarket_index("2024-01-01", "2026-07-28", hdrs)   # DatetimeIndex
 | `fetch_twmarket_turnover` | `volume` `value` `trades` | shares / TWD / count | 1990-01-04 |
 | `fetch_twmarket_institutional` | `foreign` `investment_trust` `dealer` `total` | TWD, net (buy - sell) | 2004-04-07 |
 | `fetch_twmarket_margin` | `margin_balance` `margin_balance_prev` `margin_balance_value` `short_balance` `short_balance_prev` | lots (張), except `margin_balance_value` in TWD | 2001-01-03 |
+| `fetch_twmarket_margin_maintenance` | `maintenance_ratio` | percent (151.93 = 151.93 %), 上市 only | 2002-11-26 |
 
 Notes:
 - `TAIEX` is the only supported `index_id`; any other value returns 400. The index carries no
@@ -423,7 +440,8 @@ Notes:
   is part of `dealer` once and never part of `foreign` (`foreign` is 外資及陸資(不含外資自營商)).
   TWSE prints 外資自營商 as its own row only from 2017-12-18; before that there is one
   外資(及陸資) row, taken whole as `foreign` (in both this series and the key-free twin).
-- Margin balances are whole-market; `margin_balance_value` is the only TWD column, the rest are lots.
+- `fetch_twmarket_margin_maintenance` (大盤融資維持率) covers 上市 only — there is no 上櫃 series; it is published after the close, so a strategy uses a day's value from the next trading day on (no `FEED_TIMING` entry).
+- Margin balances here are whole-market; `margin_balance_value` is the only TWD column, the rest are lots. One stock's 融資融券 → `fetch_twstock_margin` (previous section).
 - TXO put/call ratio is a futures/options dataset — see `fetch_twfutures_pcr` in
   `references/twfutures.md`, not here.
 - TAIEX daily index dividend points (`fetch_twmarket_dividend_points` — realized +
@@ -439,14 +457,17 @@ Notes:
   cold cache. The key-free 三大法人 starts 2004-05-03 (ask from May 2004, not April). The TAIEX report
   templates use them when this turn has no Blave data access; prefer the Blave functions
   otherwise. Anything citing them carries the attribution line `資料來源:臺灣證券交易所網站`
-  / `資料來源:臺灣期貨交易所(政府資料開放授權)` (`df.attrs['source']` = `TWSE` / `TAIFEX`) —
-  the TWSE line claims no open-data licence because 三大法人 (BFI82U) is not in that set.
+  / `資料來源:臺灣期貨交易所` (`df.attrs['source']` = `TWSE` / `TAIFEX`) —
+  neither line claims an open-data licence: 三大法人 (BFI82U) is not in the TWSE set, and the TAIFEX
+  set is the latest day only.
 
 ---
 
 ## Batch 資料函式
 
 所有台股資料一律用 batch 函式（即使只有 1 支），回傳 `dict {stock_id: DataFrame}`，超過 50 支自動切塊：
+
+A Type C strategy does not catch `lib.data.BatchIncomplete` and never goes on with its `.partial`: the backtest fails, and a live tick sends a fetch_error alert and retries on its own. Ids no source has (delisted, a wrong code) are simply absent from the dict — skip them with `.get(sid)` (as in `examples/tw100_foreign_zscore`).
 
 ```python
 from lib.data import (
@@ -459,8 +480,11 @@ from lib.data import (
     fetch_twstock_financials_batch,             # (stock_ids, headers, types=None) → 損益表 long format
     fetch_twstock_balance_sheet_batch,          # (stock_ids, headers, types=None) → 資產負債表 long format
     fetch_twstock_monthly_revenue_batch,        # (stock_ids, headers) → revenue, revenue_month, revenue_year
+    fetch_twstock_ratios_batch,                 # (stock_ids, headers, start=None, end=None) → 財務比率寬表（roe_q / roe_ttm …，見 Financial ratios）
 )
 ```
+
+**Daily bars for a pool of more than a few dozen stocks: `fetch_twstock_wide(stock_ids, start, end, headers, fields=('Open', 'Close'), adjust=True)`** → `{field: DataFrame(date × stock_id)}` — the batch's numbers cell for cell, without one DataFrame per stock (the whole market from 2015: about 0.85 GB at the peak for Open + Close, the batch about 2.5 GB). `fields` from `Open`, `High`, `Low`, `Close`, `Volume` (shares), `Amount` (成交金額, TWD); `adjust=False` gives the raw prices (with `fetch_twstock_price_batch`'s invalid-bar drop). `Volume` / `Amount` are the exchange's numbers as they are — 0 on a listed day with no trade, never the previous day's — and NaN where the stock has no row (not listed yet, halted all day, delisted). Columns: the ids asked, in order, that have a row in the window. Same sources, `BatchIncomplete` and live refusal as the batch; ids the CDN does not list come through the batch chain (their `Volume` is then the batch's, `Amount` NaN — a ⚠️ line says so).
 
 `fetch_twstock_foreign_shareholding_batch` 主要欄位：
 
@@ -474,6 +498,14 @@ from lib.data import (
 
 分點資料（非 batch，按 trader 維度）：
 - `fetch_twstock_trader_flows(trader_id, start, end, headers)` → MultiIndex (date, stock_id)，`net` 欄（買 - 賣股數）；trader_id 例如 `'9217'`（凱基-松山）
+- `fetch_twstock_broker_search(name, headers)` (`GET /studio/market/twstock/broker/search`) → list of `{'broker_id', 'broker_name'}` — the way from a branch name the user typed to its `trader_id` / `broker_id`. `name` is any part of the name, case-insensitive, and every branch containing it comes back (`'松山'` includes `凱基-松山` `'9217'`); `[]` = no match. Several hits → show them and ask which one, never pick one yourself. Never guess a branch code from memory.
+
+Per-stock branch flows (one stock, every branch; shares, net = buy − sell; daily, naive date index):
+- `fetch_twstock_branch_daily_net(stock_id, start, end, headers)` → DataFrame, rows = dates, columns = `broker_id`; a branch that did not trade that day is 0.
+- `fetch_twstock_all_broker_net(stock_id, start, end, headers)` → Series `net`: the day's net summed over every branch.
+- `fetch_twstock_broker_net(stock_id, broker_id, start, end, headers)` → DataFrame `net` for one branch (`broker_id` e.g. `'9217'`); only the days that branch traded the stock.
+- All three share one per-day cache and need Blave data access; a cold fetch goes in 90-day requests under a 270-per-5-minutes limit. A day is published around 21:30 Taipei — an empty answer for the last 3 days is not cached and is asked again.
+- In a strategy attach them by publication time — `join_tw_flow(df, 'broker_total' | 'broker_branch', …)` or `align_feed` (`references/strategy-code.md` › *Taiwan daily flows*) — never a plain `join` on the date.
 
 ---
 
@@ -481,17 +513,21 @@ from lib.data import (
 
 **Never fan out per-stock fetchers across many stocks (including your own ThreadPool)** — the
 per-stock endpoints are rate-limited; ~300 stocks already push 429 backoff into minutes. The
-batch functions above take 50 ids per request, ~40 requests for the whole market.
+batch functions above take 50 ids per request, ~40 requests for the whole market. From 400 ids
+up, the daily price fetchers' recent days and a filing-day refresh of monthly revenue / ratios come
+from one whole-market request per dataset instead — same frames, same cache.
 
 Work as a funnel — narrow the pool first, then pull time series (measured on the uid=1 machine):
 
-1. **Narrow the pool (seconds)**: `fetch_twstock_market_value_all` (whole-market market-cap
+1. **Narrow the pool (seconds)**: `fetch_twstock_screener` (one POST: valuation, profitability,
+   balance-sheet health, revenue / EPS growth, recent returns and institutional flows on the latest close, and can drop
+   disposition / attention stocks — next section) or `fetch_twstock_market_value_all` (whole-market market-cap
    ranking in one call — THE first-layer filter for market-cap conditions: top-N pool, 前十大權值股;
    ETFs are in it, drop them with `~df["is_etf"]` and never by code prefix;
-   `fetch_twstock_list` itself has no market-cap column), `fetch_twstock_list` (industry), `fetch_twstock_quote_batch`
-   (whole-market change/volume ratio, ~24s), `fetch_twstock_monthly_revenue_batch` /
+   `fetch_twstock_list` itself has no market-cap column), `fetch_twstock_list` (industry), `fetch_twstock_quote_all`
+   (whole-market change/volume ratio, one request), `fetch_twstock_monthly_revenue_batch` /
    `fetch_twstock_per_batch` (fundamental / value conditions) → down to a few hundred stocks.
-   Per-stock `/market_value/{stock_id}` history is for the already-narrowed pool only.
+   Per-stock `fetch_twstock_market_value` history is for the already-narrowed pool only.
 2. **Time-series conditions (~10–30s per 100 stocks)**: on the narrowed pool use
    `fetch_twstock_price_batch` (KD / breakout and other conditions needing High/Low),
    `fetch_twstock_price_adj_batch` (moving averages / returns),
@@ -499,6 +535,320 @@ Work as a funnel — narrow the pool first, then pull time series (measured on t
 3. Pulling time series for the whole market without narrowing takes ~2–3 minutes per pass —
    only do this when the user explicitly asks for a full-market scan, and say up front how
    long it will take.
+
+---
+
+## Sector rotation (板塊輪動) and the screener
+
+Blave data, any machine (cloud or desktop with data access). No local cache — each call is "now".
+
+**Which breadth function:**
+- `fetch_twstock_sector_overview(headers, window=20)` — the ~32 TWSE sector indices (類股指數):
+  returns, relative strength vs TAIEX, rotation quadrant, institutional flows per sector.
+- `fetch_twstock_sector_up_share(headers, days=365)` — daily % of those sector indices that
+  closed up: a breadth history at the sector level. The denominator is the sectors with a change
+  figure that day, so it can vary.
+- `fetch_twstock_sector_constituents(slug, headers)` — a sector's five largest stocks.
+- `fetch_tw_sector_breadth(headers)` / `fetch_tw_breadth_public()` — up / down **stock** counts
+  per 產業別 for the latest session, from TWSE open data, **desktop only** (`references/lib.md`).
+  On a cloud machine there are no stock counts; use the three above and say they count sectors,
+  not stocks.
+
+```python
+from lib.data import (fetch_twstock_sector_overview, fetch_twstock_sector_up_share,
+                      fetch_twstock_sector_constituents)
+
+ov = fetch_twstock_sector_overview(hdrs, window=20)        # window 10 / 20 / 60 days
+# index: slug ('semiconductor', 'shipping', …); columns: name, group ('elec' / 'fin' / 'trad'),
+#   weight (% of mapped market cap), returns.d1 / .d5 / .d10 / .d20 / .d60 / .ytd (percent),
+#   rs = 100 × (sector close ÷ its close `window` days ago) ÷ (TAIEX close ÷ its close `window`
+#        days ago), so 100 = in line with TAIEX; momentum = 100 + the 5-day change in rs; both
+#        clamped for the chart (`clamped` says when),
+#   quadrant ('leading' / 'weakening' / 'improving' / 'lagging', from the unclamped values),
+#   migration_days, tail, foreign / trust / dealer (that day's net buy, 億元, estimated),
+#   foreign_win / trust_win / dealer_win (summed over `window`), foreign_win_prev, stats.*
+ov.attrs["date"]          # as-of close
+ov.attrs["concentration"]["top3_buy_share"]   # 0–1: top 3 sectors' share of foreign net buying
+ov.attrs["summary"]       # up / down = sector counts; whole-market foreign_total / trust_total (億元)
+                          # with streaks; margin_change (億元), margin_pctl
+leaders = ov[ov["quadrant"] == "leading"].sort_values("returns.d5", ascending=False)
+
+up = fetch_twstock_sector_up_share(hdrs, days=250)        # Series pct_up, percent, by date (≤ 730 days)
+
+top5 = fetch_twstock_sector_constituents("semiconductor", hdrs)
+# columns: stock_id, name, chg (percent), foreign (億元, estimated),
+#   themes: [{'slug': 'ai', 'name': {'zh': …, 'en': …, 'cn': …}}, …] ([] = none, or the theme store is down)
+# attrs: date, total
+```
+
+- Sector flows are estimates (each stock's net shares × that day's close, summed by sector);
+  say so when quoting them. Constituents: only the top five by market cap come back, `attrs['total']`
+  is the sector's full count.
+
+### Screener (選股器)
+
+One POST over Blave's nightly whole-market snapshot — the first call for any multi-condition
+screen on fundamentals, valuation, returns or institutional flows:
+
+```python
+from lib.data import fetch_twstock_screener
+
+df = fetch_twstock_screener(
+    hdrs,
+    filters=[
+        {"indicator": "dividend_yield", "operator_id": 3, "value": 5},     # >= 5 %
+        {"indicator": "per", "operator_id": 4, "value": 15},               # <= 15 倍
+        {"indicator": "market_cap", "operator_id": 3, "value": 300},       # >= 300 億元
+        {"indicator": "industry", "op": "not_in", "values": ["17"]},       # no 金融保險
+        {"indicator": "exclude", "values": ["disposal", "notice"]},        # drop 處置股 / 注意股
+    ],
+    sort={"indicator": "dividend_yield", "dir": "desc"},
+    limit=100,                                                              # 1–300
+)
+df.attrs["total"]   # matches before `limit`
+df.attrs["as_of"]   # the snapshot's close
+```
+
+- `operator_id`: 1 `>`, 2 `<`, 3 `>=`, 4 `<=`; a stock with no value never matches.
+- Numeric keys: `per`, `pbr`, `debt_to_equity`, `interest_coverage_ttm` (倍); `dividend_yield`,
+  `roe_ttm`, `gross_margin_q`, `operating_margin_q`, `rev_yoy`, `eps_yoy_q`, `eps_yoy_std_8q`,
+  `debt_ratio`, `current_ratio`, `ret_5d` / `ret_20d` / `ret_60d` (percent, returns
+  dividend-adjusted); `eps_ttm`, `close` (元); `market_cap`, `turnover_20d`, `fcf_ttm`, `foreign_5d` /
+  `_20d` / `_60d`, `trust_5d` / `_20d` / `_60d` (億元, flows estimated, positive = net buy).
+- `eps_yoy_std_8q` = sample standard deviation of quarterly EPS YoY over the 8 quarters ending at
+  `fin_quarter` (lower = steadier EPS growth; null if any quarter is missing). A near-zero base quarter makes it large.
+  `debt_to_equity` is null when equity ≤ 0; `current_ratio` is null for most financials (banks, insurers,
+  financial holding companies).
+- Units: `current_ratio` and `debt_ratio` are percent (`current_ratio` 200 = 2×, so "current ratio above
+  1.5" is `current_ratio >= 150`, never `>= 1.5`); `debt_to_equity` is a multiple (`<= 1` = liabilities
+  no larger than equity).
+- Set filters: `market` (`twse` / `tpex`), `industry` (產業別 codes, `TWSE_INDUSTRY_NAMES`),
+  `theme` (concept-theme slugs), each with `op` `in` / `not_in`.
+- Default universe is common stock; `include_types` adds `etf`, `etn`, `reit`, `preferred`, `dr`.
+  Default sort: market cap, descending.
+- Rows carry `fin_quarter` / `rev_month` (the filing each fundamental comes from) — quote them
+  with the numbers. An unknown key or value is a 400 whose message names it: fix the condition,
+  never drop it to make the call pass.
+- It is a snapshot of the latest close: not for backtests (no history), and not a substitute for
+  the time-series conditions in *Whole-market Screening* step 2.
+
+
+---
+
+## Concept themes (題材族群) and institutional breadth (法人買超族群)
+
+Blave data, any machine. No local cache. A theme's `name` (and a member's `reason`) is a
+`{'zh', 'en', 'cn'}` dict — show the one in the user's language (`name['zh']` for 繁中), never the
+dict itself. A TWSE sector's `name` is a plain string.
+
+```python
+from lib.data import (fetch_twstock_theme_overview, fetch_twstock_theme_constituents,
+                      fetch_twstock_theme_index, fetch_twstock_chip_breadth,
+                      fetch_twstock_chip_breadth_constituents)
+
+th = fetch_twstock_theme_overview(hdrs, window=20)          # window 10 / 20 / 60
+# index: slug ('ai', 'memory', …); name {'zh','en','cn'}, count, returns.d1 … .d60 / .ytd (percent),
+#   returns_backfill.* (True = that return reaches back before the list took effect),
+#   foreign / trust / dealer (that day, 億元, estimated), foreign_win / trust_win / dealer_win,
+#   foreign_win_ex_top, foreign_buy_members, top.stock_id / top.name / top.mv_share (%), top5,
+#   stats.* — top, top5 and mv_share use market caps as of the list's effective date
+th["name"].str["zh"]                                         # display names
+th.attrs["date"], th.attrs["summary"]                        # as of; up / down theme counts, top / bottom
+
+mem = fetch_twstock_theme_constituents("memory", hdrs)
+# one row per member: stock_id, name, market, sector_slug, chg (%), foreign (億元), ret20 (%),
+#   rev_yoy (%), roe (%), foreign_share_chg_20d (pp), disposal, delisted, also (other themes),
+#   reason {'zh','en','cn'}, sources [{'date','kind','label': {'zh','en','cn'},'url'}]
+mem.attrs["name"], mem.attrs["changes"]                      # name dict; added / removed vs last month
+
+idx = fetch_twstock_theme_index("memory", hdrs, range="1y")  # '3m' / '1y' / '3y'
+# index: date; value (equal weight, total return, 100 on attrs['base_date']), taiex / tpex (same
+#   base), n, snapshot_ym, is_backfill
+
+cb = fetch_twstock_chip_breadth("theme", hdrs, window=20, inst="foreign")   # scope 'theme' / 'sector'
+# index: slug, ranked by inst; name, total, foreign.buy / .ratio (%) / .gap (pp vs market) / .rank,
+#   trust.* the same; attrs as_of, baseline (the market's own share), excluded (groups too small)
+who = fetch_twstock_chip_breadth_constituents("theme", "memory", hdrs, window=20)
+# stock_id, name, market, foreign / trust ('buy' / 'sell' / 'flat'), market_cap (億元),
+#   ret_20d (%), foreign_20d (億元), themes, disposal / notice
+```
+
+- Themes are Blave's own curated lists, revised monthly (`snapshot_ym`, `attrs['changes']`); they
+  span 上市 and 上櫃. Say "Blave's list" when you quote membership.
+- **Backfill is hindsight.** `fetch_twstock_theme_index` rows with `is_backfill` True (and a
+  `returns_backfill` True return) are computed with a list chosen after the fact — survivorship
+  bias. Never backtest on them, and say so when a chart or a return reaches into them.
+- Chip breadth counts companies, not money: `foreign.ratio` = % of the group's counted companies
+  (common stock only) the foreign investors net-bought over the window; `gap` compares it with the
+  same share for the group's market (`attrs['baseline']` — 上市 only for `sector`, 上市 + 上櫃 for
+  `theme`). A group can be mostly bought while its net flow is negative; quote both if you use both.
+  Groups with fewer than `attrs['min_group']` companies are in `attrs['excluded']`, not ranked.
+- Flow figures (億元) are estimates: daily net shares × that day's close.
+- All of these are built after the close: in a strategy use a day's numbers from the next trading
+  day on (no `FEED_TIMING` entry; `align_feed` / `join_tw_flow` do not take them).
+- Cite the institutional data with `attrs['sources']['institutional']` (chip breadth), in the
+  user's language.
+
+---
+
+## 注意股／處置股 — attention and disposition stocks
+
+Exchange announcements: 注意股 (attention, `kind='notice'` — unusual price / volume / turnover
+flagged that day) and 處置股 (disposition, `kind='disposal'` — for a period the stock trades by
+periodic call auction, e.g. one match every 2–20 minutes, and buyers must prepay in full).
+Source: TWSE and TPEx announcements, served by Blave
+(`GET /studio/market/twstock/alerts`). Cite it as 「資料來源：臺灣證券交易所、證券櫃檯買賣中心」.
+
+```python
+from lib.data import fetch_twstock_alerts, twstock_disposal_mask
+
+today = fetch_twstock_alerts(hdrs)                                           # disposals in force today + notices announced today (a disposal announced today that starts tomorrow is NOT here)
+disp  = fetch_twstock_alerts(hdrs, start='2026-10-13', end='2026-10-13', kind='disposal')  # in force that day
+hist  = fetch_twstock_alerts(hdrs, start='2001-01-01', stock_id='2492', kind='disposal')    # one stock, whole history
+mask  = twstock_disposal_mask(universe, close_df.index, hdrs)                # dates × stocks, True = under disposition
+```
+
+| Table | From |
+|---|---|
+| TWSE disposals, TWSE notices | 2001-01 |
+| TPEx notices | 2002-02 |
+| TPEx disposals | 2003-09 (2002-02 – 2003-08 exist only as a static page and are not included) |
+
+**Rows.** One row per announcement; index = `date`, the **announcement day** (repeats — several
+stocks a day). `start` / `end` = the disposal period, both days included (NaT on notices).
+`count` = the exchange's cumulative count. `condition` = the trigger as published (disposal:
+「連續三次」, 「連續3個營業日」…; notice: the clauses cited, 「第一款、第五款」). `measure` =
+disposal type (第一次處置 / 第二次處置 / 再次處置 / 人工管制撮合 / 收足五成款券 …; empty on early
+TPEx rows → None). `reason` = full announcement text. `close` / `pe` = closing price and P/E on
+the announcement (NaN on every TWSE disposal). `stock_id` covers warrants, ETFs and convertible
+bonds too (`037060` is a warrant).
+
+**`match_minutes`** (Int64) = the N of 「約每N分鐘撮合一次」 read from the text; `<NA>` when the
+text names none — every TWSE disposal before ~2011 (the text is blank), and measures that are not
+periodic matching. The minutes follow the rules of the day (TPEx 5 / 20 → 2 from 2026-08-10);
+never assume a value.
+
+**Range semantics** (same as the api): a disposal is returned when its PERIOD overlaps
+`start`–`end`, a notice when its announcement day is inside it — so
+`start=end=D, kind='disposal'` is "under disposition on D". No `start` / `end` → today; no `end`
+→ today; no `start` → 2001 with `stock_id`, else `end` − 365 days. Whole-market ranges over 366
+days are split per calendar year for you; finished years are cached for good, the current year
+for 1 hour. With `stock_id` it is one request for the stock's whole history (cached 1 hour).
+A disposal can overlap the next one for the same stock (a 第二次處置 announced inside the first).
+
+**Updates.** Blave's store refreshes at 17:45, 21:30 and 07:00 Taipei. The exchanges announce
+after the close; a TPEx evening announcement may only arrive in the 07:00 run. `FEED_TIMING`
+(`'twstock_alerts'`) takes an announcement as known from 07:30 the next day.
+
+### Backtest: drop disposed stocks from the universe
+
+A disposal is announced after the close of the day before its period starts and is in force
+from the next trading day. `twstock_disposal_mask` turns the announcements into "under
+disposition on day D" — knowable before D's open, so it carries no look-ahead:
+
+```python
+def fetch_data(hdrs):
+    from lib.data import fetch_twstock_price_adj_batch, twstock_disposal_mask
+    px = fetch_twstock_price_adj_batch(UNIVERSE, START, END, hdrs)
+    close_df = pd.DataFrame({s: df['Close'] for s, df in px.items()}).sort_index()
+    open_df  = pd.DataFrame({s: df['Open'] for s, df in px.items()}).reindex(close_df.index)
+    disposed = twstock_disposal_mask(close_df.columns, close_df.index, hdrs)
+    return close_df, open_df, disposed
+
+def compute_signals(data):
+    close_df, open_df, disposed = data
+    score = close_df.pct_change(20).where(~disposed)          # a disposed stock is not ranked
+    ...
+    w[disposed.to_numpy()] = 0.0                              # held into a disposal → exit next open
+```
+
+- `weights[disposed] = 0` exits at the next open, so the first disposal day is still held. Avoiding
+  that day too would need the announcement at the previous bar's close, which it is not —
+  **never `disposed.shift(-1)`**.
+- The mask fetches whole-market disposals once (per calendar year, from the first date's year),
+  never per stock; an id with no disposal is all False.
+- `start` / `end` are the announced period. A market holiday or a trading suspension inside it
+  extends the real end; the data does not record that extension.
+- Need notices as a signal (e.g. 「注意股次數」)? Pivot `fetch_twstock_alerts(..., kind='notice')`
+  to one row per announcement day and attach it with `align_feed(..., 'twstock_alerts', ...)` —
+  never join on `date`.
+
+---
+
+## Financial ratios (財務比率)
+
+Ready-made quarterly ratios, computed by Blave from the three statements — use these before
+deriving a ratio by hand (the hand-made ROE below uses period-end equity; this one uses the
+average, so do not mix the two).
+
+```python
+from lib.data import fetch_twstock_ratios, fetch_twstock_ratios_batch
+
+r   = fetch_twstock_ratios('2330', hdrs)                              # one stock, whole history
+rat = fetch_twstock_ratios_batch(universe, hdrs, start='2020-01-01')  # {sid: df}, 50 ids per request, chunked for you
+roe = pd.DataFrame({sid: df['roe_ttm'] for sid, df in rat.items()})   # dates × stocks
+```
+
+API: `GET /studio/market/twstock/ratios/<stock_id>` and `GET /studio/market/twstock/batch/ratios`.
+Wide frame, index = **quarter end**, history from 2013-03-31. `start` / `end` only cut the
+returned rows (the cache holds the whole history, 30-day TTL, refreshed when a filing falls due).
+
+| Columns | Unit |
+|---|---|
+| `gross_margin`, `operating_margin`, `pretax_margin`, `net_margin`, `opex_ratio`, `roe`, `roa` — each `_q` and `_ttm` | % (already ×100) |
+| `revenue_yoy`, `revenue_qoq`, `operating_income_yoy`, `net_income_yoy`, `eps_yoy` — each `_q` and `_ttm` | % (already ×100) |
+| `eps`, `revenue_per_share`, `fcf_per_share` — each `_q` and `_ttm` | TWD per share |
+| `fcf_q`, `fcf_ttm` | TWD, raw amount (not thousands) |
+| `interest_coverage`, `receivable_turnover`, `inventory_turnover`, `asset_turnover`, `cfo_to_net_income` — each `_q` and `_ttm` | times |
+| `debt_ratio`, `current_ratio`, `quick_ratio` (period end, no suffix) | % (already ×100 — 245.76 means 2.46×) |
+| `equity_multiplier` (period end, no suffix) | times |
+
+`_q` = the quarter alone; `_ttm` = the trailing four quarters summed, NaN when any of the four
+is missing.
+
+Definitions that differ between data vendors — state them when you report a number:
+
+- **Single-quarter ROE / ROA are not annualised**; the denominator is the average of the
+  previous and the current quarter-end balance. `roe_ttm` / `roa_ttm` (TTM net income ÷ the
+  average of the balance four quarters back and now) are the annual figures. Net income is
+  total net income (`IncomeAfterTaxes`), equity is total equity.
+- **Turnover**: `_q` = the quarter's flow ÷ average of previous and current quarter-end balance
+  (not annualised); `_ttm` = four-quarter flow ÷ average of the balance four quarters back and
+  now. Receivables include related-party receivables.
+- **Growth** = (now − base) ÷ |base| × 100; a base of 0 → NaN. `_ttm` growth compares TTM with
+  the TTM a year (`*_yoy_ttm`) or a quarter (`revenue_qoq_ttm`) earlier.
+- **Per-share columns** use shares = parent-company net income ÷ EPS (the filing's own weighted
+  share count, right for any par value), taken from the quarter with the largest |EPS| of the
+  last four; all four under 0.1 → NaN.
+- **Interest coverage** = (pre-tax income + interest) ÷ interest, interest from the cash flow
+  statement's `InterestExpense`; NaN unless interest > 0.
+- **Quick ratio** = (current assets − inventories − prepayments) ÷ current liabilities.
+- **Free cash flow** = operating cash flow − |capex| (`PropertyAndPlantAndEquipment`),
+  single-quarter values (the cash flow statement itself is year-to-date).
+- **ROE** is NaN when average equity ≤ 0, `equity_multiplier` when period-end equity ≤ 0,
+  `cfo_to_net_income` when net income ≤ 0.
+
+**NaN, never 0.** A missing line item or a zero denominator is NaN — rank with `dropna()`, do
+not `fillna(0)`. Financial-sector issuers lack many lines, so whole columns are NaN for them:
+`gross_margin`, `operating_margin`, `receivable_turnover`, `inventory_turnover` for every
+financial issuer checked; financial holdings also `current_ratio` / `quick_ratio` /
+`operating_income_yoy`; banks, securities firms and insurers file no `Revenue`, so every
+revenue-based column (margins, `opex_ratio`, `revenue_*`, `asset_turnover`) is NaN too. There is
+no sector switch — it follows each filing, so test for NaN instead of assuming a list. `roe`,
+`roa`, `eps`, `debt_ratio`, `equity_multiplier` are the columns that work across sectors.
+
+**No statements:** an ETF or any code without financial statements raises
+`requests.HTTPError` (404) from `fetch_twstock_ratios` and is simply absent from the
+`fetch_twstock_ratios_batch` result — tell the user the code has no financial statements.
+
+**Not here:** PER / PBR / dividend yield → `fetch_twstock_per_batch`; monthly-revenue YoY / MoM
+→ `fetch_twstock_monthly_revenue_batch`.
+
+**Lookahead:** a row is stamped with the quarter end but is public only from the dates in
+*Lookahead Bias — 財報可用日期* below. Attach it with `align_feed(df, ratios_wide,
+'twstock_ratios', INTERVAL, bar_tz='Asia/Taipei')` (`'twstock_financials_finance'` for
+financial-sector issuers) — never join on the date. The store keeps the latest version of each
+quarter: a restated filing replaces the earlier numbers.
 
 ---
 
@@ -531,6 +881,39 @@ call; an empty list raises `ValueError` (pass `None` for every item).
 
 資產負債表 key types：`TotalAssets`、`Equity`
 
+### Cash-flow statement (現金流量表)
+
+Ready-made free cash flow per quarter / TTM is in `fetch_twstock_ratios` (`fcf_*`, Financial
+ratios above) — use that first. The raw statement, one stock at a time (no `*_batch` variant):
+
+```python
+from lib.data import fetch_twstock_cashflow
+
+cf  = fetch_twstock_cashflow('2330', hdrs)      # long format: index = quarter end, type / value / origin_name
+ytd = cf.pivot_table(index='date', columns='type', values='value', aggfunc='last')
+cfo = ytd['CashFlowsFromOperatingActivities']
+prev = cfo.reindex(cfo.index - pd.offsets.QuarterEnd(1)).values   # the row three months earlier, NaN if missing
+cfo_q = cfo.where(cfo.index.month == 3, cfo - prev)                # YTD → single quarter (Q1 as is)
+```
+
+API: `GET /studio/market/twstock/cashflow/<stock_id>`; history from 2013; values in **TWD (元, full
+amount, not thousands)** — the same numbers `fcf_*` is computed from; cache refreshed when a
+filing falls due (attach with `align_feed` source `'twstock_cashflow'`, after pivoting).
+
+- **Flow items are year-to-date cumulative, as filed in Taiwan:** the `03-31` row is Q1, `06-30`
+  is Q1+Q2, `09-30` Q1–Q3, `12-31` the full year. One quarter = the row minus the same year's row
+  three months earlier (Q1 as is); a missing earlier row → NaN, never the YTD figure. The snippet
+  above does exactly that.
+- Balances (`CashBalancesBeginningOfPeriod` = start of the YEAR, `CashBalancesEndOfPeriod` =
+  quarter end) are point-in-time — never difference them.
+- Filter on `type`, not `origin_name` (the same item's label changes between years). The item
+  set varies by company and year; treat the returned `type`s as the list.
+
+Key types: `CashFlowsFromOperatingActivities` 營業活動、`CashProvidedByInvestingActivities` 投資活動、
+`CashFlowsProvidedFromFinancingActivities` 籌資活動、`PropertyAndPlantAndEquipment` 取得不動產廠房及設備
+(capex, negative)、`Depreciation` / `AmortizationExpense`、`CashBalancesIncrease`、
+`CashBalancesBeginningOfPeriod` / `CashBalancesEndOfPeriod`
+
 ---
 
 ## Lookahead Bias — 財報可用日期
@@ -542,4 +925,4 @@ call; an empty list raises `ValueError` (pass `None` for every item).
 | Q3（7–9月） | 11/14 | 11/15 起 |
 | Q4（10–12月） | 翌年 3/31 | 翌年 4/1 起 |
 
-金融控股·銀行·證券·期貨·保險 listed issuers file Q2 by **8/31** (usable 9/1; 公開發行公司財務報告及營運情形公告申報特殊適用範圍辦法 §3(3)); 保險業 monthly revenue is due the **15th** from 2026 revenue (§3(5)). Blave serves a filing from 08:00 the usable day. Attach statements / revenue with `lib.data.align_feed` (`'twstock_financials'`, `'twstock_financials_finance'`, `'twstock_monthly_revenue'`, `'twstock_monthly_revenue_insurance'`) instead of shifting dates by hand — `references/strategy-code.md` › *External data*.
+金融控股·銀行·證券·期貨·保險 listed issuers file Q2 by **8/31** (usable 9/1; 公開發行公司財務報告及營運情形公告申報特殊適用範圍辦法 §3(3)); 保險業 monthly revenue is due the **15th** from 2026 revenue (§3(5)). Blave serves a filing from 08:00 the usable day. Attach statements / revenue with `lib.data.align_feed` (`'twstock_financials'`, `'twstock_ratios'`, `'twstock_financials_finance'`, `'twstock_monthly_revenue'`, `'twstock_monthly_revenue_insurance'`) instead of shifting dates by hand — `references/strategy-code.md` › *External data*.

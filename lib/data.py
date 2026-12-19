@@ -9,6 +9,7 @@ import hashlib
 import json
 import shutil
 import numbers
+import random
 import time
 import threading
 import logging
@@ -20,6 +21,11 @@ import pyarrow.parquet as pq
 from datetime import datetime, timedelta, timezone, date as _date
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
+try:
+    from lib import winreplace as _winreplace
+except ImportError:  # half-updated workspace (lib/winreplace.py not landed): plain replace, no retry
+    import types
+    _winreplace = types.SimpleNamespace(REPLACE_RETRY_DELAYS=(), atomic_replace=os.replace)
 try:
     from lib.progress import Progress
 except ImportError:  # half-updated workspace (lib/progress.py not copied yet) — fail open, no progress lines
@@ -72,7 +78,7 @@ class DataAccessError(RuntimeError):
 
 def _check_data_access(headers=None):
     """Desktop shell sets BLAVE_DATA_ACCESS=0 when it withheld the Blave key this turn
-    (no balance for the hourly fee / not signed in). Failing here, before any request,
+    (not signed in / no plan that includes data / hourly fee not covered). Failing here, before any request,
     is what stops the agent from hunting for credentials after a low-level error —
     a KeyError or 403 reads as a bug to fix, this reads as a fact. Unset or 1: no-op, except
     that a scheduled desktop run with no key in `headers` fails the same way (_check_desktop_key)."""
@@ -82,8 +88,8 @@ def _check_data_access(headers=None):
         _check_desktop_key(headers)
 
 
-_NO_ACCESS_MSG = ('Blave data is not reachable on this desktop this turn (no balance for the '
-                  'hourly fee / not signed in); stop here, do not look for credentials in .env, '
+_NO_ACCESS_MSG = ('Blave data is not reachable on this desktop this turn (not signed in, no plan '
+                  'that includes data, or the hourly fee not covered); stop here, do not look for credentials in .env, '
                   'the environment or elsewhere, and answer the user with what public klines allow.')
 
 
@@ -105,7 +111,7 @@ def _check_desktop_key(headers):
 
 def _desktop_denied(r):
     """Scheduled run on the desktop: the key in `.env` stopped working since the shell last
-    synced it (hour fee not chargeable ERR007, key revoked ERR005, 401). Same meaning as an
+    synced it (no data access ERR007, key revoked ERR005, 401). Same meaning as an
     empty key. A chat turn keeps the raw 403 — its body carries what the user must be told."""
     if not _daemon_on_desktop():
         return
@@ -113,8 +119,39 @@ def _desktop_denied(r):
         raise DataAccessError(_NO_ACCESS_MSG)
 
 
-def _retry_get(url, max_retries=6, **kwargs):
-    """GET with exponential backoff on transient failures (2, 4, 8, 16, 32, 64 s).
+_NO_KEY_HEADERS_MSG = (
+    "Blave answered 422 ERR001: this request carried no api-key / secret-key headers, so it was "
+    "read as a sign-in that is not there. Pass headers built as AGENTS.md › Blave API Headers says: "
+    "load_dotenv(), then {'api-key': os.environ['blave_api_key'], 'secret-key': "
+    "os.environ['blave_secret_key']}. If .env holds no Blave key, this turn has no Blave data: stop "
+    "here, do not look for credentials anywhere else.")
+
+
+def _no_key_headers(r):
+    """A Blave route that also takes a sign-in (token_or_api_plan_required) answers a request
+    without both key headers 422 ERR001 "Token is invalid or expired." — say what is missing.
+    Both keys sent and still 422 ERR001: not that case — the raw HTTPError stays visible."""
+    if r.status_code != 422 or 'ERR001' not in r.text:
+        return
+    sent = getattr(getattr(r, 'request', None), 'headers', None) or {}
+    if sent.get('api-key') and sent.get('secret-key'):
+        return
+    raise DataAccessError(_NO_KEY_HEADERS_MSG)
+
+
+def _note_clock(r, t0, t1):
+    """The api's Date header against this machine's clock (lib/tw_clock: a clock minutes off
+    holds Taiwan futures entries). A workspace without the module skips it."""
+    try:
+        from lib import tw_clock
+    except ImportError:
+        return
+    tw_clock.note_reply(r, t0, t1)
+
+
+def _retry_get(url, max_retries=6, _method='get', _body_on_5xx=False, **kwargs):
+    """GET with exponential backoff on transient failures: 2, 4, 8, 16, 32 s between the
+    six tries (~1 min of waiting); after the last try it raises at once.
 
     Retries 429 (Blave per-IP rate limit, 500/5min), 5xx (incl. 503, which the
     API returns when upstream FinMind itself rate-limits), and connection/read
@@ -126,13 +163,20 @@ def _retry_get(url, max_retries=6, **kwargs):
 
     A non-retried 4xx raises requests.HTTPError with the response body appended
     (truncated to 200 chars) — the 4xx bodies carry the only explanation there is.
+
+    _method='post' is for read-only Blave endpoints (the screener), where a retried body is harmless.
+    _body_on_5xx: the last 429/5xx also carries the body (the screener and sector endpoints put
+    the reason there, e.g. themes_unavailable).
     """
-    blave = url.startswith(BASE)   # BingX klines share this helper and stay public
+    blave = url.startswith(BASE)   # BingX / OKX klines share this helper and stay public
     if blave:
         _check_data_access(kwargs.get('headers') or {})
     for attempt in range(max_retries):
         try:
-            r = requests.get(url, **kwargs)
+            t0 = time.time()
+            r = getattr(requests, _method)(url, **kwargs)
+            if blave:
+                _note_clock(r, t0, time.time())
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
             if attempt == max_retries - 1:
                 raise
@@ -143,6 +187,7 @@ def _retry_get(url, max_retries=6, **kwargs):
         if r.status_code != 429 and r.status_code < 500:
             if blave:
                 _desktop_denied(r)
+                _no_key_headers(r)
             try:
                 r.raise_for_status()
             except requests.HTTPError as exc:
@@ -153,9 +198,16 @@ def _retry_get(url, max_retries=6, **kwargs):
                 # .response as before so the callers switching on status still work.
                 raise requests.HTTPError(f'{exc} — {r.text[:200]}', response=r) from exc
             return r
+        if attempt == max_retries - 1:
+            break   # no retry left: sleeping first would only delay the raise
         wait = 2 ** (attempt + 1)
         print(f"  {r.status_code} transient — retrying in {wait}s ({url.split('/')[-2]}/{url.split('/')[-1]})")
         time.sleep(wait)
+    if _body_on_5xx:
+        try:
+            r.raise_for_status()
+        except requests.HTTPError as exc:
+            raise requests.HTTPError(f'{exc} — {r.text[:200]}', response=r) from exc
     r.raise_for_status()
     return r
 
@@ -170,6 +222,12 @@ def _next_month(ym):
     """'2022-01' → '2022-02', '2022-12' → '2023-01'"""
     y, m = int(ym[:4]), int(ym[5:7])
     return f'{y+1}-01' if m == 12 else f'{y}-{m+1:02d}'
+
+
+def _ymd(value):
+    """A date, datetime or Timestamp → 'YYYY-MM-DD'; anything else (str, None) unchanged —
+    the cache helpers slice start / end as strings."""
+    return value.strftime('%Y-%m-%d') if hasattr(value, 'strftime') else value
 
 
 def _iter_months(start_str, end_str):
@@ -225,6 +283,78 @@ def _written_before_month_end(path, ym):
         return True
 
 
+# Blave's Taiwan series can lag the exchanges: the read that completes a month can run before
+# the api has that month's last days, and the file then looks complete for good. So such a month
+# only counts as final once it has been read this long after it ended. A lag beyond this bound
+# still freezes a hole. Taiwan's exchange-direct monthly caches publish same-day and are not listed.
+_SETTLE_DAYS = 7
+_SETTLE_PREFIXES = ('twstock_minute_', 'twfutures3_', 'twfutures_bav')
+# A month stays open, by this footer, from the first write of this rule until a read has
+# settled it. A file without it is final and this rule never asks about it: filling a hole in the
+# past changes what a live strategy recomputes from it, and that is a real order no signal asked
+# for. So this rule only fixes months that end from now on. The older paths that can still touch
+# such a file are listed in references/cache.md.
+_OPEN_META = {b'blave_month_open': b'1'}
+# Same rule for crypto, on a shorter clock. The tick at 00:00:05 is the worst moment to complete a
+# month: finalized alpha needs a 5m base that lands up to 15 min late, plus 5 min of api cache, and
+# a kline can still be forming. Every read inside the grace asks again, so a live tick gets last
+# month's closing bar as soon as it exists. db_* (CME via its own vendor) has not been looked at.
+_CRYPTO_GRACE = timedelta(minutes=30)
+_CRYPTO_SETTLE_PREFIXES = (
+    'kline3', 'bingx_kline', 'okx_kline', 'hyperliquid_kline', 'oi_history', 'holder_concentration', 'funding_rate',
+    'taker_intensity',
+    'whale_hunter', 'unusual_movement', 'squeeze_momentum', 'liquidation', 'market_direction',
+    'capital_shortage', 'market_sentiment', 'blave_top_trader', 'supertrend')
+_EMPTY_READ_RETRY = timedelta(days=1)   # an answer that does not reach the month's end is doubted this long
+
+
+def _settle_delay(prefix):
+    """How long after a month ends a read of it is final; None = this series is not tracked."""
+    if prefix.startswith(_SETTLE_PREFIXES):
+        return timedelta(days=_SETTLE_DAYS)
+    return _CRYPTO_GRACE if prefix.startswith(_CRYPTO_SETTLE_PREFIXES) else None
+
+
+def _settled_by(ym, now, delay):
+    return now >= _month_end_utc(ym) + delay
+
+
+def _tail_short(idx, ym):
+    idx = pd.DatetimeIndex(idx)
+    if len(idx) < 2:
+        return True
+    return idx[-1] + pd.Series(idx).diff().median() * 1.5 < _month_end_utc(ym)
+
+
+def _month_final(idx, ym, now, delay):
+    """May a read at `now` that left the month with index `idx` flag it? An api still behind
+    past the grace leaves the tail short: not final yet, though a series that really ended
+    (a delisting) must stop asking, so the doubt runs out after _EMPTY_READ_RETRY."""
+    if not delay or not _settled_by(ym, now, delay):
+        return False
+    return delay != _CRYPTO_GRACE or _settled_by(ym, now, delay + _EMPTY_READ_RETRY) or not _tail_short(idx, ym)
+
+
+def _month_open(path):
+    try:
+        return bool((_read_schema(path).metadata or {}).get(b'blave_month_open'))
+    except Exception:
+        return False
+
+
+def _reread_from(path, ym, delay):
+    """The day to re-read past month `path` from just to settle it, None when it needs none:
+    its last bar's day, so a tick pays for the closing bars and not for a month. Inside the grace
+    a crypto month is asked on every read; a Taiwan month waits for its mark. Only the tail is
+    ever asked: a head or inside gap may be older than this rule, and that stays as it is."""
+    if delay is None or not _month_open(path):
+        return None
+    if delay != _CRYPTO_GRACE and not _settled_by(ym, datetime.utcnow(), delay):
+        return None
+    idx = _normalise_index(_read_parquet(path, columns=[])).index
+    return idx[-1].strftime('%Y-%m-%d') if len(idx) else f'{ym}-01'
+
+
 _HEAD_VERIFIED_META = {b'blave_head_verified': b'1'}
 _HEAD_TOLERANCE = timedelta(hours=1)
 
@@ -243,10 +373,10 @@ def _head_short_unverified(path, ym):
     Footer-only schema read first (cheap), index read only when unflagged.
     """
     try:
-        schema = pq.read_schema(path)
+        schema = _read_schema(path)
         if not schema.names or (schema.metadata or {}).get(b'blave_head_verified'):
             return False                  # empty marker, or already verified
-        idx = pd.to_datetime(pd.read_parquet(path, columns=[]).index)
+        idx = pd.to_datetime(_read_parquet(path, columns=[]).index)
         if getattr(idx, 'tz', None) is not None:
             idx = idx.tz_convert('UTC').tz_localize(None)
         month_start = datetime(int(ym[:4]), int(ym[5:7]), 1)
@@ -279,7 +409,7 @@ def _stale_incomplete_month(path, ttl_hours, ym, edge_days=15):
     try:
         if time.time() - path.stat().st_mtime <= ttl_hours * 3600:
             return False
-        idx = pd.read_parquet(path, columns=[]).index   # index only, no data pages
+        idx = _read_parquet(path, columns=[]).index   # index only, no data pages
         if len(idx) == 0:
             return True
         month_start = datetime(int(ym[:4]), int(ym[5:7]), 1)
@@ -308,6 +438,39 @@ def _tmp_path(path):
     return path.with_name(f'{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
 
 
+def _retry_read(read, *args, **kwargs):
+    """Cache-file read that waits out the same Windows window from the reader's side: opening the
+    month while a writer's os.replace swaps it (or Defender scans it) raises PermissionError
+    (Errno 13). Uncaught it failed fetch_data and parked a 1m strategy for RETRY_BACKOFF_SECONDS.
+    Same delays as the writer side (lib/winreplace); none on POSIX."""
+    for delay in _winreplace.REPLACE_RETRY_DELAYS:
+        try:
+            return read(*args, **kwargs)
+        except PermissionError:
+            time.sleep(delay)
+    return read(*args, **kwargs)
+
+
+def _read_parquet(*args, **kwargs):
+    return _retry_read(pd.read_parquet, *args, **kwargs)
+
+
+def _read_schema(path):
+    return _retry_read(pq.read_schema, path)
+
+
+def _read_table(*args, **kwargs):
+    return _retry_read(pq.read_table, *args, **kwargs)
+
+
+def _read_text(path, **kwargs):
+    return _retry_read(Path.read_text, path, **kwargs)
+
+
+def _read_bytes(path):
+    return _retry_read(Path.read_bytes, path)
+
+
 def _atomic_to_parquet(df, path, footer_meta=None):
     """Write `df` to `path` via same-directory tmp file + os.replace.
     `footer_meta` (bytes→bytes) is merged into the parquet schema metadata.
@@ -324,13 +487,13 @@ def _atomic_to_parquet(df, path, footer_meta=None):
             pq.write_table(table, tmp)
         else:
             df.to_parquet(tmp)
-        os.replace(tmp, path)
+        _winreplace.atomic_replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 
 
 def _extend_cache_monthly(prefix, params, fetch_raw_fn, start, end,
-                          empty_marker_ttl_hours=None, month_by_month=False):
+                          empty_marker_ttl_hours=None, month_by_month=False, present_fresh_after=None):
     """Monthly-partitioned cache.
 
     Past months (before current month) are stored immutably — fetched once, never re-fetched,
@@ -354,12 +517,17 @@ def _extend_cache_monthly(prefix, params, fetch_raw_fn, start, end,
     request per month (TWSE STOCK_DAY: 3 s each, ~7 min for ten years), so a run
     cut short keeps the months it already has and the next run resumes there.
 
+    present_fresh_after (opt-in, naive UTC datetime): a current-month file written at or
+    after it is served as is, no delta fetch — for a source that publishes once a day at a
+    known time (the exchanges' 17:35 final), so a warm call does not re-ask every stock-month.
+
     Directory: cache/{prefix}_{params}/
     Files:     YYYY-MM.parquet  (one per month)
 
     Daily-frequency prefixes listed in _SINGLE_FILE_PREFIXES are routed to the
     one-file-per-id layout (_extend_cache_single) — same contract, same return.
     """
+    start, end = _ymd(start), _ymd(end)
     if prefix in _SINGLE_FILE_PREFIXES:
         if empty_marker_ttl_hours is not None:
             raise ValueError(f'{prefix}: empty_marker_ttl_hours is monthly-layout only')
@@ -392,6 +560,8 @@ def _extend_cache_monthly(prefix, params, fetch_raw_fn, start, end,
     except Exception:
         head_check = False
     footer_meta = _HEAD_VERIFIED_META if head_check else None
+    delay = _settle_delay(prefix)
+    rereads = {}      # months read only to settle them (the cache already served these) → from day
 
     def _needs_fetch(ym):
         path = cache_dir / f'{ym}.parquet'
@@ -399,15 +569,33 @@ def _extend_cache_monthly(prefix, params, fetch_raw_fn, start, end,
             return True
         if _written_before_month_end(path, ym):
             return True   # cached mid-month, tail may be missing — complete it once
+        reread = _reread_from(path, ym, delay)
+        if reread:
+            rereads[ym] = reread
+            return True
         if head_check and _head_short_unverified(path, ym):
             return True   # cached from a clamped start, head may be missing — complete it once
         return (empty_marker_ttl_hours is not None
                 and _stale_incomplete_month(path, empty_marker_ttl_hours, ym))
     missing = [ym for ym in past_months if _needs_fetch(ym)]
-    for span in ([[ym] for ym in missing] if month_by_month else _contiguous_spans(missing)):
-        span_start = f'{span[0]}-01'
+    tails = [ym for ym in missing if rereads.get(ym, f'{ym}-01') != f'{ym}-01']
+    whole = [ym for ym in missing if ym not in tails]
+    for span in [[ym] for ym in tails] + ([[ym] for ym in whole] if month_by_month else _contiguous_spans(whole)):
+        span_start = rereads[span[0]] if span[0] in tails else f'{span[0]}-01'
         span_end   = f'{_next_month(span[-1])}-01'   # exclusive upper bound
-        df = fetch_raw_fn(span_start, span_end)
+        only_rereads = all(ym in rereads for ym in span)
+        try:
+            df = fetch_raw_fn(span_start, span_end)
+        except _NeedsBatchRange:
+            if not only_rereads:
+                raise
+            continue                      # older than this batch's window: it keeps what it has
+        except Exception as e:
+            if not only_rereads:
+                raise
+            print(f"  ⚠️  {prefix} {span[0]}..{span[-1]}: re-read failed ({type(e).__name__}: {str(e)[:100]}) "
+                  f"— using the cache, asking again next call")
+            continue
         if not df.empty:
             df = _normalise_index(df)
             df = df[~df.index.duplicated(keep='last')].sort_index()
@@ -417,15 +605,28 @@ def _extend_cache_monthly(prefix, params, fetch_raw_fn, start, end,
         for ym in span:
             grp  = by_month.get(ym)
             path = cache_dir / f'{ym}.parquet'
-            if path.exists():
+            existed = path.exists()
+            was_open = existed and _month_open(path)
+            if existed:
                 try:
-                    existing = _normalise_index(pd.read_parquet(path))
+                    existing = _normalise_index(_read_parquet(path))
                 except Exception:
                     existing = pd.DataFrame()
                 if not existing.empty:
+                    if grp is None and ym in rereads and not _settled_by(ym, now, delay + _EMPTY_READ_RETRY):
+                        continue          # nothing came back: not evidence the month is final
                     grp = existing if grp is None else pd.concat([existing, grp])
                     grp = grp[~grp.index.duplicated(keep='last')].sort_index()
-            _atomic_to_parquet(grp if grp is not None else pd.DataFrame(), path, footer_meta)
+            grp = grp if grp is not None else pd.DataFrame()
+            final = _month_final(grp.index, ym, now, delay) if len(grp) else bool(delay and _settled_by(ym, now, delay))
+            stays_open = delay and not final and (was_open or not existed or not _settled_by(ym, now, delay))
+            month_meta = {**(footer_meta or {}), **(_OPEN_META if stays_open else {})}
+            try:
+                _atomic_to_parquet(grp, path, month_meta)
+            except Exception as e:
+                if ym not in rereads:
+                    raise
+                print(f"  ⚠️  {prefix} {ym}: could not save the re-read ({type(e).__name__}) — asking again next call")
 
     # One batched read for all past months instead of one read_parquet call per month
     # file — with hundreds of ids x ~140 month files each, the per-file open/parse
@@ -440,7 +641,7 @@ def _extend_cache_monthly(prefix, params, fetch_raw_fn, start, end,
     non_empty, names0, uniform = [], None, True
     for ym in past_months:
         path = cache_dir / f'{ym}.parquet'
-        names = pq.read_schema(path).names
+        names = _read_schema(path).names
         if not names:
             continue                      # empty-month marker
         if names0 is None:
@@ -450,30 +651,37 @@ def _extend_cache_monthly(prefix, params, fetch_raw_fn, start, end,
         non_empty.append(path)
     if non_empty and uniform:
         try:
-            cached = pd.read_parquet(non_empty)
+            cached = _read_parquet(non_empty)
             if not cached.empty:
                 frames.append(cached)
         except Exception:                 # e.g. same names, clashing dtypes
             uniform = False
     if non_empty and not uniform:
         for path in non_empty:
-            cached = pd.read_parquet(path)
+            cached = _read_parquet(path)
             if not cached.empty:
                 frames.append(cached)
 
     # ── Current month (and any future month in range) — delta update ──────────
+    present_meta = _OPEN_META if delay else None
     for ym in present_months:
         path     = cache_dir / f'{ym}.parquet'
         ym_start = f'{ym}-01'
+        if path.exists() and present_fresh_after is not None and \
+                datetime.utcfromtimestamp(path.stat().st_mtime) >= present_fresh_after:
+            cached = _read_parquet(path)
+            if not cached.empty:
+                frames.append(_normalise_index(cached))
+            continue
         if path.exists():
-            cached = _normalise_index(pd.read_parquet(path))
+            cached = _normalise_index(_read_parquet(path))
             last_ts = cached.index[-1].strftime('%Y-%m-%d')
             delta = fetch_raw_fn(last_ts, tomorrow)
             if not delta.empty:
                 delta  = _normalise_index(delta)
                 merged = pd.concat([cached, delta])
                 merged = merged[~merged.index.duplicated(keep='last')].sort_index()
-                _atomic_to_parquet(merged, path)
+                _atomic_to_parquet(merged, path, present_meta)
                 frames.append(merged)
             else:
                 frames.append(cached)
@@ -483,7 +691,7 @@ def _extend_cache_monthly(prefix, params, fetch_raw_fn, start, end,
                 continue
             df = _normalise_index(df)
             df = df[~df.index.duplicated(keep='last')].sort_index()
-            _atomic_to_parquet(df, path)
+            _atomic_to_parquet(df, path, present_meta)
             frames.append(df)
 
     if not frames:
@@ -498,21 +706,33 @@ def _extend_cache_monthly(prefix, params, fetch_raw_fn, start, end,
     return result[(result.index >= start_ts) & (result.index < end_ts)]
 
 
-def _save_monthly(prefix, params, df):
+def _save_monthly(prefix, params, df, requested=None):
     """Split df by month and save each month's slice to its own parquet file.
     Used by batch fetchers to populate the monthly cache after a bulk API call.
+    `requested` (start, end timestamps): the fetch was widened to whole months for the months
+    it creates; a final month already on disk takes only what the caller asked for.
     """
     cache_dir = _monthly_cache_dir(prefix, params)
     cache_dir.mkdir(parents=True, exist_ok=True)
     df = _normalise_index(df)
     df = df[~df.index.duplicated(keep='last')].sort_index()
+    now, delay = datetime.utcnow(), _settle_delay(prefix)
     for ym, grp in df.groupby(df.index.strftime('%Y-%m')):
         path = cache_dir / f'{ym}.parquet'
-        if path.exists():
-            existing = _normalise_index(pd.read_parquet(path))
+        existed = path.exists()
+        open_month = existed and _month_open(path)
+        if existed:
+            final_file = not open_month and (not delay or _settled_by(ym, now, delay))
+            if final_file and requested:
+                grp = grp[(grp.index >= requested[0]) & (grp.index < requested[1])]
+                if grp.empty:
+                    continue
+            existing = _normalise_index(_read_parquet(path))
             grp = pd.concat([existing, grp])
             grp = grp[~grp.index.duplicated(keep='last')].sort_index()
-        grp.to_parquet(path, compression='snappy')
+        stays_open = delay and not _month_final(grp.index, ym, now, delay) and \
+            (open_month or not existed or not _settled_by(ym, now, delay))
+        _atomic_to_parquet(grp, path, _OPEN_META if stays_open else None)
 
 
 # ── Single-file cache layout (daily datasets) ─────────────────────────────────
@@ -530,21 +750,28 @@ def _save_monthly(prefix, params, df):
 # range — fetch spans always fill the whole requested range, empty months
 # included, so no empty-month markers are needed) and when the tail was last
 # fetched (a month is complete iff it was fetched after it ended; the current
-# month is delta-updated on every call, exactly as before). Meta lives INSIDE
+# month is delta-updated on every call, exactly as before), plus `settled`: the
+# last month read _SETTLE_DAYS or more after it ended. Meta lives INSIDE
 # the parquet (schema metadata key b'blave_cache_meta'), so frame and coverage
 # are always written together in one atomic replace — no sidecar that could
 # describe somebody else's frame under concurrent writers.
 #
 # File: cache/{prefix}_{params}.parquet   all rows, tz-naive UTC index, sorted;
 #       footer meta {"from": "YYYY-MM", "to": "YYYY-MM",
-#                    "tail_fetched_at": "YYYY-MM-DDTHH:MM:SS"}
+#                    "tail_fetched_at": "YYYY-MM-DDTHH:MM:SS", "settled": "YYYY-MM"}
 # An existing monthly directory for the same (prefix, params) is consolidated
 # into the single file on first touch and removed — machines already in the
 # field migrate lazily, no manual step.
+# twstock_price3: the Blave 後復權 series. The api changed past values twice in 2026-10
+# (stock-only dividends + ETF duplicate rows, then splits / 減資 / 面額變更 from the exchange
+# event tables), and the single-file layout never re-fetches the past — under an old key a fixed
+# tail would land on an under-adjusted history with a fake gap at the seam, so the old
+# `twstock_price_<id>` / `twstock_price2_<id>` files are left unread.
 _SINGLE_FILE_PREFIXES = frozenset({
-    'twstock_price', 'twstock_price_nonadj', 'twstock_inst', 'twstock_shareholding',
-    'twstock_per', 'twstock_foreign_sh',
+    'twstock_price3', 'twstock_price_nonadj', 'twstock_inst', 'twstock_margin',
+    'twstock_shareholding', 'twstock_per', 'twstock_foreign_sh', 'twstock_mv',
     'twmarket_index', 'twmarket_turnover', 'twmarket_institutional', 'twmarket_margin',
+    'twmarket_margin_maint',
     'twfutures_institutional',
 })
 _META_TS_FMT = '%Y-%m-%dT%H:%M:%S'
@@ -568,7 +795,7 @@ def _write_single(prefix, params, df, meta):
     tmp = _tmp_path(path)
     try:
         pq.write_table(table, tmp)
-        os.replace(tmp, path)
+        _winreplace.atomic_replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -577,7 +804,7 @@ def _read_single_meta(prefix, params):
     """Footer-only read of the coverage meta (no data pages). None if absent/unreadable."""
     path = _single_path(prefix, params)
     try:
-        raw = (pq.read_schema(path).metadata or {}).get(_META_KEY)
+        raw = (_read_schema(path).metadata or {}).get(_META_KEY)
         meta = json.loads(raw) if raw else None
         if meta and all(k in meta for k in ('from', 'to', 'tail_fetched_at')):
             return meta
@@ -598,7 +825,7 @@ def _read_monthly_dir_all(cache_dir):
         if not (len(ym) == 7 and ym[4] == '-'):
             continue                      # not a month file (e.g. a stray tmp)
         try:
-            names = pq.read_schema(path).names
+            names = _read_schema(path).names
         except Exception:
             bad.append(ym)
             continue
@@ -615,14 +842,14 @@ def _read_monthly_dir_all(cache_dir):
     df = None
     if uniform:
         try:
-            df = pd.read_parquet(paths)
+            df = _read_parquet(paths)
         except Exception:
             df = None
     if df is None:
         frames = []
         for p in paths:
             try:
-                f = pd.read_parquet(p)
+                f = _read_parquet(p)
             except Exception:
                 bad.append(p.stem); ok.remove(p.stem)
                 continue
@@ -676,6 +903,28 @@ def _migrate_monthly_to_single(prefix, params):
     return (_normalise_index(df) if not df.empty else df), meta
 
 
+_LEFTOVERS, _LEFTOVERS_LOCK = {}, threading.Lock()
+
+
+def _migrating_leftovers(stale):
+    """`<stale>.migrating.<pid>` dirs a killed migration left behind. The cache dir is listed
+    once per process, not once per id: a glob per id made a warm 2,000-stock read O(n²) —
+    16k directory entries scanned 4,000 times, five of the six minutes of a full-market tick."""
+    parent = stale.parent
+    with _LEFTOVERS_LOCK:
+        found = _LEFTOVERS.get(parent)
+        if found is None:
+            found = {}
+            try:
+                for entry in os.scandir(parent):
+                    if '.migrating.' in entry.name:
+                        found.setdefault(entry.name.split('.migrating.')[0], []).append(Path(entry.path))
+            except OSError:
+                pass
+            _LEFTOVERS[parent] = found
+    return found.get(stale.name, [])
+
+
 def _read_single(prefix, params):
     """→ (frame, meta) or (None, None) when nothing is cached. Migrates a
     monthly directory on first touch."""
@@ -684,14 +933,14 @@ def _read_single(prefix, params):
         meta = _read_single_meta(prefix, params)
         if meta is not None:
             try:
-                df = pd.read_parquet(path)
+                df = _read_parquet(path)
             except Exception:
                 df = None                 # unreadable: fall through, treat as uncached
             if df is not None:
                 # A monthly dir (rename lost a race / an earlier cold write beat the
                 # migration) or an orphan .migrating.* would otherwise sit forever.
                 stale = _monthly_cache_dir(prefix, params)
-                for d in [stale] + list(stale.parent.glob(f'{stale.name}.migrating.*')):
+                for d in [stale] + _migrating_leftovers(stale):
                     if d.is_dir():
                         shutil.rmtree(d, ignore_errors=True)
                 return (_normalise_index(df) if not df.empty else df), meta
@@ -718,6 +967,23 @@ def _tail_needs_completion(meta, ym):
     return fetched < _month_end_utc(ym)
 
 
+def _seam_from(meta, current_ym):
+    """First day still to re-read because the months after meta['settled'] have ended (or are
+    ending) unsettled — None when no finished month in coverage is waiting. This, not the tail
+    delta, is what picks up last month's days the api had not published at the rollover. A file
+    from before `settled` has nothing waiting: see _OPEN_META for why old holes stay."""
+    if 'settled' not in meta:
+        return None
+    first = max(f"{_next_month(meta['settled'])}-01", f"{meta['from']}-01")
+    return first if first < min(f"{_next_month(meta['to'])}-01", f'{current_ym}-01') else None
+
+
+def _settled_month(now, read_until):
+    """The last month settled by a read at `now` that reached `read_until` (exclusive)."""
+    settled = ((now - timedelta(days=_SETTLE_DAYS)).replace(day=1) - timedelta(days=1)).strftime('%Y-%m')
+    return min(settled, (datetime.strptime(read_until, '%Y-%m-%d') - timedelta(days=1)).strftime('%Y-%m'))
+
+
 def _merge_frames(a, b):
     parts = [x for x in (a, b) if x is not None and not x.empty]
     if not parts:
@@ -736,6 +1002,8 @@ def _extend_cache_single(prefix, params, fetch_raw_fn, start, end):
                          last covered month is the current one or was fetched
                          before it ended; or [next_month(to)-01, upper) when
                          the request reaches past a complete `to`
+      - seam:            the window above reaches back to _seam_from while a
+                         finished month is unsettled (the first week of a month)
     upper = tomorrow when the request touches the current month, else the first
     day after the requested end month. Returns rows in [start, end]."""
     now        = datetime.utcnow()
@@ -772,7 +1040,8 @@ def _extend_cache_single(prefix, params, fetch_raw_fn, start, end):
     if df is None:
         fetched = fetch_raw_fn(f'{req_from}-01', upper)
         df = _merge_frames(fetched, None)
-        meta = {'from': req_from, 'to': cap_to, 'tail_fetched_at': stamp}
+        meta = {'from': req_from, 'to': cap_to, 'tail_fetched_at': stamp,
+                'settled': _settled_month(now, upper)}
         # Merge rather than write: a concurrent migration may have landed a
         # wider file between our read and now (we'd be the rename-race loser).
         _merge_single(prefix, params, df, meta)
@@ -788,19 +1057,27 @@ def _extend_cache_single(prefix, params, fetch_raw_fn, start, end):
             df = _merge_frames(early, df)
             meta['from'] = req_from
             changed = True
-        delta_start = None
-        if meta['to'] >= current_ym or _tail_needs_completion(meta, meta['to']):
-            floor = f"{meta['to']}-01"
-            if not df.empty:
-                floor = max(floor, df.index[-1].strftime('%Y-%m-%d'))
-            delta_start = floor
-        elif req_to > meta['to']:
-            delta_start = f"{_next_month(meta['to'])}-01"
-        if delta_start is not None and delta_start < upper:
-            delta = fetch_raw_fn(delta_start, upper)
-            df = _merge_frames(df, delta)
-            meta['to'] = max(meta['to'], cap_to)
-            meta['tail_fetched_at'] = stamp
+        delta_start, seam = None, None
+        if not _tail_fresh(meta, _fresh_since(), cap_to):   # else: fetched moments ago by the same tick
+            seam = _seam_from(meta, current_ym)
+            if seam and not df.empty:     # the month's closing days only, as in the monthly layout: a
+                tail = df.index[df.index < _month_end_utc(seam[:7])]   # whole-month read rewrites what a live strategy recomputes from
+                seam = max(seam, tail[-1].strftime('%Y-%m-%d')) if len(tail) else seam
+            if meta['to'] >= current_ym or _tail_needs_completion(meta, meta['to']):
+                floor = f"{meta['to']}-01"
+                if not df.empty:
+                    floor = max(floor, df.index[-1].strftime('%Y-%m-%d'))
+                delta_start = floor
+            elif req_to > meta['to']:
+                delta_start = f"{_next_month(meta['to'])}-01"
+        read_from = min(filter(None, (delta_start, seam)), default=None)
+        if read_from is not None and read_from < upper:
+            df = _merge_frames(df, fetch_raw_fn(read_from, upper))
+            if delta_start is not None and delta_start < upper:
+                meta['to'] = max(meta['to'], cap_to)
+                meta['tail_fetched_at'] = stamp
+            before_this_month = (now.replace(day=1) - timedelta(days=1)).strftime('%Y-%m')
+            meta['settled'] = max(meta.get('settled', before_this_month), _settled_month(now, upper))
             changed = True
     if changed:
         _write_single(prefix, params, df, meta)
@@ -824,7 +1101,11 @@ def _merge_meta(old, new):
             tail = max(a['tail_fetched_at'], b['tail_fetched_at'])
         else:
             tail = b['tail_fetched_at']
-        return {'from': min(a['from'], b['from']), 'to': b['to'], 'tail_fetched_at': tail}
+        out = {'from': min(a['from'], b['from']), 'to': b['to'], 'tail_fetched_at': tail}
+        if 'settled' in a and 'settled' in b:   # absent = from before this rule: nothing is re-read
+            # a read that ends inside the old coverage says nothing about the months after it
+            out['settled'] = old['settled'] if new['to'] <= old['to'] else min(a['settled'], b['settled'])
+        return out
     return dict(b)
 
 
@@ -855,7 +1136,8 @@ def _save_single(prefix, params, df, start, end):
     end_str = end or now.strftime('%Y-%m-%d')
     reached = min(now, datetime.strptime(end_str, '%Y-%m-%d') + timedelta(days=1))
     meta = {'from': start[:7], 'to': min(end_str[:7], now.strftime('%Y-%m')),
-            'tail_fetched_at': reached.strftime(_META_TS_FMT)}
+            'tail_fetched_at': reached.strftime(_META_TS_FMT),
+            'settled': _settled_month(now, reached.strftime('%Y-%m-%d'))}
     _merge_single(prefix, params, df, meta)
 
 
@@ -922,7 +1204,7 @@ class closed_bars_only:
     The runner and wait_for_bar wrap a strategy's fetch_data in it: every 24/7 crypto
     source hands the forming bar back — Blave /kline resamples closed 1m/5m base bars into
     the requested period without dropping the partial last bucket (at 10:32 the "10:00 1h
-    bar" holds 32 minutes), Binance / BingX klines always include the open candle — and the
+    bar" holds 32 minutes), Binance / BingX / OKX klines always include the open candle — and the
     live tick reads iloc[-1], so the signal would come from a half bar the backtest never
     sees. Outside the scope nothing changes: paper fills, reports and the drift-band sigma
     read the current price / trim the forming bar themselves.
@@ -1012,13 +1294,14 @@ def _fetch_kline_raw(symbol, interval, start, end, headers, max_retries=6):
 
 def normalize_symbol(symbol):
     """Any venue/ccxt symbol form → platform canonical dashless uppercase
-    ('BTC/USDT', 'BTC-USDT', 'BTC_USDT', 'btcusdt' → 'BTCUSDT').
+    ('BTC/USDT', 'BTC-USDT', 'BTC_USDT', 'btcusdt', StockCoin's 'BTC-PERP-USDT'
+    → 'BTCUSDT').
 
     THE single normalization recipe (the get_positions() symbol contract in
     references/lib.md quotes it) — a new venue whose symbol format introduces a
     separator not covered here must extend this function, not a local copy.
     """
-    return symbol.replace('/', '').replace('-', '').replace('_', '').upper()
+    return symbol.replace('-PERP-', '-').replace('/', '').replace('-', '').replace('_', '').upper()
 
 
 def fetch_kline(symbol, interval, start, end, headers, max_retries=6):
@@ -1040,7 +1323,7 @@ def fetch_kline(symbol, interval, start, end, headers, max_retries=6):
     /kline as placeholders (O=H=L=C, Volume 0) where Binance has the real bar,
     so a cache dir fed by both sources is a mixed one.
 
-    `max_retries` is _retry_get's (default 6, ~2 min of backoff on 429/5xx):
+    `max_retries` is _retry_get's (default 6, ~1 min of backoff on 429/5xx):
     a caller inside a latency budget passes fewer (the reconciler's σ lookup).
     """
     # Venue forms like 'BTC/USDT' → Binance 'BTCUSDT'; the API 400s on
@@ -1055,6 +1338,38 @@ def fetch_kline(symbol, interval, start, end, headers, max_retries=6):
         fetch_raw, start, end,
     )
     return _drop_forming_bar(_sanity_check_ohlc(df, f'{symbol} {interval} kline'), interval)
+
+
+def price_at(df, t, interval):
+    """Close of the last bar already closed at time t — the price an event at t sees.
+
+    Bars are labelled by their open time (crypto klines: UTC, 24/7), so the bar labelled t
+    closes at t + interval and `close.asof(t)` / `.loc[t]` return a price from after the
+    event. This returns the Close of the last row with label + interval <= t, or NaN when
+    that bar is missing (no row closing in (t - interval, t]) — never an older price.
+
+    df: a frame with a `Close` column (fetch_kline / fetch_kline_batch) or a close Series,
+    sorted tz-naive UTC index. t: a timestamp; naive is read as UTC. interval: the bars'
+    interval ('1h', '15min', '1d'). Not for series labelled by date (Taiwan daily bars).
+
+    Taiwan intraday (fetch_twstock_ohlcv / fetch_twfutures_ohlcv under 1d): the index is
+    naive UTC; pass a tz-aware t (Asia/Taipei) — a naive Taipei string is read as UTC and is
+    off by 8h. Events outside the session return NaN. TAIFEX 1m bars are labelled by their
+    close minute, so there the result is one minute older than needed, never later.
+    """
+    close = df['Close'] if isinstance(df, pd.DataFrame) else df
+    if not close.index.is_monotonic_increasing:
+        raise ValueError("price_at needs a sorted index (df.sort_index())")
+    td = pd.Timedelta(interval)
+    t = pd.Timestamp(t)
+    if close.index.tz is None:
+        t = t.tz_convert('UTC').tz_localize(None) if t.tz is not None else t
+    elif t.tz is None:
+        t = t.tz_localize('UTC')
+    pos = close.index.searchsorted(t - td, side='right') - 1
+    if pos < 0 or close.index[pos] + td <= t - td:
+        return np.nan
+    return float(close.iloc[pos])
 
 
 def fetch_kline_batch(symbols, interval, start, end, headers):
@@ -1148,6 +1463,16 @@ _BINGX_PAGE = 1000
 _EPOCH = datetime(1970, 1, 1)
 
 
+# BingX's "busy" codes (HTTP 200, the code in the body): 100410 rate limit, 100500 internal error —
+# the same pair lib/order_bingx.py RETRYABLE_CODES retries. Waits before each retry of the page.
+_BINGX_BUSY_CODES = (100410, 100500)
+_BINGX_BUSY_WAITS = (2, 4, 8)
+
+
+class BingXBusy(RuntimeError):
+    """BingX kept answering 100410 (rate limit) / 100500 after every retry — not a bug in lib."""
+
+
 def _fetch_bingx_kline_raw(symbol, interval, start, end):
     bx_interval = _BINGX_INTERVALS.get(interval)
     if bx_interval is None:
@@ -1160,11 +1485,20 @@ def _fetch_bingx_kline_raw(symbol, interval, start, end):
 
     rows, cursor_ms, prev_oldest = [], end_ms, None
     while cursor_ms > start_ms:
-        r = _retry_get(f'{_BINGX_BASE}/openApi/swap/v3/quote/klines', params={
-            'symbol': symbol, 'interval': bx_interval,
-            'startTime': start_ms, 'endTime': cursor_ms, 'limit': _BINGX_PAGE,
-        }, timeout=30)
-        body = r.json()
+        for wait in (*_BINGX_BUSY_WAITS, None):
+            r = _retry_get(f'{_BINGX_BASE}/openApi/swap/v3/quote/klines', params={
+                'symbol': symbol, 'interval': bx_interval,
+                'startTime': start_ms, 'endTime': cursor_ms, 'limit': _BINGX_PAGE,
+            }, timeout=30)
+            body = r.json()
+            if body.get('code') not in _BINGX_BUSY_CODES or wait is None:
+                break
+            print(f"  BingX kline code={body.get('code')} — retrying the page in {wait}s")
+            time.sleep(wait)
+        if body.get('code') in _BINGX_BUSY_CODES:
+            raise BingXBusy(f"BingX kline {symbol} {bx_interval}: still code={body.get('code')} "
+                            f"({body.get('msg')}) after {len(_BINGX_BUSY_WAITS)} retries — BingX is "
+                            f"throttling; run it again in a minute")
         # BingX signals errors in the body with HTTP 200, so raise_for_status
         # inside _retry_get sees nothing. Fail loud rather than return a short
         # series that looks like "the contract just has no history there".
@@ -1209,6 +1543,324 @@ def fetch_bingx_kline(symbol, interval, start, end):
     return _drop_forming_bar(_sanity_check_ohlc(df, f'{symbol} {interval} bingx_kline'), interval)
 
 
+_BITUNIX_KLINE = 'https://fapi.bitunix.com/api/v1/futures/market/kline'
+
+# Bitunix spells minutes 'm' and has no 3-minute bar.
+_BITUNIX_INTERVALS = {
+    '1min': '1m', '5min': '5m', '15min': '15m', '30min': '30m',
+    '1h': '1h', '2h': '2h', '4h': '4h', '6h': '6h', '8h': '8h', '12h': '12h',
+    '1d': '1d', '3d': '3d', '1w': '1w',
+}
+
+# Docs (changelog 2026-10-27): at most 200 bars a page, paged back from endTime with limit (no
+# startTime), the bar opening AT endTime excluded, closed bars only; 10 requests/s per IP.
+# Until that date the history query could skip bars in the middle of a range, so every series
+# is checked for holes and a hole is asked for once more before anything is returned.
+_BITUNIX_PAGE = 200
+_BITUNIX_LIMITER = _RateLimiter(5, 1)
+
+
+def _bitunix_page(symbol, bx_interval, end_ms, limit):
+    _BITUNIX_LIMITER.acquire()
+    body = _retry_get(_BITUNIX_KLINE, params={
+        'symbol': symbol, 'interval': bx_interval, 'endTime': end_ms, 'limit': limit,
+    }, timeout=30).json()
+    # errors are HTTP 200 with a non-zero code: a short series must never pass for "no history"
+    if str(body.get('code')) != '0':
+        raise RuntimeError(f"Bitunix kline {symbol} {bx_interval}: code={body.get('code')} {body.get('msg')}")
+    return [r for r in body.get('data') or [] if isinstance(r, dict) and r.get('time') is not None]
+
+
+def _kline_holes(times_ms, step_ms):
+    """(after_ms, before_ms) for every pair of neighbouring bars further apart than one step."""
+    return [(a, b) for a, b in zip(times_ms, times_ms[1:]) if b - a > step_ms]
+
+
+def _bitunix_hole_text(symbol, interval, times_ms, step_ms):
+    """None when the bars run without a hole, else the message naming the first one."""
+    holes = _kline_holes(times_ms, step_ms)
+    if not holes:
+        return None
+    first = pd.Timestamp(holes[0][0], unit='ms', tz='UTC')
+    missing = sum((b - a) // step_ms - 1 for a, b in holes)
+    return (f"Bitunix kline {symbol} {interval}: {missing} bar(s) missing in {len(holes)} hole(s), "
+            f"first after {first:%Y-%m-%d %H:%M} UTC (asked for again, still missing)")
+
+
+def _fetch_bitunix_kline_raw(symbol, interval, start, end, allow_gaps=False):
+    bx_interval = _BITUNIX_INTERVALS.get(interval)
+    if bx_interval is None:
+        raise ValueError(f"fetch_bitunix_kline: unsupported interval {interval!r} "
+                         f"(supported: {', '.join(_BITUNIX_INTERVALS)})")
+    step_ms = int(pd.Timedelta(interval).total_seconds() * 1000)
+    to_ms = lambda s: int((datetime.strptime(s, '%Y-%m-%d') - _EPOCH).total_seconds() * 1000)
+    start_ms = to_ms(start)
+    end_ms = to_ms(end) if end else int(
+        (datetime.now(timezone.utc).replace(tzinfo=None) - _EPOCH).total_seconds() * 1000)
+
+    bars, cursor_ms = {}, end_ms
+    while cursor_ms > start_ms:
+        page = _bitunix_page(symbol, bx_interval, cursor_ms, _BITUNIX_PAGE)
+        if not page:
+            break
+        for r in page:
+            bars[int(r['time'])] = r
+        oldest = min(int(r['time']) for r in page)
+        if oldest >= cursor_ms:
+            break            # no progress — stop instead of spinning forever
+        cursor_ms = oldest
+    times = sorted(t for t in bars if start_ms <= t < end_ms)
+    for after, before in _kline_holes(times, step_ms):
+        missing = (before - after) // step_ms - 1
+        for r in _bitunix_page(symbol, bx_interval, before, min(_BITUNIX_PAGE, missing + 1)):
+            bars.setdefault(int(r['time']), r)
+
+    cols = ['Open', 'High', 'Low', 'Close', 'Volume']
+    rows = [bars[t] for t in sorted(bars) if start_ms <= t < end_ms]
+    # raised HERE, before the monthly cache writes anything: a hole kept in an immutable past
+    # month would raise forever, even after Bitunix fills it in
+    hole = _bitunix_hole_text(symbol, interval, [int(r['time']) for r in rows], step_ms)
+    if hole and not allow_gaps:
+        raise RuntimeError(hole + " — pass allow_gaps=True to use the series with its holes")
+    if hole:
+        logging.warning(hole)
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    # baseVol is the coin volume (docs: "Volume in base coin")
+    df = pd.DataFrame([[r['time'], r['open'], r['high'], r['low'], r['close'], r.get('baseVol', 0)]
+                       for r in rows], columns=['time'] + cols)
+    df['time'] = pd.to_datetime(df['time'].astype('int64'), unit='ms', utc=True)
+    df = df.set_index('time').sort_index()
+    df = df[~df.index.duplicated(keep='first')]
+    return df[cols].astype(float)
+
+
+def fetch_bitunix_kline(symbol, interval, start, end, allow_gaps=False):
+    """OHLCV for a Bitunix USDT perpetual, straight from Bitunix's public API — no key needed.
+
+    `symbol` is the strategy's dashless SYMBOL ('BTCUSDT') — Bitunix names its contracts the
+    same way. Volume is in coins. No '3min'. Bars missing in the middle of the series (Bitunix's
+    history query skipped some until 2026-10-27; a maintenance window is a real hole) are asked
+    for once more; still missing → RuntimeError naming the first hole, unless allow_gaps=True
+    (then the holes are logged and left as they are — say so wherever the result is reported).
+    A series with a hole is never cached: allow_gaps=True reads Bitunix straight, every call.
+    """
+    if allow_gaps:
+        df = _fetch_bitunix_kline_raw(symbol, interval, start, end, allow_gaps=True)
+    else:
+        df = _extend_cache_monthly(
+            'bitunix_kline', {'symbol': symbol, 'period': interval},
+            lambda s, e: _fetch_bitunix_kline_raw(symbol, interval, s, e),
+            start, end,
+        )
+    return _drop_forming_bar(_sanity_check_ohlc(df, f'{symbol} {interval} bitunix_kline'), interval)
+
+
+_OKX_CANDLES = 'https://www.okx.com/api/v5/market/history-candles'
+
+# OKX's plain 6H/12H/1D/1W bars open at UTC+8; the `utc` spellings open at UTC like every
+# other crypto fetcher here. OKX has no 8-hour bar, and its 3Dutc bars start on different days
+# than Binance's 3d (measured 2026-11-14), so 3d is left out rather than silently differ.
+_OKX_INTERVALS = {
+    '1min': '1m', '3min': '3m', '5min': '5m', '15min': '15m', '30min': '30m',
+    '1h': '1H', '2h': '2H', '4h': '4H', '6h': '6Hutc', '12h': '12Hutc',
+    '1d': '1Dutc', '1w': '1Wutc',
+}
+
+# Docs: limit max 300, newest first, `after` = strictly older than that ts, no start parameter;
+# 20 requests / 2 s per IP. Half that per process, leaving room for other processes on the IP.
+_OKX_PAGE = 300
+_OKX_LIMITER = _RateLimiter(10, 2)
+
+
+def _okx_inst(symbol, market='swap'):
+    """The instId lib/order_okx orders `symbol` under (lib/okx_inst — one mapping for both)."""
+    from lib import okx_inst
+    if market not in ('swap', 'spot'):
+        raise ValueError(f"fetch_okx_kline: market must be 'swap' or 'spot', not {market!r}")
+    try:
+        return (okx_inst.spot_inst if market == 'spot' else okx_inst.swap_inst)(symbol)
+    except ValueError:
+        raise ValueError(f"fetch_okx_kline: pass the strategy's dashless SYMBOL ('XAUUSDT', "
+                         f"'BTCUSDT'), not {symbol!r}") from None
+
+
+def _fetch_okx_kline_raw(inst, interval, start, end, spot=False):
+    bar = _OKX_INTERVALS.get(interval)
+    if bar is None:
+        raise ValueError(f"fetch_okx_kline: unsupported interval {interval!r} "
+                         f"(supported: {', '.join(_OKX_INTERVALS)})")
+
+    to_ms = lambda s: int((datetime.strptime(s, '%Y-%m-%d') - _EPOCH).total_seconds() * 1000)
+    start_ms = to_ms(start)
+    end_ms   = to_ms(end) if end else int(
+        (datetime.now(timezone.utc).replace(tzinfo=None) - _EPOCH).total_seconds() * 1000)
+
+    rows, cursor_ms = [], end_ms
+    while cursor_ms > start_ms:
+        _OKX_LIMITER.acquire()
+        body = _retry_get(_OKX_CANDLES, params={
+            'instId': inst, 'bar': bar, 'after': cursor_ms, 'limit': _OKX_PAGE,
+        }, timeout=30).json()
+        # Errors come back as HTTP 200 with a non-"0" string code (51001 = no such instId).
+        if body.get('code') != '0':
+            raise RuntimeError(f"OKX kline {inst} {bar}: code={body.get('code')} {body.get('msg')}")
+        page = body.get('data') or []
+        if not page:
+            break
+        rows.extend(page)
+        oldest = min(int(r[0]) for r in page)
+        if oldest >= cursor_ms:
+            break            # no progress — stop instead of spinning forever
+        cursor_ms = oldest
+
+    cols = ['Open', 'High', 'Low', 'Close', 'Volume']
+    # confirm "0" is the forming bar: dropped here too, not only by _drop_forming_bar's clock
+    rows = [r for r in rows if int(r[0]) >= start_ms and not (len(r) > 8 and r[8] == '0')]
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    # Base-asset volume, as Binance's: on a swap `vol` counts contracts and `volCcy` coins;
+    # on spot `vol` is already the coin and `volCcy` the quote.
+    vol_at = 5 if spot else 6
+    df = pd.DataFrame([[r[0], r[1], r[2], r[3], r[4], r[vol_at]] for r in rows], columns=['time'] + cols)
+    df['time'] = pd.to_datetime(df['time'].astype('int64'), unit='ms', utc=True)
+    df = df.set_index('time').sort_index()
+    df = df[~df.index.duplicated(keep='first')]
+    return df[cols].astype(float)
+
+
+def fetch_okx_kline(symbol, interval, start, end, market='swap'):
+    """OHLCV for an OKX contract, straight from OKX's public API — no key needed.
+
+    `symbol` is the strategy's dashless SYMBOL ('XAUUSDT'); it resolves to the instId the
+    orders go to ('XAU-USDT-SWAP') through the mapping lib/order_okx uses. market='spot'
+    reads the spot pair instead (a MARKET = 'spot' strategy). An instId typed by hand
+    ('XAU-USDT-SWAP') raises. Volume is in coins (base asset), not contracts. No '3d' / '8h'.
+    """
+    inst = _okx_inst(symbol, market)
+    df = _extend_cache_monthly(
+        'okx_kline', {'symbol': inst, 'period': interval},
+        lambda s, e: _fetch_okx_kline_raw(inst, interval, s, e, spot=market == 'spot'),
+        start, end,
+    )
+    return _drop_forming_bar(_sanity_check_ohlc(df, f'{inst} {interval} okx_kline'), interval)
+
+
+_HL_INFO = 'https://api.hyperliquid.xyz/info'
+
+# Hyperliquid's 3d bars start on other days than Binance's and its 1w bars open on Thursday
+# (measured 2026-12-12), and it has no 6h: left out rather than silently differ.
+_HL_INTERVALS = {
+    '1min': '1m', '3min': '3m', '5min': '5m', '15min': '15m', '30min': '30m',
+    '1h': '1h', '2h': '2h', '4h': '4h', '8h': '8h', '12h': '12h', '1d': '1d',
+}
+
+# Docs: only the most recent 5000 candles of an interval exist; a time-range reply holds at most
+# 500 elements (one reply held all 5000, measured 2026-12-12), paged on from the last timestamp.
+# Weight per IP is 1200 / minute, shared with every order the machine sends; candleSnapshot is
+# 20 plus more per 60 candles returned, budgeted here as 1 per 60 — and only half the minute.
+_HL_KEEP = 5000
+_HL_LIMITER = _RateLimiter(600, 60)
+_hl_universe = {}
+_hl_noted = set()
+
+
+def _hl_coin(symbol):
+    """The strategy's dashless SYMBOL → Hyperliquid main-dex coin: 'BTCUSDT' → 'BTC',
+    '1000PEPEUSDT' → 'kPEPE' (k = 1000 units, only when that k coin is listed). An unknown name
+    is refused here: candleSnapshot answers an unknown coin with HTTP 500, not an error body."""
+    sym = normalize_symbol(symbol)
+    if not sym.endswith('USDT') or len(sym) <= 4:
+        raise ValueError(f"fetch_hyperliquid_kline: pass the strategy's dashless SYMBOL ('BTCUSDT', "
+                         f"'1000PEPEUSDT'), not {symbol!r}")
+    if not _hl_universe:
+        body = _retry_get(_HL_INFO, _method='post', json={'type': 'meta'}, timeout=30).json()
+        _hl_universe.update({u['name']: bool(u.get('isDelisted')) for u in body['universe']})
+    base = sym[:-4]
+    coin = 'k' + base[4:] if base.startswith('1000') else base
+    if coin not in _hl_universe:
+        hint = (f"; Hyperliquid lists k{base} = 1000 {base} per unit, a different contract "
+                f"(its Binance-style name is 1000{base}USDT)") if 'k' + base in _hl_universe else ''
+        raise ValueError(f"fetch_hyperliquid_kline: {sym} is not listed on Hyperliquid's main perp dex{hint}")
+    if _hl_universe[coin]:
+        raise ValueError(f"fetch_hyperliquid_kline: {coin} is delisted on Hyperliquid — no bars")
+    return coin
+
+
+def _fetch_hyperliquid_kline_raw(coin, interval, start, end):
+    hl_interval = _HL_INTERVALS.get(interval)
+    if hl_interval is None:
+        raise ValueError(f"fetch_hyperliquid_kline: unsupported interval {interval!r} "
+                         f"(supported: {', '.join(_HL_INTERVALS)})")
+    step_ms = int(pd.Timedelta(interval).total_seconds() * 1000)
+    to_ms = lambda s: int((datetime.strptime(s, '%Y-%m-%d') - _EPOCH).total_seconds() * 1000)
+    start_ms = to_ms(start)
+    end_ms = to_ms(end) if end else int(
+        (datetime.now(timezone.utc).replace(tzinfo=None) - _EPOCH).total_seconds() * 1000)
+
+    bars, cursor_ms = {}, start_ms
+    while cursor_ms < end_ms:
+        for _ in range(20 + min(_HL_KEEP, (end_ms - cursor_ms) // step_ms + 1) // 60):
+            _HL_LIMITER.acquire()
+        page = _retry_get(_HL_INFO, _method='post', json={'type': 'candleSnapshot', 'req': {
+            'coin': coin, 'interval': hl_interval, 'startTime': cursor_ms, 'endTime': end_ms - 1,
+        }}, timeout=30).json()
+        if not isinstance(page, list):
+            raise RuntimeError(f"Hyperliquid kline {coin} {hl_interval}: unexpected reply {str(page)[:200]}")
+        if not page:
+            break
+        for r in page:
+            bars[int(r['t'])] = r
+        newest = max(int(r['t']) for r in page)
+        if newest + step_ms <= cursor_ms:
+            break            # no progress — stop instead of spinning forever
+        cursor_ms = newest + step_ms
+
+    cols = ['Open', 'High', 'Low', 'Close', 'Volume']
+    # the reply starts at the bar holding startTime, which can open before start
+    rows = [bars[t] for t in sorted(bars) if start_ms <= t < end_ms]
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    df = pd.DataFrame([[r['t'], r['o'], r['h'], r['l'], r['c'], r['v']] for r in rows],
+                      columns=['time'] + cols)
+    df['time'] = pd.to_datetime(df['time'].astype('int64'), unit='ms', utc=True)
+    return df.set_index('time').sort_index()[cols].astype(float)
+
+
+def fetch_hyperliquid_kline(symbol, interval, start, end):
+    """OHLCV for a Hyperliquid main-dex perpetual, straight from Hyperliquid's public API — no key.
+
+    `symbol` is the strategy's dashless SYMBOL ('BTCUSDT'); '1000PEPEUSDT' reads Hyperliquid's
+    kPEPE. A name Hyperliquid does not list, or a delisted one, raises. Volume is in the coin's
+    units (kPEPE: thousands of PEPE, as Binance's 1000PEPEUSDT).
+    Hyperliquid keeps only the latest 5,000 bars of each interval (1h ≈ 208 days, 1d ≈ 13.7
+    years, 1min ≈ 3.5 days): a start before that window returns a shorter series, and a series
+    with a hole (e.g. a 1min cache left alone longer than 3.5 days) keeps it; both are logged once
+    per process — say so wherever the result is reported. No '6h' / '3d' / '1w'.
+    """
+    coin = _hl_coin(symbol)
+    sym = normalize_symbol(symbol)
+    df = _extend_cache_monthly(
+        'hyperliquid_kline', {'symbol': sym, 'period': interval},
+        lambda s, e: _fetch_hyperliquid_kline_raw(coin, interval, s, e),
+        start, end,
+    )
+    if (sym, interval, _ymd(start)) not in _hl_noted:
+        _hl_noted.add((sym, interval, _ymd(start)))
+        idx = pd.DatetimeIndex(df.index)
+        idx = idx.tz_convert('UTC').tz_localize(None) if idx.tz is not None else idx
+        step = pd.Timedelta(interval)
+        if not len(idx) or idx[0] > pd.Timestamp(_ymd(start)) + step:
+            logging.warning(f"Hyperliquid {coin} {interval}: asked from {_ymd(start)}, bars start "
+                            f"{f'{idx[0]:%Y-%m-%d %H:%M} UTC' if len(idx) else 'nowhere'} — Hyperliquid "
+                            f"serves only its latest {_HL_KEEP:,} bars (or the coin listed later)")
+        holes = _kline_holes([t.value // 10**6 for t in idx], step.value // 10**6)
+        if holes:
+            logging.warning(f"Hyperliquid {coin} {interval}: {len(holes)} hole(s) in the series, first after "
+                            f"{pd.Timestamp(holes[0][0], unit='ms'):%Y-%m-%d %H:%M} UTC")
+    return _drop_forming_bar(_sanity_check_ohlc(df, f'{coin} {interval} hyperliquid_kline'), interval)
+
+
 # ── BYO kline source: Binance fapi, no key ────────────────────────────────────
 # The desktop build is free software running on the user's own machine, so its
 # market data is BYO: with BLAVE_KLINE_SOURCE=binance, fetch_kline pages the
@@ -1235,6 +1887,21 @@ _BINANCE_INFLIGHT = threading.BoundedSemaphore(10)
 # maps onto both. Binance spellings map to themselves: lib/paper_data calls
 # fetch_kline with '1m'.
 _BINANCE_INTERVALS = {**_BINGX_INTERVALS, **{v: v for v in _BINGX_INTERVALS.values()}}
+
+
+class BinanceUnavailable(requests.HTTPError):
+    """Binance answered 451: it refuses requests from where this network is. Not a bug and not
+    transient — no retry, no other host or key gets past it."""
+
+
+class BinanceSymbolNotFound(requests.HTTPError, LookupError):
+    """Binance has no such symbol (400, body code -1121 "Invalid symbol."). Still an HTTPError
+    with the body in its text: lib/paper_data._binance_last matches '"code":-1121' on it."""
+
+
+_BINANCE_451_MSG = ("Binance refuses requests from where this network is (HTTP 451, restricted location). "
+                    "Retrying will not help; do not try another Binance host or API key. Tell the user "
+                    "Binance market data cannot be reached from this network.")
 
 
 def _binance_get(url, params, max_retries=6, timeout=30, max_wait=None):
@@ -1269,12 +1936,25 @@ def _binance_get(url, params, max_retries=6, timeout=30, max_wait=None):
                 break   # a caller that cannot wait (a report brick) gives up instead
             time.sleep(min(wait, 300 if max_wait is None else max_wait))
             continue
+        if r.status_code == 451:
+            raise BinanceUnavailable(_BINANCE_451_MSG, response=r)
         try:
             r.raise_for_status()
         except requests.HTTPError as exc:
             # Binance puts the reason in the body ({"code":-1121,"msg":"Invalid
-            # symbol."}); raise_for_status() alone would say only "400".
-            raise requests.HTTPError(f'{exc} — {r.text[:200]}', response=r) from exc
+            # symbol."}); raise_for_status() alone would say only "400". The code also
+            # goes outside the braces: an error report scrubs {…} bodies.
+            try:
+                code = r.json().get('code')
+            except (ValueError, AttributeError):
+                code = None
+            if code == -1121:
+                raise BinanceSymbolNotFound(
+                    f"Binance has no symbol {params.get('symbol') or params.get('symbols') or ''} "
+                    f"(binance code=-1121) — check the ticker; it may be delisted or not a USDT-M perp. "
+                    f"{r.text[:200]}", response=r) from exc
+            where = f' binance code={code}' if code is not None else ''
+            raise requests.HTTPError(f'{exc}{where} — {r.text[:200]}', response=r) from exc
         return r
     r.raise_for_status()
     return r
@@ -1347,13 +2027,14 @@ def _fetch_binance_kline_raw(symbol, interval, start, end):
 
 # ── Alpha data ────────────────────────────────────────────────────────────────
 
-def _fetch_alpha_raw(endpoint, params, headers, start, end):
+def _fetch_alpha_raw(endpoint, params, headers, start, end, cols=('alpha',), chunk_days=365):
     from concurrent.futures import ThreadPoolExecutor, as_completed
     s = datetime.strptime(start, '%Y-%m-%d')
     e = datetime.utcnow() if not end else datetime.strptime(end, '%Y-%m-%d')
     chunks, cursor = [], s
     while cursor < e:
-        chunk_end = min(cursor + timedelta(days=365), e)
+        # chunk_days=None: the endpoint has no window cap, the whole span is one request
+        chunk_end = min(cursor + timedelta(days=chunk_days), e) if chunk_days else e
         chunks.append((cursor.strftime('%Y-%m-%d'), chunk_end.strftime('%Y-%m-%d')))
         cursor = chunk_end
 
@@ -1363,30 +2044,31 @@ def _fetch_alpha_raw(endpoint, params, headers, start, end):
             **params, 'start_date': cs, 'end_date': ce,
         }, timeout=60)
         data = r.json().get('data', {})
-        return data.get('timestamp', []), data.get('alpha', [])
+        return data.get('timestamp', []), [data.get(c, []) for c in cols]
 
-    ts_list, alpha_list = [], []
+    ts_list, col_lists = [], [[] for _ in cols]
     progress = Progress(f'fetch {endpoint}', len(chunks), 'chunks')
     with ThreadPoolExecutor(max_workers=10) as pool:
         futures = {pool.submit(_fetch_one, cs, ce): (cs, ce) for cs, ce in chunks}
         for future in as_completed(futures):
-            ts, alpha = future.result()
+            ts, values = future.result()
             ts_list.extend(ts)
-            alpha_list.extend(alpha)
+            for acc, v in zip(col_lists, values):
+                acc.extend(v)
             progress.tick()
 
     df = pd.DataFrame({
         'time':  pd.to_datetime(ts_list, unit='s', utc=True),
-        'alpha': pd.to_numeric(alpha_list, errors='coerce'),
+        **{c: pd.to_numeric(v, errors='coerce') for c, v in zip(cols, col_lists)},
     }).set_index('time').sort_index()
     return df[~df.index.duplicated(keep='first')]
 
 
-def _fetch_alpha(endpoint, params, headers, start, end):
+def _fetch_alpha(endpoint, params, headers, start, end, cols=('alpha',), chunk_days=365, cache_name=None):
     slug = endpoint.split('/')[0]
     return _extend_cache_monthly(
-        slug, params,
-        lambda s, e: _fetch_alpha_raw(endpoint, params, headers, s, e),
+        cache_name or slug, params,
+        lambda s, e: _fetch_alpha_raw(endpoint, params, headers, s, e, cols, chunk_days),
         start, end,
     )
 
@@ -1400,7 +2082,16 @@ def fetch_holder_concentration(symbol, interval, start, end, headers):
 def fetch_funding_rate(symbol, interval, start, end, headers, exchange='binance'):
     """資金費率 Funding Rate. Returns DataFrame with 'alpha' column (alpha = funding rate × 100).
     exchange: 'binance' (default) / 'okx' / 'bingx' / 'bybit' — the perp whose funding is read;
-    close price is always the Binance perp."""
+    close price is always the Binance perp.
+
+    'alpha' is the PREDICTED (live-estimate) rate, never a settled one: the current-period rate
+    sampled every 5 min (Binance: premiumIndex.lastFundingRate, which moves until settlement),
+    so the latest row is the estimate for the coming settlement. Exception: Bybit before
+    2026-09-20 is backfilled settled rates, forward-filled. Calling premiumIndex directly gives
+    the same estimate; a settled rate comes only from GET /fapi/v1/fundingRate.
+    A reply quoting a rate says which it is (「本期即時預估 x%」 / 「上一期已結算 x%」) and gives
+    settlement times in the user's time zone — 8h contracts: 台北 08:00 / 16:00 / 00:00 (= 00/08/16
+    UTC); 4h/1h contracts per fundingIntervalHours in /fapi/v1/fundingInfo. Details: references/lib.md."""
     params = {'symbol': symbol, 'period': interval}
     # default omitted so the cache dir of every existing Binance fetch stays valid
     if exchange != 'binance':
@@ -1434,6 +2125,33 @@ def fetch_squeeze_momentum(symbol, start, end, headers):
     """擠壓動能 Squeeze Momentum (period fixed to 1d). Returns DataFrame with 'alpha' column."""
     return _fetch_alpha('squeeze_momentum/get_alpha',
                         {'symbol': symbol, 'period': '1d'}, headers, start, end)
+
+
+# Cache namespace, like kline3: past months are never re-read, so when the api changes the series
+# (its Supertrend.DATA_VERSION, 'st<N>') this number moves with it — otherwise a machine keeps old
+# months under new ones. api tests/check_supertrend.py compares the two.
+_SUPERTREND_CACHE = 'supertrend1'
+
+
+def fetch_supertrend(symbol, start, end, headers, variant='std'):
+    """Supertrend 趨勢方向 — a Blave-built trend indicator for crypto perpetual contracts and TXF
+    (台指期) (the recipe is not public; say what it measures and how to read it, nothing else).
+    Returns DataFrame with 'trend': +1 = uptrend, -1 = downtrend. It changes only when a bar
+    closes; a value holds until the next change, so most rows repeat the previous one.
+    variant picks which Supertrend: 'std' is the one Blave Studio shows for crypto, 't1' the one
+    the official crypto trend strategy follows, 't2' the one the official TXF trend strategy
+    follows. Crypto symbols take 'std' / 't1', symbol='TXF' ('MXF' / 'TMF' read the same series)
+    takes only 't2'. There is no interval argument. Rows are closed bars only (row label = bar
+    open); the symbol's earliest bars have no row yet. Needs Blave data access.
+    Details: references/lib.md."""
+    params = {'symbol': normalize_symbol(symbol), 'variant': variant}
+    # one request per span: the endpoint has no window cap
+    df = _fetch_alpha('supertrend/get_alpha', params, headers, start, end,
+                      cols=('trend',), chunk_days=None, cache_name=_SUPERTREND_CACHE)
+    # the row of the bar still forming is dropped whatever the caller's scope; the bar size is read
+    # off the rows (fewer than two rows: nothing closed can be told apart yet)
+    step = df.index.to_series().diff().median() if len(df) > 1 else None
+    return _drop_forming_bar(df, step, force=True) if step is not None else df.iloc[:0]
 
 
 def fetch_liquidation(symbol, interval, start, end, headers, timeframe='24h'):
@@ -1525,7 +2243,8 @@ def fetch_long_short_ratio_coin(symbol, headers):
       symbol, token_id, updated_at (the newest source; it says nothing about the others —
         judge a single source by its own `last_at` / `stale`)
     `symbol` accepts BTC / BTCUSDT / btc. Returns None for a coin no source collects (the
-    API's 404); 503 (a listed source unreadable) propagates as requests.HTTPError."""
+    API's 404); 503 (a listed source unreadable) propagates as requests.HTTPError.
+    Capped at 200 calls/hour per API key (429) — for many coins' latest values call fetch_long_short_ratio_table once."""
     return _raw_snapshot('long_short_ratio/get_coin', headers,
                          {'symbol': symbol}, allow_404=True)
 
@@ -1571,6 +2290,7 @@ def fetch_open_interest_coin(symbol, headers):
         provisional_from
       symbol, token_id, updated_at
     `symbol` accepts BTC / BTCUSDT / btc. 404 → None; 503 propagates.
+    Capped at 200 calls/hour per API key (429) — for many coins' latest values call fetch_open_interest_table once.
     This is the last 7 days only; for a backtest-length series use
     fetch_open_interest_history (one exchange, coin units — a different basis)."""
     return _raw_snapshot('oi_imbalance/get_coin', headers,
@@ -1620,14 +2340,13 @@ def fetch_open_interest_history(symbol, interval, start, end, headers, exchange=
 def fetch_liquidation_map(symbol, headers):
     """爆倉地圖 Liquidation map (GET /liquidation/get_map) — one coin, two layers over the same
     200 price buckets (labels, USDT), around the current `price`:
-      actual     liquidation['24h']: buy_liq[] / sell_liq[] — Binance force-order liquidations
-                 that HAPPENED in the last 24 h, bucketed by fill price, USD; each value is
-                 divided by a fixed 0.3 Binance-share assumption to estimate the whole market.
-                 buy_liq = short liquidations (above price), sell_liq = long liquidations.
-      estimated  oi_value[] / cumsum[] — a MODEL ESTIMATE of where Binance open interest would
-                 be liquidated (leaderboard positions + OI + volume), USD. Not real orders and
-                 not actual events; any block built from it must say so.
-    `symbol` accepts BTC / BTCUSDT / btc. Needs data access (API plan or data fee); no cache —
+      actual     liquidation['24h']: buy_liq[] / sell_liq[] — liquidations that HAPPENED in
+                 the last 24 h, bucketed by fill price, USD, a Blave-built estimate for the
+                 whole market. buy_liq = short liquidations (above price), sell_liq = long liquidations.
+      estimated  oi_value[] / cumsum[] — a MODEL ESTIMATE of where open interest would be
+                 liquidated, USD. Not real orders and not actual events; any block built from
+                 it must say so.
+    `symbol` accepts BTC / BTCUSDT / btc. Needs data access (a Blave Agent plan, its card trial, or an API plan); no cache —
     the server snapshot is the state. 400 with "symbol is required" never happens from here."""
     sym = normalize_symbol(symbol if str(symbol).upper().endswith('USDT') else str(symbol).upper() + 'USDT')
     return _raw_snapshot('liquidation/get_map', headers, {'symbol': sym})
@@ -1638,7 +2357,8 @@ def fetch_cvd_table(headers):
     Basis: each exchange's own reported taker turnover, never volume × a borrowed price —
     Binance = the 5-minute kline's taker-buy quote volume (sell = the bar's total minus
     it), OKX = its USD taker volume, Gate = taker contracts × the same row's multiplier
-    and mark price. Perpetuals only: **no spot, and not trade-by-trade**. Returns a dict:
+    and mark price. Perpetuals only: **no spot, and not trade-by-trade** (spot next to the
+    perpetual: fetch_cvd_spot_perp). Returns a dict:
       coins[]: token, token_id, buy_24h / sell_24h, net_1h / net_4h / net_24h (USD;
         net = buy − sell), by_exchange{name: {buy_24h, sell_24h, net_1h, net_4h, net_24h}}
       exchanges[]: binance / okx / gate — whole-market buy_24h / sell_24h / net_24h,
@@ -1666,6 +2386,50 @@ def fetch_cvd_coin(symbol, headers):
     `symbol` accepts BTC / BTCUSDT / btc. 404 → None; 503 propagates."""
     return _raw_snapshot('taker_intensity/get_cvd_coin', headers,
                          {'symbol': symbol}, allow_404=True)
+
+
+_CVD_SPOT_PERP_RANGES = ('3m', '1y', 'all')
+
+
+def fetch_cvd_spot_perp(symbol, headers, range='1y'):
+    """現貨與永續 CVD — one coin's net taker flow on the Binance USDT spot pair next to the
+    Binance USDT perpetual (GET /taker_intensity/get_cvd_spot_perp), each as a rolling
+    7 / 30 / 90-day share of turnover: (taker buy − taker sell) ÷ total turnover × 100.
+    Binance only, from 5-minute bars — a different basis from fetch_cvd_table / fetch_cvd_coin
+    (3 exchanges, perps, net USD); never add the two or compare their levels.
+    range: '3m' (last 90 days, hourly) / '1y' (last 365 days, every 4 h; default) / 'all'
+    (from 2021-01-01 or the later listing, daily); anything else raises ValueError here,
+    nothing is sent. Returns a dict of parallel arrays, old → new:
+      symbol (normalised coin), has_spot, spot_pair / perp_symbol (1000PEPEUSDT perp ↔
+        PEPEUSDT spot), range, resolution_s (3600 / 14400 / 86400), updated_at (epoch
+        seconds, close of the last 5-minute bar both markets have)
+      t[]: epoch seconds on the resolution_s grid; the LAST element is always updated_at, so
+        it can sit off the grid
+      price[]: spot close at each t (None when that step has no spot bar)
+      windows{'7','30','90'} (string keys): spot_pct[] / perp_pct[] (%, positive = taker
+        buying exceeds selling), spot_vol[] / perp_vol[] (USDT turnover over the window),
+        available (both markets listed long enough for the window), median {spot, perp,
+        since} over the whole 'all' history (None under one year of samples). It is
+        computed up to NOW: as a backtest threshold it is look-ahead — read the current
+        value against it, and build a backtest threshold from past data only (a rolling /
+        expanding median of the series, or a fixed number)
+    A point is None when that market has under 80% of the window's bars (young listing or
+    missing bars) — never filled; spot and perp are judged separately. Each point already
+    covers its whole window, so neighbours overlap: this is a rolling share, not a cumulative
+    line. `has_spot: False` (Binance has no USDT spot pair or no USDT perp for the coin) comes
+    back as {'symbol', 'has_spot'} only — check it before indexing.
+    As a DataFrame: pd.DataFrame({'spot': w['spot_pct'], 'perp': w['perp_pct']},
+    index=pd.to_datetime(out['t'], unit='s', utc=True)) with w = out['windows']['30'].
+    `symbol` accepts BTC / BTCUSDT / btc. 404 → None; 503 (the series is being rebuilt, bars
+    not landed yet) is retried, then propagates.
+    Capped at 200 calls/hour per API key (429), and every call counts, 404 and 503 included —
+    a call that meets 503 is retried, so that one call can use up to 6 of the 200. Never loop
+    it over a universe; one call already carries all three windows. No local cache: in a
+    backtest, a scan or an iteration fetch once and reuse the dict, never refetch per run."""
+    if range not in _CVD_SPOT_PERP_RANGES:
+        raise ValueError(f'range must be one of {_CVD_SPOT_PERP_RANGES}, got {range!r}')
+    return _raw_snapshot('taker_intensity/get_cvd_spot_perp', headers,
+                         {'symbol': symbol, 'range': range}, allow_404=True)
 
 
 def fetch_liquidation_exchanges(headers, hours=24, top_n=10):
@@ -1718,7 +2482,7 @@ _ALPHA_FETCHERS = (
     'fetch_holder_concentration', 'fetch_funding_rate', 'fetch_taker_intensity',
     'fetch_whale_hunter', 'fetch_unusual_movement', 'fetch_squeeze_momentum',
     'fetch_liquidation', 'fetch_market_direction', 'fetch_capital_shortage',
-    'fetch_market_sentiment', 'fetch_top_trader_exposure',
+    'fetch_market_sentiment', 'fetch_top_trader_exposure', 'fetch_supertrend',
 )
 
 
@@ -1907,23 +2671,31 @@ def fetch_cme_cot(contract, start, end, headers):
 # ── Taiwan stock data ─────────────────────────────────────────────────────────
 
 # ── Daily bars straight from the exchanges (free, no key) ─────────────────────
-# 資料來源:臺灣證券交易所、證券櫃檯買賣中心(政府資料開放授權)
+# 資料來源:臺灣證券交易所、證券櫃檯買賣中心
 # The daily bar travels source → this machine only, never through a Blave server: Blave
 # ships the code (as the twstock package does), the user fetches public data for their own
-# use. Both sites' terms exempt their open-data sets and ask that the source be named —
-# _TW_PUBLIC_SOURCE_ZH is the line a report must carry. One request answers one stock-
+# use. Both sites' terms ask that the source be named — _TW_PUBLIC_SOURCE_ZH is the line a
+# report must carry; it claims no licence (the history is not in the open-data sets, only the
+# latest day is). One request answers one stock-
 # month, which is the monthly cache's own unit; neither site documents a rate limit, so
 # everything here (FinMind included) goes through one shared 1 request/s throttle.
 _TWSE_STOCK_DAY      = 'https://www.twse.com.tw/exchangeReport/STOCK_DAY'
 _TWSE_STOCK_DAY_ALL  = 'https://www.twse.com.tw/exchangeReport/STOCK_DAY_ALL'
 _TWSE_EXRIGHT        = 'https://www.twse.com.tw/rwd/zh/exRight/TWT49U'
+_TWSE_REDUCTION      = 'https://www.twse.com.tw/rwd/zh/reducation/TWTAUU'
+_TWSE_PAR_CHANGE     = 'https://www.twse.com.tw/rwd/zh/change/TWTB8U'
+_TWSE_ETF_SPLIT      = 'https://www.twse.com.tw/rwd/zh/split/TWTCAU'
 _TPEX_TRADING_STOCK  = 'https://www.tpex.org.tw/www/zh-tw/afterTrading/tradingStock'
 _TPEX_MAINBOARD      = 'https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes'
 _TPEX_EXRIGHT        = 'https://www.tpex.org.tw/www/zh-tw/bulletin/exDailyQ'
+_TPEX_REDUCTION      = 'https://www.tpex.org.tw/www/zh-tw/bulletin/revivt'
+_TPEX_PAR_CHANGE     = 'https://www.tpex.org.tw/www/zh-tw/bulletin/pvChgRslt'
+_TPEX_ETF_SPLIT      = 'https://www.tpex.org.tw/www/zh-tw/bulletin/etfSplitRslt'
+_TPEX_ETF_REV_SPLIT  = 'https://www.tpex.org.tw/www/zh-tw/bulletin/etfRvsRslt'
 _FINMIND_DATA        = 'https://api.finmindtrade.com/api/v4/data'
 _TWSE_STOCK_DAY_FROM = '2010-01'      # STOCK_DAY: 「查詢日期小於99年1月4日」 before this
-_TW_PUBLIC_SOURCE_ZH = '資料來源:臺灣證券交易所、證券櫃檯買賣中心(政府資料開放授權)'
-_TW_PUBLIC_SOURCE_EN = 'Source: Taiwan Stock Exchange, Taipei Exchange (Open Government Data License)'
+_TW_PUBLIC_SOURCE_ZH = '資料來源:臺灣證券交易所、證券櫃檯買賣中心'
+_TW_PUBLIC_SOURCE_EN = 'Source: Taiwan Stock Exchange, Taipei Exchange'
 _TW_PUBLIC_HEADERS   = {'User-Agent': 'Mozilla/5.0 (compatible; blave-agent; +https://blave.org)'}
 _TW_PUBLIC_LIMITER   = _RateLimiter(1, 1.0)
 # twse.com.tw on its own, slower bucket: it blocks an IP at roughly one request a second (no
@@ -1940,17 +2712,21 @@ class TwPublicUnavailable(RuntimeError):
 
 
 def _twstock_daily_source():
-    """'public' (exchange → FinMind free → Blave) or 'blave' (the Blave endpoint only).
+    """'cdn' (Blave CDN → Blave → exchange → FinMind free), 'public' (exchange → FinMind free →
+    Blave) or 'blave' (the Blave endpoint only).
 
-    The free sources run only on the user's own computer: the desktop build marks itself
-    with BLAVE_AGENT_LOCAL=1 (shell/daemon.js, runtime/agent_turn.py — the same flag
-    lib/venue.py reads), and there the chain is the default; a cloud fleet machine (flag
-    absent) stays on Blave exactly as before, so no Blave server ever hits twse.com.tw,
-    tpex.org.tw or FinMind. BLAVE_TWSTOCK_DAILY_SOURCE=public|blave overrides either way."""
+    'cdn' is the default on every machine, single stock and batch alike: download.blave.org is
+    Blave's own copy, faster than the endpoint and the same numbers. The free sources behind it
+    (twse.com.tw, tpex.org.tw, FinMind) run only on the user's own computer — the desktop build
+    marks itself with BLAVE_AGENT_LOCAL=1 (shell/daemon.js, runtime/agent_turn.py, the flag
+    tw_market_public_allowed reads) — so on a cloud fleet machine the chain is CDN → Blave and
+    no Blave server ever hits the exchanges or FinMind: no exchange tail while the CDN is late,
+    the holiday table instead of an exchange probe. BLAVE_TWSTOCK_DAILY_SOURCE=cdn|public|blave
+    overrides either way."""
     forced = os.environ.get('BLAVE_TWSTOCK_DAILY_SOURCE', '').strip().lower()
-    if forced in ('public', 'blave'):
+    if forced in ('cdn', 'public', 'blave'):
         return forced
-    return 'public' if os.environ.get('BLAVE_AGENT_LOCAL') == '1' else 'blave'
+    return 'cdn'
 
 
 def _tw_public_session():
@@ -2076,7 +2852,7 @@ def _tw_public_market(stock_id):
     so the two files are re-fetched only on a miss, at most once a day."""
     path = _tw_market_file()
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(_read_text(path))
     except Exception:
         data = {}
 
@@ -2100,8 +2876,11 @@ def _write_market_file(data):
     path = _tw_market_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = _tmp_path(path)
-    tmp.write_text(json.dumps(data, ensure_ascii=False))
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False))
+        _winreplace.atomic_replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _tw_public_probe_market(stock_id, ym):
@@ -2112,7 +2891,7 @@ def _tw_public_probe_market(stock_id, ym):
             continue
         if not fetch(stock_id, ym).empty:
             try:
-                data = json.loads(_tw_market_file().read_text())
+                data = json.loads(_read_text(_tw_market_file()))
             except Exception:
                 data = {}
             data.setdefault('resolved', {})[stock_id] = market
@@ -2121,37 +2900,89 @@ def _tw_public_probe_market(stock_id, ym):
     raise TwPublicUnavailable(f'{stock_id}: no rows on TWSE or TPEx for {ym}')
 
 
-def _twse_exright_rows(year, end_day):
-    r = _tw_public_get(_TWSE_EXRIGHT, {'response': 'json', 'startDate': f'{year}0101',
-                                       'endDate': end_day.replace('-', '')})
-    j = r.json()
-    stat = str(j.get('stat', ''))
-    if stat != 'OK':
-        if '沒有符合條件' in stat:
-            return []
-        raise TwPublicUnavailable(f'TWSE TWT49U {year}: {stat[:60]}')
-    # 資料日期, 股票代號, 股票名稱, 除權息前收盤價, 除權息參考價, …
-    return [(_roc_date(x[0]), x[1].strip(), _tw_num(x[3]), _tw_num(x[4])) for x in j.get('data', [])]
+# Every exchange table whose (前收盤, 參考價) pair is a price-continuity break: 除權息, 減資
+# (退還股款／彌補虧損), 變更面額 and ETF 分割／反分割. Each answers a whole year per request; the
+# first column is the trading day the new reference applies (ex-date / 恢復買賣日期).
+# TWTAUU refuses a start before 2011-01-01 — earlier years are simply not covered there.
+_TW_ADJ_TABLES = {
+    'twse': (('exright', _TWSE_EXRIGHT), ('reduction', _TWSE_REDUCTION),
+             ('par', _TWSE_PAR_CHANGE), ('split', _TWSE_ETF_SPLIT)),
+    'tpex': (('exright', _TPEX_EXRIGHT), ('reduction', _TPEX_REDUCTION), ('par', _TPEX_PAR_CHANGE),
+             ('split', _TPEX_ETF_SPLIT), ('revsplit', _TPEX_ETF_REV_SPLIT)),
+}
+_TW_ADJ_FIRST_YEAR = {_TWSE_REDUCTION: 2011}
+_TW_ADJ_DATE  = ('資料日期', '除權息日期', '恢復買賣日期')
+_TW_ADJ_CODE  = ('股票代號', '證券代號', 'ETF代號', '代號')
+_TW_ADJ_PREV  = ('除權息前收盤價', '停止買賣前收盤價格', '最後交易日之收盤價格')
+_TW_ADJ_REF   = ('除權息參考價', '恢復買賣參考價', '減資恢復買賣開始日參考價格', '恢復買賣開始參考價')
 
 
-def _tpex_exright_rows(year, end_day):
-    r = _tw_public_get(_TPEX_EXRIGHT, {'startDate': f'{year}/01/01', 'endDate': end_day.replace('-', '/'),
-                                       'response': 'json'})
-    tables = r.json().get('tables') or []
-    if not tables:
-        raise TwPublicUnavailable(f'TPEx exDailyQ {year}: no tables in the answer')
-    # 除權息日期, 代號, 名稱, 除權息前收盤價, 除權息參考價, …
-    return [(_roc_date(x[0]), x[1].strip(), _tw_num(x[3]), _tw_num(x[4])) for x in tables[0].get('data', [])]
+def _tw_roc_compact(s):
+    """'1080909' / '990104' (TPEx 減資 and 面額 tables) or any _roc_date form → Timestamp."""
+    t = str(s).strip()
+    if t.isdigit() and len(t) in (6, 7):
+        return pd.Timestamp(year=int(t[:-4]) + 1911, month=int(t[-4:-2]), day=int(t[-2:]))
+    return _roc_date(t)
+
+
+def _tw_adj_table_rows(url, fields, data):
+    """Rows of one corporate-action table → (date, stock_id, prev_close, ref_price), columns
+    found by their published names. A 減資並現金增資 row carries a 除權參考價 that replaces
+    the resumption reference on that day."""
+    f = [re.sub(r'\s+', '', str(x)) for x in fields]
+
+    def col(names):
+        for n in names:
+            if n in f:
+                return f.index(n)
+        raise TwPublicUnavailable(f'{url}: unrecognized columns {f[:6]}')
+    i_d, i_c, i_p, i_r = col(_TW_ADJ_DATE), col(_TW_ADJ_CODE), col(_TW_ADJ_PREV), col(_TW_ADJ_REF)
+    i_x = f.index('除權參考價') if '除權參考價' in f else None
+    rows = []
+    for x in data:
+        ref = _tw_num(x[i_r])
+        if i_x is not None and _tw_num(x[i_x]) > 0:
+            ref = _tw_num(x[i_x])
+        rows.append((_tw_roc_compact(x[i_d]), str(x[i_c]).strip(), _tw_num(x[i_p]), ref))
+    return rows
+
+
+def _tw_adj_year_rows(market, year, end_day):
+    """All of one exchange's price-continuity events in `year` up to `end_day`."""
+    rows = []
+    for _kind, url in _TW_ADJ_TABLES[market]:
+        if year < _TW_ADJ_FIRST_YEAR.get(url, 0):
+            continue
+        if market == 'twse':
+            r = _tw_public_get(url, {'response': 'json', 'startDate': f'{year}0101',
+                                     'endDate': end_day.replace('-', '')})
+            j = r.json()
+            stat = str(j.get('stat', ''))
+            if stat != 'OK':
+                if '沒有符合條件' in stat:
+                    continue
+                raise TwPublicUnavailable(f'TWSE {url.rsplit("/", 1)[-1]} {year}: {stat[:60]}')
+            rows += _tw_adj_table_rows(url, j.get('fields') or [], j.get('data') or [])
+        else:
+            r = _tw_public_get(url, {'startDate': f'{year}/01/01', 'endDate': end_day.replace('-', '/'),
+                                     'response': 'json'})
+            tables = r.json().get('tables') or []
+            if not tables:
+                raise TwPublicUnavailable(f'TPEx {url.rsplit("/", 1)[-1]} {year}: no tables in the answer')
+            rows += _tw_adj_table_rows(url, tables[0].get('fields') or [], tables[0].get('data') or [])
+    return rows
 
 
 def _tw_exright_events(market, start, end):
-    """The exchange's whole-market 除權息計算結果表 (TWSE TWT49U / TPEx exDailyQ) rows with
-    ex-dates in [start, end]: index = ex-date, columns stock_id / prev_close / ref_price.
-    One parquet per month under cache/twstock_exright_{market}/: a past month is fetched
-    once (completed once if written before the month ended, like every monthly cache), the
-    current month re-fetched when older than an hour. Both sites answer a whole year per
-    request, so a missing month costs one request and fills the year's other months too."""
-    cache_dir = _CACHE_DIR / f'twstock_exright_{market}'
+    """The exchange's whole-market price-continuity events (_TW_ADJ_TABLES: 除權息, 減資, 變更面額,
+    ETF 分割／反分割) with dates in [start, end]: index = the day the new reference applies,
+    columns stock_id / prev_close / ref_price. One parquet per month under
+    cache/twstock_adjev_{market}/ (the 除權息-only twstock_exright_* months from before are
+    left unread): a past month is fetched once (completed once if written before the month
+    ended, like every monthly cache), the current month re-fetched when older than an hour.
+    Each table answers a whole year per request, so a missing month costs one request per
+    table and fills the year's other months too."""
+    cache_dir = _CACHE_DIR / f'twstock_adjev_{market}'
     cache_dir.mkdir(parents=True, exist_ok=True)
     today = datetime.now(_TPE)
     current_ym = today.strftime('%Y-%m')
@@ -2166,15 +2997,14 @@ def _tw_exright_events(market, start, end):
             return _written_before_month_end(path, ym)
         return time.time() - path.stat().st_mtime > 3600
 
-    rows_of = _twse_exright_rows if market == 'twse' else _tpex_exright_rows
     for year in sorted({ym[:4] for ym in months if _needs(ym)}):
-        rows = rows_of(year, min(f'{year}-12-31', today.strftime('%Y-%m-%d')))
+        rows = _tw_adj_year_rows(market, int(year), min(f'{year}-12-31', today.strftime('%Y-%m-%d')))
         df = pd.DataFrame(rows, columns=['date'] + _TW_EXRIGHT_COLS)
         df = df.astype({'stock_id': str, 'prev_close': float, 'ref_price': float})
         df.index = pd.DatetimeIndex(df.pop('date'), name='date')
         for ym in _iter_months(f'{year}-01', min(f'{year}-12', current_ym)):
             _atomic_to_parquet(df[df.index.strftime('%Y-%m') == ym], cache_dir / f'{ym}.parquet')
-    frames = [pd.read_parquet(cache_dir / f'{ym}.parquet') for ym in months]
+    frames = [_read_parquet(cache_dir / f'{ym}.parquet') for ym in months]
     out = pd.concat(frames) if frames else pd.DataFrame(columns=_TW_EXRIGHT_COLS)
     return out[(out.index >= pd.Timestamp(start)) & (out.index <= pd.Timestamp(end_str))]
 
@@ -2185,29 +3015,49 @@ def _tw_exright_for(stock_id, market, start, end):
     return events[events['stock_id'] == stock_id]
 
 
-def _tw_forward_adjust(df, events):
+def _tw_forward_adjust(df, events, first_bar=None, factor_out=None):
     """後復權 by the api's forward_adjust rule (api/tw/twstock/adjuster.py): rows before an
     ex-date keep their price, rows from the ex-date on are multiplied by 除權息前收盤價 ÷
     除權息參考價. For cash and stock dividends that is prev_close × (1 + stock_ratio) ÷
-    (prev_close − cash), the Blave factor; the exchange tables also carry other ex-rights
-    events (現金增資 and the like) that Blave's adjustment leaves out, so from such a date
-    the two series differ by that event's factor. An event with no bar before it in the
-    frame is skipped and OHLC is rounded to 2, both as there."""
+    (prev_close − cash). The api adjusts with these same exchange events, so the two series
+    agree except where the api falls back to its dividend formula on a bar no exchange event
+    reaches (mostly pre-2010 and 興櫃-era history), and on an event day before the CDN's
+    17:55 publish, when the api already has the morning-listed event and this frame does not.
+    An event with no bar before it is skipped and OHLC is rounded to 2, both as there; "before"
+    is the frame's first row, or `first_bar` (the stock's first day on the CDN) for a frame that
+    starts later — events from then to the frame's start still scale the whole frame.
+    `factor_out` (a list) receives the unrounded factor on the last row."""
     factor = pd.Series(1.0, index=df.index)
+    first = pd.Timestamp(first_bar) if first_bar else df.index[0]
     for ex_date, prev_close, ref in events[['prev_close', 'ref_price']].sort_index().itertuples():
-        if not (prev_close > 0 and ref > 0) or ex_date <= df.index[0]:
+        if not (prev_close > 0 and ref > 0) or ex_date <= first:
             continue
         factor[df.index >= ex_date] *= prev_close / ref
+    if factor_out is not None:
+        factor_out.append(float(factor.iloc[-1]) if len(factor) else 1.0)
     out = df.copy()
     cols = [c for c in ('Open', 'High', 'Low', 'Close') if c in out.columns]
     out[cols] = out[cols].mul(factor, axis=0).round(2)
     return out
 
 
+def _tw_last_final_utc(now=None):
+    """Naive-UTC instant of the latest weekday 17:35 Taipei (the exchanges' final daily
+    version, FEED_TIMING twstock_price) not after `now`."""
+    now = now or datetime.now(_TPE)
+    t = now.replace(hour=17, minute=35, second=0, microsecond=0)
+    if t > now:
+        t -= timedelta(days=1)
+    while t.weekday() >= 5:
+        t -= timedelta(days=1)
+    return t.astimezone(timezone.utc).replace(tzinfo=None)
+
+
 def _fetch_twstock_daily_public(stock_id, start, end, adjust=False):
     """Daily OHLCV for one stock from its own exchange — TWSE STOCK_DAY (listed, 2010-01-04
     on) or TPEx tradingStock (OTC) — month by month through the monthly cache: a past month
-    is fetched once, the current month re-fetched per call. adjust=True forward-adjusts with
+    is fetched once, the current month re-fetched only when its file predates the latest
+    17:35 Taipei final (_tw_last_final_utc). adjust=True forward-adjusts with
     the exchange's 除權息計算結果表 (_tw_forward_adjust). Raises TwPublicUnavailable / a
     requests error when the exchange cannot serve it; the caller falls back."""
     # A window that has not happened yet (end left to us, start past Taipei tomorrow) is an
@@ -2224,7 +3074,7 @@ def _fetch_twstock_daily_public(stock_id, start, end, adjust=False):
         lambda s, e: _fetch_twstock_daily_public_raw(stock_id, market, s, e), start, end,
         # TWSE says 「沒有符合條件」 for a month the id had no rows — and, unverified, maybe
         # when it throttles too; an empty month is re-asked once a day, never cached for good
-        empty_marker_ttl_hours=24, month_by_month=True)
+        empty_marker_ttl_hours=24, month_by_month=True, present_fresh_after=_tw_last_final_utc())
     if adjust and not df.empty:
         df = _tw_forward_adjust(df, _tw_exright_for(stock_id, market, start, end))
     df.attrs['source'] = 'TWSE' if market == 'twse' else 'TPEx'
@@ -2261,17 +3111,720 @@ def _fetch_twstock_daily_free(stock_id, start, end, adjust=False):
     return df
 
 
+# ── Daily bars from the Blave CDN (desktop) ───────────────────────────────────
+# The same exchange numbers as the path above, collected once a day by Blave from TWSE
+# MI_INDEX / TPEx dailyQuotes (whole-market day files) and published as one parquet per stock
+# at download.blave.org — five cold stocks cost five GETs instead of ~200 throttled exchange
+# requests each. Files carry the exchanges' raw OHLCV plus their own (前收盤, 參考價) events
+# (除權息, 減資, 變更面額, ETF 分割); adjustment is _tw_forward_adjust, as on the exchange path.
+# Attribution is unchanged: the data is the exchanges', so anything citing it carries
+# _TW_PUBLIC_SOURCE_ZH / _EN.
+_TW_CDN_BASE        = os.environ.get('BLAVE_TWSTOCK_CDN_BASE', 'https://download.blave.org/data/twstock/daily/v1/')
+_TW_CDN_SCHEMA      = 'twstock-daily-v1'
+_TW_CDN_FIRST_DAY   = '2010-01-04'
+_TW_CDN_RECHECK_S   = 600           # a manifest behind the expected day is re-asked at most this often
+_TW_CDN_PUBLISHED   = (18, 5)       # Taipei: published 17:55 after the exchanges' 17:30 final + 10 min cache
+_TW_CDN_WHOLE_MARKET_IDS = 40       # a batch above this reads the whole-market year files
+_TW_CDN_SESSION     = None
+
+
+class TwCdnUnavailable(TwPublicUnavailable):
+    """The Blave CDN cannot serve this request (unreachable, switched off, id or range not on
+    it) — the caller moves on to the next source."""
+
+
+def _tw_cdn_dir():
+    return _CACHE_DIR / 'twstock_cdn'
+
+
+def _tw_cdn_get(key, etag=None, base=None):
+    """GET one CDN file (under `base`, default the 台股 CDN) → (body or None when 304, etag).
+    Raises TwCdnUnavailable."""
+    global _TW_CDN_SESSION
+    if _TW_CDN_SESSION is None:
+        _TW_CDN_SESSION = requests.Session()
+    headers = dict(_TW_PUBLIC_HEADERS)
+    if etag:
+        headers['If-None-Match'] = etag
+    for attempt in range(2):
+        try:
+            r = _TW_CDN_SESSION.get((base or _TW_CDN_BASE) + key, headers=headers, timeout=30)
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            if attempt:
+                raise TwCdnUnavailable(f'{key}: {type(e).__name__}') from e
+            time.sleep(1)
+            continue
+        if r.status_code == 304:
+            return None, etag
+        if r.status_code == 200:
+            return r.content, r.headers.get('ETag')
+        if r.status_code < 500 or attempt:
+            raise TwCdnUnavailable(f'{key}: HTTP {r.status_code}')
+        time.sleep(1)
+
+
+def _tw_cdn_write(path, body, meta):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _tmp_path(path)
+    try:
+        tmp.write_bytes(body)
+        _winreplace.atomic_replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    side = path.with_name(path.name + '.meta.json')
+    tmp = _tmp_path(side)
+    try:
+        tmp.write_text(json.dumps(meta))
+        _winreplace.atomic_replace(tmp, side)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _tw_cdn_meta(path):
+    try:
+        return json.loads(_read_text(path.with_name(path.name + '.meta.json')))
+    except Exception:
+        return {}
+
+
+def _tw_cdn_expected_asof(now=None, published=None):
+    """The latest weekday whose CDN publication time (`published`, default the 台股 CDN's) has
+    passed — what a fresh manifest's `asof` should be unless that day was a holiday."""
+    now = now or datetime.now(_TPE)
+    hm = published or _TW_CDN_PUBLISHED
+    d = now.date() if (now.hour, now.minute) >= hm else now.date() - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d.strftime('%Y-%m-%d')
+
+
+def _tw_official_expected_day(now=None):
+    """The latest weekday whose exchange bar is final (FEED_TIMING twstock_price, 17:35)."""
+    now = now or datetime.now(_TPE)
+    d = now.date() if (now.hour, now.minute) >= (17, 35) else now.date() - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d.strftime('%Y-%m-%d')
+
+
+class _CdnSpec:
+    """One Blave CDN data set: where it is cached, how a file is fetched, what its manifest must
+    carry, when a day is published. Callables, read at call time, so a test that replaces
+    _tw_cdn_get / _tw_cdn_dir reaches every helper."""
+
+    def __init__(self, cache_dir, get, schema, keys, expected_asof):
+        self.cache_dir, self.get, self.schema = cache_dir, get, schema
+        self.keys, self.expected_asof = keys, expected_asof
+
+
+_TW_CDN_SPEC = _CdnSpec(lambda: _tw_cdn_dir(), lambda key, etag=None: _tw_cdn_get(key, etag),
+                        _TW_CDN_SCHEMA, ('asof', 'stocks', 'years', 'files'),
+                        lambda: _tw_cdn_expected_asof())
+
+
+def _tw_cdn_manifest(spec=None):
+    """The CDN manifest (`spec`, default the 台股 CDN), cached; re-asked (conditional GET) only
+    while its `asof` is behind the expected day, at most every _TW_CDN_RECHECK_S. Raises
+    TwCdnUnavailable when there is none or Blave switched the CDN off (`enabled: false` sends
+    every desktop back to the exchange path within the hour — a fresh manifest is still
+    re-asked hourly)."""
+    spec = spec or _TW_CDN_SPEC
+    path = spec.cache_dir() / 'manifest.json'
+    meta = _tw_cdn_meta(path)
+    try:
+        cached = json.loads(_read_text(path))
+    except Exception:
+        cached = None
+    age = time.time() - meta.get('checked_at', 0)
+    stale = (cached is None or cached.get('asof', '') < spec.expected_asof())
+    if (stale and age > _TW_CDN_RECHECK_S) or age > 3600:
+        try:
+            body, etag = spec.get('manifest.json', meta.get('etag') if cached else None)
+            if body is not None:
+                try:
+                    fresh = json.loads(body)
+                except ValueError as e:
+                    raise TwCdnUnavailable(f'manifest is not JSON ({e})') from e
+                if fresh.get('schema') != spec.schema or not all(k in fresh for k in spec.keys):
+                    raise TwCdnUnavailable(f"manifest schema {fresh.get('schema')!r} or keys not understood")
+                cached = fresh
+                _tw_cdn_write(path, body, {'etag': etag, 'checked_at': time.time()})
+            else:
+                _tw_cdn_write(path, _read_bytes(path), {'etag': etag, 'checked_at': time.time()})
+        except TwCdnUnavailable:
+            # remember the miss too, or every stock call of a backtest re-asks a dead CDN
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.with_name(path.name + '.meta.json').write_text(
+                json.dumps({**meta, 'checked_at': time.time()}))
+            if cached is None:
+                raise
+    if cached is None:
+        raise TwCdnUnavailable('no manifest')
+    if not cached.get('enabled'):
+        raise TwCdnUnavailable('switched off by Blave (manifest enabled=false)')
+    return cached
+
+
+def _tw_cdn_parquet(key, body):
+    """Refuse a body that is not a readable parquet before it reaches the cache."""
+    try:
+        return pq.read_table(io.BytesIO(body))
+    except Exception as e:
+        raise TwCdnUnavailable(f'{key}: unreadable file ({type(e).__name__})') from e
+
+
+def _tw_cdn_stock_file(stock_id, manifest):
+    """One stock's CDN file → (raw DataFrame, events list, last day actually in the file).
+    Downloaded when the cached copy's own last day is before the manifest's last day for the
+    id. The cached copy's last day is read from the file, never copied from the manifest: a
+    CDN edge can still serve the previous version for a few minutes after a publication,
+    and that copy must not count as current."""
+    entry = manifest['stocks'].get(stock_id)
+    if entry is None:
+        raise TwCdnUnavailable(f'{stock_id} is not on the CDN')
+    key = f'stock/{stock_id}.parquet'
+    path = _tw_cdn_dir() / 'stock' / f'{stock_id}.parquet'
+    meta = _tw_cdn_meta(path)
+    if not path.exists() or meta.get('last', '') < entry[2]:
+        body, etag = _tw_cdn_get(key, meta.get('etag') if path.exists() else None)
+        if body is not None:
+            table = _tw_cdn_parquet(key, body)
+            dates = table.column('date').to_pandas()
+            last = str(pd.Timestamp(dates.max()).date()) if len(dates) else ''
+            _tw_cdn_write(path, body, {'etag': etag, 'last': last})
+    try:
+        table = _read_table(path)
+    except Exception as e:
+        raise TwCdnUnavailable(f'{key}: unreadable cached file ({type(e).__name__})') from e
+    events = json.loads((table.schema.metadata or {}).get(b'blave.events', b'[]'))
+    return table.to_pandas(), events, _tw_cdn_meta(path).get('last', '')
+
+
+def _tw_cdn_events_frame(events, end):
+    """[[date, prev_close, ref_price, kind], …] → the frame _tw_forward_adjust takes. Every
+    event up to `end`, not from the window's start: see _tw_cdn_adjust_fill."""
+    ev = pd.DataFrame([(pd.Timestamp(d), float(p), float(r)) for d, p, r, *_ in events],
+                      columns=['date', 'prev_close', 'ref_price']).set_index('date')
+    ev.insert(0, 'stock_id', '')
+    end_ts = pd.Timestamp(end) if end else pd.Timestamp.max
+    return ev[ev.index <= end_ts]
+
+
+def _tw_cdn_bars(raw, fill=True):
+    """CDN rows → the fetch_twstock_price frame, built exactly as _tw_daily_frame builds it
+    (untraded prices null → forward-filled). fill=False keeps the untraded rows null, for a
+    frame that is adjusted before it is filled (_tw_cdn_adjust_fill)."""
+    if raw.empty:
+        return pd.DataFrame(columns=_TW_DAILY_COLS)
+    df = pd.DataFrame({'Open': raw['open'].values, 'High': raw['high'].values, 'Low': raw['low'].values,
+                       'Close': raw['close'].values, 'Volume': raw['volume'].values},
+                      index=pd.DatetimeIndex(pd.to_datetime(raw['date']), name='date')).sort_index()
+    df = df.astype(float).replace(0, float('nan'))
+    return df.ffill() if fill else df
+
+
+def _tw_cdn_adjust_fill(df, events, adjust, first_bar):
+    """Unfilled CDN bars → adjusted (when asked), then forward-filled.
+
+    The factors accumulate from the stock's first CDN day (`first_bar`, 2010-01-04 at the
+    earliest), whatever the window: a stock gets one adjusted series, so two backtests with
+    different starts see the same prices on the days they share. It is not the Blave endpoint's
+    series: that one accumulates from before 2010 (and through 興櫃 days the CDN does not carry)
+    and each is rounded to 2 decimals on its own level, so the ratio between them drifts and a
+    low-priced stock's daily returns differ (6235, 2609: up to ~0.4% a day). The two are never
+    joined as they are — a late CDN takes only its missing days from Blave, put on this base
+    (_tw_blave_tail). attrs['tw_factor'] is the unrounded factor on the last row, for that.
+
+    Adjusting first is what
+    the Blave endpoint does: a halted day has no price there, so an ex-date that falls inside a
+    halt (6242 2016-08-31, 1805 2011-09-08 減資) shows the last traded adjusted price until the
+    stock trades again. Filling first would carry the pre-event price into the event day and
+    put a fake jump there, undone on the resumption day."""
+    factor = [1.0]
+    if adjust and not df.empty:
+        df = _tw_forward_adjust(df, events, first_bar, factor)
+    df = df.ffill()
+    df.attrs['tw_factor'] = factor[-1]
+    return df
+
+
+def _tw_slice(df, start, end):
+    end_ts = pd.Timestamp(end) + pd.Timedelta(days=1) if end else pd.Timestamp.max
+    return df[(df.index >= pd.Timestamp(start)) & (df.index < end_ts)]
+
+
+def _fetch_twstock_daily_cdn(stock_id, start, end, adjust=False):
+    """Daily OHLCV for one stock from the Blave CDN (the exchanges' numbers, see the block
+    comment). Final days the CDN has not published yet (17:35–18:05 on a trading day, or a late
+    publication) are filled from the exchange path for those days only — on the desktop; a
+    cloud machine never asks the exchange and leaves that to its caller (_tw_cdn_lagging).
+    attrs['asof'] = the day
+    the frame is complete through (the CDN's asof, or the latest 17:35 final once the exchange
+    answered for the days after it). Raises TwCdnUnavailable when the CDN cannot serve the
+    request; the caller falls back."""
+    if end is None and (datetime.now(_TPE) + timedelta(days=1)).strftime('%Y-%m-%d') < start:
+        df = _tw_daily_frame([])
+        df.attrs['source'] = 'TWSE/TPEx'
+        return df
+    manifest = _tw_cdn_manifest()
+    if start < manifest.get('first_day', _TW_CDN_FIRST_DAY):
+        raise TwCdnUnavailable(f'the CDN starts {_TW_CDN_FIRST_DAY} (asked from {start})')
+    raw, events, file_last = _tw_cdn_stock_file(stock_id, manifest)
+    entry = manifest['stocks'][stock_id]
+    market = entry[0]
+    df = _tw_cdn_bars(raw, fill=False)
+    # an edge copy older than the manifest says: its own last day is what we have
+    asof = min(manifest['asof'], file_last) if file_last < entry[2] else manifest['asof']
+    ev = _tw_cdn_events_frame(events, end)
+    want_to = end or datetime.now(_TPE).strftime('%Y-%m-%d')
+    complete = asof
+    final = _tw_official_expected_day()
+    if want_to > asof and final > asof and tw_market_public_allowed():
+        tail_start = (pd.Timestamp(asof) + pd.Timedelta(days=1)).strftime('%Y-%m-%d')
+        try:
+            extra = _fetch_twstock_daily_public(stock_id, tail_start, end, adjust=False)
+            # before 17:35 the exchange already shows today's 14:00 / 15:30 version: not final
+            idx = pd.DatetimeIndex(extra.index)   # an empty answer has a plain index
+            extra = extra[(idx > pd.Timestamp(asof)) & (idx <= pd.Timestamp(final))]
+            if not extra.empty:
+                df = pd.concat([df, extra[_TW_DAILY_COLS]])
+                if adjust:
+                    ev = pd.concat([ev, _tw_exright_for(stock_id, market, tail_start, end)])
+            complete = final
+        except Exception as e:
+            print(f"  ⚠️  {stock_id} daily bars: days after the CDN's {asof} not available from the exchange "
+                  f"({type(e).__name__}: {str(e)[:120]}) — serving through {asof}")
+    df = _tw_slice(_tw_cdn_adjust_fill(df, ev, adjust, entry[1]), start, end)
+    df.attrs['source'] = 'TWSE' if market == 'twse' else 'TPEx'
+    df.attrs['via'] = 'Blave CDN'
+    df.attrs['asof'] = complete
+    return df
+
+
+def _tw_cdn_hashed(key, manifest, covered_from=None, spec=None):
+    """A whole-market file (year/<YYYY>.parquet, recent.parquet, events.parquet) checked by the
+    sha256 the manifest names for it: downloaded until the bytes match (an edge copy from
+    before the publication does not), then served from the cache. covered_from (the open
+    year): a cached copy whose own last day reaches it is kept even if the year has grown
+    since — recent.parquet carries those days, so a whole-market user does not re-download
+    the open year every day."""
+    spec = spec or _TW_CDN_SPEC
+    want = manifest['files'].get(key)
+    if want is None:
+        raise TwCdnUnavailable(f'{key} is not in the manifest')
+    path = spec.cache_dir() / key
+    meta = _tw_cdn_meta(path)
+    if path.exists() and covered_from and meta.get('last', '') >= covered_from:
+        return path
+    if not path.exists() or meta.get('sha256') != want:
+        body, etag = spec.get(key, meta.get('etag') if path.exists() else None)
+        if body is not None:
+            table = _tw_cdn_parquet(key, body)
+            got = hashlib.sha256(body).hexdigest()
+            if got != want:
+                print(f"  ⚠️  {key}: the CDN served a copy older than its manifest — using it, asking again next call")
+            last = ''
+            if 'date' in table.column_names and table.num_rows:
+                last = str(pd.Timestamp(table.column('date').to_pandas().max()).date())
+            _tw_cdn_write(path, body, {'etag': etag if got == want else None, 'sha256': got, 'last': last})
+    return path
+
+
+def _tw_cdn_whole_market(ids, start, end, manifest):
+    """Rows for `ids` from the whole-market year files + recent.parquet and the events table,
+    each checked against the manifest's sha256. → (rows with stock_id, events frame)."""
+    last = min(end or manifest['asof'], manifest['asof'])
+    want = [y for y in sorted(manifest['years']) if y.isdigit() and len(y) == 4 and start[:4] <= y <= last[:4]]
+    frames = []
+    for y in want:
+        info = manifest['years'][y]
+        path = _tw_cdn_hashed(f'year/{y}.parquet', manifest,
+                              None if info.get('immutable') else manifest.get('recent_from'))
+        frames.append(_read_table(path, filters=[('stock_id', 'in', list(ids))]).to_pandas())
+    recent = _tw_cdn_hashed('recent.parquet', manifest)
+    events = _tw_cdn_hashed('events.parquet', manifest)
+    frames.append(_read_table(recent, filters=[('stock_id', 'in', list(ids))]).to_pandas())
+    rows = pd.concat(frames, ignore_index=True)
+    rows['date'] = pd.to_datetime(rows['date'])
+    rows = rows.drop_duplicates(['stock_id', 'date'], keep='last')
+    ev = _read_parquet(events)
+    ev = ev[ev['stock_id'].isin(ids)]
+    return rows, ev
+
+
+def _tw_cdn_refuse_behind(frames, end, manifest, due_hm, label):
+    """CDN frames ({id: df}) that stop before the latest 17:35 final the window asks for (a late
+    CDN the exchange could not fill in): FeedNotPublished in a live scope — a live tick (incl.
+    wait_for_bar's priming) must not compute on the older day while Blave-access machines have
+    the final one — else a ⚠️ line; attrs['asof'] names the day either way."""
+    behind, need = _tw_cdn_behind(frames, end, manifest)
+    if not behind:
+        return
+    asof = min(frames[sid].attrs['asof'] for sid in behind)
+    if _live_feeds:
+        global _feed_refused
+        due = pd.Timestamp(f"{need} {'%02d:%02d' % due_hm}", tz='Asia/Taipei')
+        err = FeedNotPublished('twstock_price', need, due, pd.Timestamp(asof))
+        if _feed_refused is None:
+            _feed_refused = err
+        raise err
+    print(f"  ⚠️  {label}: Blave CDN data ends {asof}, the latest exchange final is {need} — "
+          f"{len(behind)} of {len(frames)} id(s) served through {asof} (df.attrs['asof'])")
+
+
+def _tw_cdn_behind(frames, end, manifest):
+    """→ (ids whose CDN frame stops before the latest 17:35 final the window asks for, that day)."""
+    need = min(end or datetime.now(_TPE).strftime('%Y-%m-%d'), _tw_official_expected_day())
+    if not manifest:
+        return [], need
+    # an id that did not trade on the CDN's last day (suspended, delisted) says nothing about lag
+    return sorted(sid for sid, df in frames.items()
+                  if sid in manifest['stocks'] and _tw_cdn_traded_last_day(sid, manifest)
+                  and df.attrs.get('via') == 'Blave CDN' and df.attrs.get('asof', need) < need), need
+
+
+def _tw_cdn_traded_last_day(sid, manifest):
+    return manifest['stocks'][sid][2] >= manifest['asof']
+
+
+def tw_not_trading(ids, day=None):
+    """Of `ids`, the stocks the cached CDN manifest lists that are absent from `day`'s exchange
+    daily table (default: its last day) — delisted, or halted the whole day: no bar is coming for
+    them. A listed stock with no trades that day keeps its table row (close null), so it counts
+    as trading here; only lib.bar_ready's 30-day rule catches one that stays untraded. Empty
+    while the manifest does not reach `day` yet: a stock halted the day before may trade on it,
+    and its bar then comes with the CDN's next file. Reads the cached file only, never the
+    network; empty without one. lib.bar_ready's `inactive` for a Taiwan Type C universe."""
+    try:
+        manifest = json.loads(_read_text(_tw_cdn_dir() / 'manifest.json'))
+        if day is not None and manifest['asof'] < day:
+            return set()
+        if day is None:
+            return {str(i) for i in ids if str(i) in manifest['stocks']
+                    and not _tw_cdn_traded_last_day(str(i), manifest)}
+        return {str(i) for i in ids if str(i) in manifest['stocks'] and manifest['stocks'][str(i)][2] < day}
+    except Exception:
+        return set()
+
+
+def _tw_cdn_lagging(frames, end, manifest, headers):
+    """Ids whose CDN frame is short of the latest final — the caller asks Blave for the missing
+    days (_tw_blave_tail), which it has from 17:35, before the CDN publishes. On a cloud machine
+    (no exchange to fill or probe with) a gap whose weekdays are all closed in the holiday table
+    is no gap: those frames' attrs['asof'] move up to the final day and nothing lags. An unknown
+    table counts as a session, so the worst case is a Blave call, never a short frame taken as
+    complete."""
+    behind, need = _tw_cdn_behind(frames, end, manifest)
+    if not behind or tw_market_public_allowed():
+        return behind
+    since = min(frames[sid].attrs['asof'] for sid in behind)
+    days = pd.bdate_range(pd.Timestamp(since) + pd.Timedelta(days=1), pd.Timestamp(need))
+    if any(is_tw_trading_day(d, headers) is not False for d in days):
+        return behind
+    for sid in behind:
+        frames[sid].attrs['asof'] = need
+    return []
+
+
+def _tw_tail_events(raw_close, adj_close):
+    """Cumulative event factor on each day after the first of `raw_close`, read from how the
+    Blave adjusted close moves against the raw one; a move within the 2-decimal rounding of the
+    adjusted prices is no event. None when the adjusted series lacks one of those days."""
+    if adj_close is None:
+        return None
+    a = adj_close.reindex(raw_close.index)
+    if a.isna().any() or raw_close.isna().any() or (raw_close <= 0).any():
+        return None
+    step = (a / a.shift()) / (raw_close / raw_close.shift())
+    bound = 0.005 * (1 / a + 1 / a.shift()) * 1.01 + 1e-9
+    return step.where((step - 1).abs() > bound, 1.0).iloc[1:].cumprod()
+
+
+def _tw_blave_tail(frames, ids, end, adjust, fetch):
+    """The days a lagging CDN frame lacks (`ids` in `frames`, each from its attrs['asof'] to the
+    latest 17:35 final), from Blave, on the CDN's adjustment base; frames are replaced in place.
+    The history stays the CDN's: Blave's adjusted series is on another base (see
+    _tw_cdn_adjust_fill), so joining it as it is would make a backtest's returns depend on the
+    hour it ran. A tail day is Blave's raw bar × the CDN frame's factor on its last day
+    (attrs['tw_factor']) × any event Blave's adjusted series shows since — on a day with no event,
+    the very number the CDN publishes. fetch(ids, start, adjust) → {id: Blave frame}; it may raise.
+
+    attrs['asof'] becomes the tail's last day, or the latest final when Blave has that day for
+    some id of the same request on the same exchange (an id without it did not trade). An id Blave has no bar for on
+    the CDN's last day (nothing to join on), or no adjusted day to read an event from, is left
+    as it was — _tw_cdn_refuse_behind then sees it short."""
+    cap = min(end, _tw_official_expected_day()) if end else _tw_official_expected_day()
+    groups = {}
+    for sid in ids:
+        groups.setdefault(frames[sid].attrs['asof'], []).append(sid)
+    for asof, group in groups.items():
+        raw = fetch(group, asof, False)
+        adj = fetch(group, asof, True) if adjust else {}
+        tails = {}
+        for sid in group:
+            df, r = frames[sid], raw.get(sid)
+            if r is None or pd.Timestamp(asof) not in r.index or (adjust and 'tw_factor' not in df.attrs):
+                continue
+            r = r[(r.index >= pd.Timestamp(asof)) & (r.index <= pd.Timestamp(cap))]
+            tail = r[r.index > pd.Timestamp(asof)].reindex(columns=df.columns)
+            if adjust and not tail.empty:
+                a = adj.get(sid)
+                ev = _tw_tail_events(r['Close'], None if a is None or a.empty else a['Close'])
+                if ev is None:
+                    continue
+                cols = [c for c in ('Open', 'High', 'Low', 'Close') if c in tail.columns]
+                tail[cols] = tail[cols].mul(ev * df.attrs['tw_factor'], axis=0).round(2)
+            tails[sid] = tail
+        # per market: Blave takes each exchange's closing file on its own, one can be in while
+        # the other is not
+        reached = {frames[sid].attrs.get('source') for sid, t in tails.items()
+                   if not t.empty and t.index[-1] == pd.Timestamp(cap)}
+        for sid, tail in tails.items():
+            df = frames[sid]
+            if df.attrs.get('source') in reached:
+                upto = cap
+            elif not tail.empty:
+                upto = str(tail.index[-1].date())
+            else:
+                continue
+            out = pd.concat([df, tail]) if not tail.empty else df.copy()
+            out.attrs = {**df.attrs, 'asof': upto, 'tail_via': 'Blave',
+                         'tail_from': str(tail.index[0].date()) if not tail.empty else None}
+            frames[sid] = out
+
+
+def _tw_final_only(df):
+    """Drop a bar after the latest 17:35 final: before then the exchange shows today's 14:00 /
+    15:30 version, which a CDN-served id never carries."""
+    return df[pd.DatetimeIndex(df.index) <= pd.Timestamp(_tw_official_expected_day())]
+
+
+def _tw_cdn_whole_complete(ids, end, manifest):
+    """The day whole-market rows are complete through: the manifest's asof, or the latest 17:35
+    final when the exchange shows no session after it (a holiday). A few listed ids are probed
+    rather than every one — the probe only tells "the CDN is late" from "there was no session"."""
+    asof, final = manifest['asof'], _tw_official_expected_day()
+    recent_last = _tw_cdn_meta(_tw_cdn_dir() / 'recent.parquet').get('last') or asof
+    if recent_last < asof:
+        return recent_last   # an edge copy from before the publication: its own last day
+    if (end or datetime.now(_TPE).strftime('%Y-%m-%d')) <= asof or final <= asof:
+        return asof
+    if not tw_market_public_allowed():
+        return asof   # cloud: no exchange probe; _tw_cdn_lagging reads the holiday table instead
+    after = (pd.Timestamp(asof) + pd.Timedelta(days=1)).strftime('%Y-%m-%d')
+    for sid in [i for i in ids if manifest['stocks'][i][2] == asof][:3]:
+        try:
+            got = _fetch_twstock_daily_public(sid, after, end, adjust=False)
+        except Exception:
+            return asof
+        idx = pd.DatetimeIndex(got.index)
+        if ((idx > pd.Timestamp(asof)) & (idx <= pd.Timestamp(final))).any():
+            return asof
+    return final
+
+
+def _twstock_cdn_frames(on_cdn, start, end, adjust, manifest):
+    """The CDN's part of a batch: {id: frame} for ids the manifest lists (per stock, or the
+    whole-market files above _TW_CDN_WHOLE_MARKET_IDS ids) → (frames, whole). For an id it lists
+    the CDN is authoritative: no rows in the window (listed later, delisted before) is an empty
+    frame, not a crawl elsewhere. An id it could not serve is left out for the next source."""
+    results = {}
+    whole = len(on_cdn) > _TW_CDN_WHOLE_MARKET_IDS
+    if whole:
+        try:
+            rows, ev = _tw_cdn_whole_market(on_cdn, start, end, manifest)
+            complete = _tw_cdn_whole_complete(on_cdn, end, manifest)
+        except Exception as e:
+            print(f"  ⚠️  台股 batch: Blave CDN whole-market files unavailable ({type(e).__name__}: {str(e)[:100]}) "
+                  f"— fetching each id")
+            whole, rows, ev = False, None, None
+    if whole:
+        for sid in on_cdn:
+            df = _tw_daily_frame([])
+            df.attrs['source'] = 'TWSE' if manifest['stocks'][sid][0] == 'twse' else 'TPEx'
+            df.attrs['via'] = 'Blave CDN'
+            df.attrs['asof'] = complete
+            results[sid] = df
+        for sid, g in rows.groupby('stock_id'):
+            e = ev[ev['stock_id'] == sid]
+            e = e.assign(date=pd.to_datetime(e['date'])).set_index('date')[['stock_id', 'prev_close', 'ref_price']]
+            df = _tw_slice(_tw_cdn_adjust_fill(_tw_cdn_bars(g, fill=False), e, adjust,
+                                               manifest['stocks'][sid][1]), start, end)
+            df.attrs['source'] = 'TWSE' if manifest['stocks'][sid][0] == 'twse' else 'TPEx'
+            df.attrs['via'] = 'Blave CDN'
+            df.attrs['asof'] = complete
+            results[sid] = df
+    elif on_cdn:
+        def _one(sid):
+            try:
+                return sid, _fetch_twstock_daily_cdn(sid, start, end, adjust)
+            except Exception:
+                return sid, None
+        asof = manifest['asof']
+        lagging = (end or datetime.now(_TPE).strftime('%Y-%m-%d')) > asof and _tw_official_expected_day() > asof
+        # a late CDN sends every id to the exchange for its tail: one id per market first warms
+        # the market list and that market's year tables, so the pool does not fetch them N times
+        first = list({manifest['stocks'][sid][0]: sid for sid in reversed(on_cdn)}.values()) \
+            if lagging and tw_market_public_allowed() else []
+        for sid in first:
+            _, df = _one(sid)
+            if df is not None:
+                results[sid] = df
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for fut in as_completed([pool.submit(_one, sid) for sid in on_cdn if sid not in first]):
+                sid, df = fut.result()
+                if df is not None:
+                    results[sid] = df
+    return results, whole
+
+
+def _twstock_batch(blave_call, stock_ids, start, end, adjust, headers=None):
+    """Batch daily bars. 'cdn' (the default, see _twstock_daily_source): the Blave CDN for every
+    id it lists from its first day on, then `blave_call(ids)` for the rest — ids the CDN does not
+    list (興櫃, a listing newer than the manifest), a start before 2010-01-04, a CDN that is down;
+    an id whose CDN frame stops before the latest final (_tw_cdn_lagging) keeps it and takes only
+    the missing days from Blave (_tw_blave_tail). Without Blave access
+    (DataAccessError, 401/403) the desktop goes on to the key-free single-stock chain for what is
+    still missing; a cloud machine raises the access error. Ids still missing → BatchIncomplete.
+    A CDN frame still short of the latest final → FeedNotPublished in a live scope, else a ⚠️
+    line; attrs['asof'] names the day. 'blave' / 'public': `blave_call` alone, as before."""
+    if _twstock_daily_source() != 'cdn':
+        return blave_call(list(stock_ids))
+    ids = list(dict.fromkeys(stock_ids))
+    free = tw_market_public_allowed()
+    try:
+        manifest = _tw_cdn_manifest()
+    except TwCdnUnavailable as e:
+        print(f"  ⚠️  台股 batch: Blave CDN unavailable ({e}) — asking Blave"
+              + (", then the exchange" if free else ""))
+        manifest = None
+    first_day = (manifest or {}).get('first_day', _TW_CDN_FIRST_DAY)
+    on_cdn = [i for i in ids if i in manifest['stocks']] if manifest and start >= first_day else []
+    results, whole = _twstock_cdn_frames(on_cdn, start, end, adjust, manifest) if on_cdn else ({}, False)
+    lagging = _tw_cdn_lagging(results, end, manifest, headers)
+    if lagging:
+        def _tail(group, s, adj):
+            try:
+                return _tw_blave_daily_batch(group, s, end, headers, adj)
+            except BatchIncomplete as e:
+                return e.partial
+        try:
+            _tw_blave_tail(results, lagging, end, adjust, _tail)
+        except Exception as e:
+            if not _no_blave_access(e):
+                print(f"  ⚠️  台股 batch: Blave failed for the days after the CDN's ({type(e).__name__}: "
+                      f"{str(e)[:100]}) — serving the CDN through its day")
+    rest = [i for i in ids if i not in results]
+    no_access = None
+    if rest:
+        try:
+            got = blave_call(rest)
+        except BatchIncomplete as e:
+            raise BatchIncomplete(str(e), {**results, **e.partial}, e.failed) from e
+        except DataAccessError as e:
+            got, no_access = None, e
+        except requests.HTTPError as e:
+            if getattr(e.response, 'status_code', None) not in (401, 403):
+                raise
+            got, no_access = None, e
+        if got is not None:
+            results.update(got)
+    missing = [i for i in rest if i not in results]
+    if missing and no_access is not None:
+        if not free:
+            raise no_access
+        if start < first_day and len(missing) > _TW_CDN_WHOLE_MARKET_IDS:
+            # the exchange path is ~200 throttled requests per listed stock: hours for a universe
+            raise BatchIncomplete(
+                f'台股 daily batch without Blave access starts {first_day} on the Blave CDN (asked from {start}); '
+                f'ask from {first_day}, or for at most {_TW_CDN_WHOLE_MARKET_IDS} ids, or with Blave data access.',
+                results, missing)
+        failed = []
+        for sid in missing:
+            try:
+                results[sid] = _tw_final_only(_fetch_twstock_daily_free(sid, start, end, adjust))
+            except Exception as e:
+                print(f"  ⚠️  {sid} daily bars: no key-free source could serve it ({type(e).__name__}: {str(e)[:100]})")
+                failed.append(sid)
+        if failed:
+            raise BatchIncomplete(
+                f'台股 daily batch without Blave access: {len(failed)} of {len(ids)} ids could not be fetched '
+                f'from the Blave CDN or the key-free sources: {failed[:20]}', results, failed)
+    _tw_cdn_refuse_behind(results, end, manifest, (17, 35) if not whole else _TW_CDN_PUBLISHED, '台股 batch')
+    # Blave leaves out an id it has no rows for; so does this
+    return {sid: results[sid] for sid in ids if sid in results}
+
+
+def _no_blave_access(e):
+    return isinstance(e, DataAccessError) or (
+        isinstance(e, requests.HTTPError) and getattr(e.response, 'status_code', None) in (401, 403))
+
+
 def _twstock_daily(stock_id, start, end, headers, adjust, blave_fn):
-    """Source chain for the two daily entries: exchange → FinMind free → Blave (`blave_fn`),
-    logging which one served; BLAVE_TWSTOCK_DAILY_SOURCE=blave skips the free ones, and so
-    does a malformed `start` — the Blave 400 names the expected format."""
+    """Source chain for the two daily entries, logging which one served:
+    'cdn' (the default) Blave CDN → Blave (`blave_fn`; a desktop without data access falls
+    straight through) → exchange → FinMind free, the last two on the desktop only; a CDN frame
+    short of the latest final (_tw_cdn_lagging) takes the missing days from Blave (_tw_blave_tail).
+    'public' exchange → FinMind free → Blave; 'blave' the Blave endpoint only — and so does a
+    malformed `start`, whose Blave 400 names the expected format."""
     try:
         datetime.strptime(start, '%Y-%m-%d')
         well_formed = True
     except (TypeError, ValueError):
         well_formed = False
+    source = _twstock_daily_source() if well_formed else 'blave'
+
+    def _blave():
+        df = blave_fn()
+        df.attrs['source'] = 'Blave'
+        logging.info('%s daily bars served by Blave', stock_id)
+        return df
+
+    if source == 'cdn':
+        errors, df = [], None
+        try:
+            df = _fetch_twstock_daily_cdn(stock_id, start, end, adjust)
+            manifest = _tw_cdn_manifest()
+        except Exception as e:
+            errors.append(e)
+            print(f"  ⚠️  {stock_id} daily bars: Blave CDN failed ({type(e).__name__}: {str(e)[:120]}) — trying Blave")
+        if not errors:
+            if _tw_cdn_lagging({stock_id: df}, end, manifest, headers):
+                frames = {stock_id: df}
+                try:
+                    _tw_blave_tail(frames, [stock_id], end, adjust, lambda group, s, adj: {
+                        i: _tw_blave_daily(i, s, end, headers, adj) for i in group})
+                except Exception as e:
+                    if not _no_blave_access(e):
+                        print(f"  ⚠️  {stock_id} daily bars: Blave failed ({type(e).__name__}: {str(e)[:120]}) "
+                              f"— serving the CDN through {df.attrs['asof']}")
+                df = frames[stock_id]
+            # outside the try: a refusal must not send the chain on to the next source
+            _tw_cdn_refuse_behind({stock_id: df}, end, manifest, (17, 35), f'{stock_id} daily bars')
+            logging.info('%s daily bars served by the Blave CDN (%s)', stock_id, df.attrs['source'])
+            return df
+        free = tw_market_public_allowed()
+        try:
+            return _blave()
+        except Exception as e:
+            errors.append(e)
+            if not free:
+                raise e from errors[0]
+            if not _no_blave_access(e):
+                print(f"  ⚠️  {stock_id} daily bars: Blave failed ({type(e).__name__}: {str(e)[:120]}) — trying the exchange")
+        try:
+            df = _tw_final_only(_fetch_twstock_daily_free(stock_id, start, end, adjust))
+            logging.info('%s daily bars served by %s', stock_id, df.attrs['source'])
+            return df
+        except Exception as e:
+            # Same contract as the 'public' chain: "no Blave access" surfaces as the gate error
+            # carrying the free sources' failure, so a caller can tell an outage from a paywall.
+            if isinstance(errors[-1], DataAccessError):
+                raise errors[-1] from e
+            raise e from errors[-1]
+
     free_err = None
-    if well_formed and _twstock_daily_source() != 'blave':
+    if source == 'public':
         try:
             df = _fetch_twstock_daily_free(stock_id, start, end, adjust)
             logging.info('%s daily bars served by %s', stock_id, df.attrs['source'])
@@ -2281,16 +3834,46 @@ def _twstock_daily(stock_id, start, end, headers, adjust, blave_fn):
             print(f"  ⚠️  {stock_id} daily bars: free sources failed ({type(e).__name__}: "
                   f"{str(e)[:120]}) — trying Blave")
     try:
-        df = blave_fn()
+        return _blave()
     except DataAccessError as e:
         # Keep the free chain's failure on the gate error: without it a caller reads "no Blave
         # access" where the true cause is the exchange / FinMind being down.
         if free_err is not None:
             raise e from free_err
         raise
-    df.attrs['source'] = 'Blave'
-    logging.info('%s daily bars served by Blave', stock_id)
-    return df
+
+
+def _tw_daily_note(frames, start):
+    """BLAVE_TW_DAILY_NOTE=<path> (set by the strategy-library update machine, api oos_machine): one
+    JSON line per Taiwan daily request counting its frames by where they came from — 'cdn',
+    'cdn+blave_tail', 'blave' (an id the CDN does not list, a start before it), 'blave_not_cdn' (an
+    id the CDN lists, served by Blave because the CDN failed: another adjustment base) or
+    'exchange' (an exchange path, or the empty frame of a window not begun yet) — so a run can
+    tell whether its history is the CDN's. Unset: nothing."""
+    path = os.environ.get('BLAVE_TW_DAILY_NOTE')
+    if not path:
+        return
+    try:
+        m = json.loads(_read_text(_tw_cdn_dir() / 'manifest.json'))
+        listed = set(m['stocks']) if start >= m.get('first_day', _TW_CDN_FIRST_DAY) else set()
+    except Exception:
+        listed = None   # the CDN never answered: count Blave as standing in for it
+    kinds, off = {}, []
+    for sid, df in frames.items():
+        if df.attrs.get('via') == 'Blave CDN':
+            k = 'cdn+blave_tail' if df.attrs.get('tail_via') else 'cdn'
+        elif df.attrs.get('source') in ('TWSE', 'TPEx', 'TWSE/TPEx', 'FinMind'):
+            k = 'exchange'
+        else:
+            k = 'blave_not_cdn' if listed is None or sid in listed else 'blave'
+        kinds[k] = kinds.get(k, 0) + 1
+        if k == 'blave_not_cdn':
+            off.append(sid)
+    try:
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'kinds': kinds, 'not_cdn': off[:20]}) + '\n')
+    except OSError:
+        pass
 
 
 def _fetch_twstock_price_raw(stock_id, start, end, headers):
@@ -2307,6 +3890,14 @@ def _fetch_twstock_price_raw(stock_id, start, end, headers):
     return df.replace(0, float('nan')).ffill()
 
 
+def _tw_blave_daily(stock_id, start, end, headers, adjust):
+    """One stock's daily bars from the Blave endpoint (price_adj / price), through its cache."""
+    raw_fn = _fetch_twstock_price_raw if adjust else _fetch_twstock_price_nonadj_raw
+    return _extend_cache_monthly(
+        'twstock_price3' if adjust else 'twstock_price_nonadj', {'id': stock_id},
+        lambda s, e: raw_fn(stock_id, s, e, headers), start, end)
+
+
 def fetch_twstock_price_adj(stock_id, start, end, headers):
     """台股向後調整日K（除權息還原價）. Returns DataFrame with Open/Close columns.
     Use for backtesting — prices are dividend-adjusted so returns are comparable across time.
@@ -2314,13 +3905,9 @@ def fetch_twstock_price_adj(stock_id, start, end, headers):
     Served without a key from the stock's own exchange (TWSE / TPEx, adjusted with their
     除權息計算結果表), then FinMind's free tier, then the Blave endpoint — see
     _fetch_twstock_daily_public; df.attrs['source'] names the one that answered."""
-    def _blave():
-        return _extend_cache_monthly(
-            'twstock_price', {'id': stock_id},
-            lambda s, e: _fetch_twstock_price_raw(stock_id, s, e, headers),
-            start, end,
-        )
-    df = _twstock_daily(stock_id, start, end, headers, True, _blave)
+    df = _twstock_daily(stock_id, start, end, headers, True,
+                        lambda: _tw_blave_daily(stock_id, start, end, headers, True))
+    _tw_daily_note({stock_id: df}, start)
     return df[['Open', 'Close']] if {'Open', 'Close'} <= set(df.columns) else df
 
 
@@ -2348,13 +3935,9 @@ def fetch_twstock_price(stock_id, start, end, headers):
     Volume in shares, TPEx rounded to the thousand), then FinMind's free tier, then the Blave
     endpoint — see _fetch_twstock_daily_public; df.attrs['source'] names the one that
     answered."""
-    def _blave():
-        return _extend_cache_monthly(
-            'twstock_price_nonadj', {'id': stock_id},
-            lambda s, e: _fetch_twstock_price_nonadj_raw(stock_id, s, e, headers),
-            start, end,
-        )
-    df = _twstock_daily(stock_id, start, end, headers, False, _blave)
+    df = _twstock_daily(stock_id, start, end, headers, False,
+                        lambda: _tw_blave_daily(stock_id, start, end, headers, False))
+    _tw_daily_note({stock_id: df}, start)
     return _sanity_check_ohlc(df, f'{stock_id} twstock price')
 
 
@@ -2376,6 +3959,20 @@ def fetch_twstock_quote_batch(stock_ids, headers):
     r = _retry_get(f'{BASE}/studio/market/twstock/quote', headers=headers,
                     params={'stock_ids': ','.join(stock_ids)}, timeout=30)
     return r.json().get('data', {})
+
+
+def fetch_twstock_quote_all(headers):
+    """Whole-market 即時報價 snapshot in one request (~2,800 rows) — a DataFrame indexed by
+    stock_id, same fields as fetch_twstock_quote per row. For screening the whole market on
+    today's change / volume ratio; fetch_twstock_quote_batch stays the call for a known list.
+    No local cache, same as the single-stock version (server cache 10 s)."""
+    r = _retry_get(f'{BASE}/studio/market/twstock/quote/all', headers=headers, timeout=60)
+    df = pd.DataFrame(r.json().get('data', []))
+    if df.empty:
+        return df
+    if 'stock_id' not in df.columns:
+        raise ValueError(f'fetch_twstock_quote_all: the api rows carry no stock_id (columns: {list(df.columns)})')
+    return df.set_index('stock_id')
 
 
 # ── Taiwan stock minute-line OHLCV ────────────────────────────────────────────
@@ -2468,8 +4065,11 @@ def fetch_twstock_ohlcv(stock_id, schema, headers, start=None, end=None, adjust=
                  - timedelta(days=lookback)).strftime('%Y-%m-%d')
     if start < '2019-01-01':
         start = '2019-01-01'
+    # 'v': 3 on adjusted bars only — same reason as twstock_price3 (_SINGLE_FILE_PREFIXES);
+    # raw bars did not change, so their cache keeps its key.
+    params = {'id': stock_id, 'adj': 1, 'v': 3} if adjust else {'id': stock_id, 'adj': 0}
     df = _extend_cache_monthly(
-        f'twstock_minute_{schema}', {'id': stock_id, 'adj': int(adjust)},
+        f'twstock_minute_{schema}', params,
         lambda s, e: _fetch_twstock_minute_raw(stock_id, schema, s, e, headers, adjust=adjust),
         start, end,
         empty_marker_ttl_hours=24,
@@ -2516,6 +4116,46 @@ def fetch_twstock_institutional(stock_id, start, end, headers):
     return _extend_cache_monthly(
         'twstock_inst', {'id': stock_id},
         lambda s, e: _fetch_twstock_inst_raw(stock_id, s, e, headers),
+        start, end,
+    )
+
+
+_TWSTOCK_MARGIN_COLUMNS = [
+    'margin_buy', 'margin_sell', 'margin_cash_repay', 'margin_balance', 'margin_prev_balance',
+    'margin_limit', 'short_buy', 'short_sell', 'short_cash_repay', 'short_balance',
+    'short_prev_balance', 'short_limit', 'offset_loan_short',
+]
+
+
+def _fetch_twstock_margin_raw(stock_id, start, end, headers):
+    end_str = end or datetime.utcnow().strftime('%Y-%m-%d')
+    r = _retry_get(f'{BASE}/studio/market/twstock/margin/{stock_id}',
+                   headers=headers, params={'start': start, 'end': end_str}, timeout=60)
+    data = r.json().get('data', [])
+    if not data:
+        return pd.DataFrame(columns=_TWSTOCK_MARGIN_COLUMNS)
+    df = pd.DataFrame(data)
+    df['date'] = pd.to_datetime(df['date'])
+    df = df.set_index('date').sort_index()
+    df = df[~df.index.duplicated(keep='last')]
+    missing = [c for c in _TWSTOCK_MARGIN_COLUMNS if c not in df.columns]
+    if missing:
+        # a column the api stopped sending must not turn into zeros (a 0 margin_limit reads as a real cap)
+        raise ValueError(f'twstock margin {stock_id}: the api answer lacks {missing}')
+    return df[_TWSTOCK_MARGIN_COLUMNS].fillna(0).astype('int64')
+
+
+def fetch_twstock_margin(stock_id, start, end, headers):
+    """個股融資融券 (per-stock margin trading), one row per trading day. Naive date index.
+    Every column is in lots (張), not shares: margin_buy / margin_sell / margin_cash_repay,
+    margin_balance / margin_prev_balance (融資今日 / 前日餘額), margin_limit (融資限額 as
+    published that day = the cap for the NEXT business day), the same six for 融券 with a
+    short_ prefix, and offset_loan_short (資券相抵). Take every figure of a ratio from the
+    same row (融資使用率 = margin_balance / margin_limit). History is per stock (2330 from
+    2001). Whole-market totals are fetch_twmarket_margin — never sum this across stocks."""
+    return _extend_cache_monthly(
+        'twstock_margin', {'id': stock_id},
+        lambda s, e: _fetch_twstock_margin_raw(stock_id, s, e, headers),
         start, end,
     )
 
@@ -2665,6 +4305,137 @@ def fetch_twstock_dividend_batch(stock_ids, start, end, headers):
                               f'return a result missing them: {pending}. Usually temporary: run again later.',
                               results, pending)
     return results
+
+
+_ALERT_KINDS = ('disposal', 'notice')
+_ALERT_MARKETS = ('twse', 'tpex')
+_ALERT_COLUMNS = ['stock_id', 'stock_name', 'market', 'kind', 'count', 'start', 'end', 'condition',
+                  'measure', 'match_minutes', 'reason', 'close', 'pe']
+_ALERT_FIRST_YEAR = 2001
+_ALERT_RECENT_TTL_DAYS = 1 / 24   # the api store is rewritten 17:45 / 21:30 / 07:00 Taipei
+
+
+def _alerts_frame(records):
+    df = pd.DataFrame(records, columns=['date'] + _ALERT_COLUMNS)
+    for c in ('date', 'start', 'end'):
+        df[c] = pd.to_datetime(df[c])
+    df = df.astype({'count': 'Int64', 'match_minutes': 'Int64', 'close': float, 'pe': float})
+    return df.set_index('date')
+
+
+def _alerts_get(params, headers):
+    r = _retry_get(f'{BASE}/studio/market/twstock/alerts', headers=headers, params=params, timeout=120)
+    return _alerts_frame(r.json().get('data', []))
+
+
+def _alerts_year(kind, year, headers):
+    """One kind's whole-market rows touching calendar year `year` — a calendar year is ≤ 366 days,
+    the api's cap without stock_id. The api keeps refetching a year until 30 days after it ends
+    (late corrections), so only a copy written after that is kept for good; the rest lives 1 h."""
+    path = _CACHE_DIR / f'twstock_alerts_y_{kind}_{year}.parquet'
+    settle_at = pd.Timestamp(year + 1, 2, 1, tz='Asia/Taipei').timestamp()
+    final = path.exists() and path.stat().st_mtime >= settle_at
+    df = _load_fundamental_cache(path, max_age_days=float('inf') if final else _ALERT_RECENT_TTL_DAYS)
+    if df is None:
+        df = _alerts_get({'start': f'{year}-01-01', 'end': f'{year}-12-31', 'kind': kind}, headers)
+        _save_fundamental_cache(path, df)
+    return df
+
+
+def _alerts_slice(df, lo, hi, kind=None, market=None, stock_ids=None):
+    """The api's query semantics, applied locally: a disposal whose period overlaps [lo, hi], a
+    notice dated inside it. A disposal crossing a year boundary is in both years' answers."""
+    when = df.index
+    keep = (((df['kind'] == 'disposal') & (df['start'] <= hi) & (df['end'] >= lo))
+            | ((df['kind'] == 'notice') & (when >= lo) & (when <= hi)))
+    if kind:
+        keep &= df['kind'] == kind
+    if market:
+        keep &= df['market'] == market
+    if stock_ids is not None:
+        keep &= df['stock_id'].isin(stock_ids)
+    out = df[keep.to_numpy()].reset_index()
+    out = out[~out.duplicated(['date', 'market', 'kind', 'stock_id', 'start', 'end'])]
+    out = out.sort_values(['date', 'market', 'kind', 'stock_id', 'start'], kind='stable')
+    return out.set_index('date')
+
+
+def fetch_twstock_alerts(headers, start=None, end=None, kind=None, market=None, stock_id=None):
+    """台股注意股／處置股 — TWSE / TPEx attention (kind='notice') and disposition
+    (kind='disposal') announcements, one row per announcement.
+
+    index = `date`, the ANNOUNCEMENT day (naive Taipei; repeats — pivot before align_feed).
+    Columns: stock_id, stock_name, market ('twse' / 'tpex'), kind, count, start, end (disposal
+    period, both days included; NaT on notices), condition, measure, match_minutes (Int64, <NA>
+    when the text names none), reason (full text), close, pe (NaN on TWSE disposals).
+
+    Range as the api: a disposal whose period overlaps [start, end], a notice dated inside it.
+    No start / end → today (Taipei). No end → today; no start → the whole history (2001) with
+    stock_id, else end − 365 days. Longer whole-market ranges are fetched per calendar year
+    (kind filtered on the request, market locally); finished years are cached for good, the
+    current one 1 h. With stock_id: one request for the stock's whole history, cached 1 h.
+    History: TWSE from 2001, TPEx notices from 2002-02, TPEx disposals from 2003-09.
+    A disposal takes effect the trading day after its announcement — see
+    twstock_disposal_mask for "is this stock under disposition on day D". references/twstock.md
+    › 注意股／處置股."""
+    if kind not in (None,) + _ALERT_KINDS:
+        raise ValueError(f"kind must be one of {_ALERT_KINDS} or None, got {kind!r}")
+    if market not in (None,) + _ALERT_MARKETS:
+        raise ValueError(f"market must be one of {_ALERT_MARKETS} or None, got {market!r}")
+    today = pd.Timestamp.now(tz='Asia/Taipei').normalize().tz_localize(None)
+    lo = pd.Timestamp(start) if start else None
+    hi = pd.Timestamp(end) if end else None
+    if lo is None and hi is None:
+        lo = hi = today
+    hi = hi if hi is not None else max(lo, today)
+    if lo is None:
+        lo = pd.Timestamp(f'{_ALERT_FIRST_YEAR}-01-01') if stock_id else hi - pd.Timedelta(days=365)
+    if lo > hi:
+        raise ValueError(f"start {lo.date()} is after end {hi.date()}")
+    if stock_id:
+        path = _fundamental_cache_path('twstock_alerts', stock_id)
+        df = _load_fundamental_cache(path, max_age_days=_ALERT_RECENT_TTL_DAYS)
+        if df is None:
+            df = _alerts_get({'stock_id': stock_id, 'start': f'{_ALERT_FIRST_YEAR}-01-01',
+                              'end': f'{today.year + 1}-12-31'}, headers)
+            _save_fundamental_cache(path, df)
+        return _alerts_slice(df, lo, hi, kind, market)
+    years = range(max(lo.year, _ALERT_FIRST_YEAR), min(hi.year, today.year + 1) + 1)
+    frames = [_alerts_year(k, y, headers) for k in ((kind,) if kind else _ALERT_KINDS) for y in years]
+    frames = [f for f in frames if not f.empty]
+    if not frames:
+        return _alerts_frame([])
+    return _alerts_slice(pd.concat(frames), lo, hi, kind, market)
+
+
+def twstock_disposal_mask(stock_ids, dates, headers):
+    """Bool DataFrame (index = `dates`, columns = `stock_ids`): True where the stock is under
+    disposition (處置) on that Taipei day — the period's first and last day included. Use it to
+    drop disposed stocks from a backtest universe.
+
+    Point in time: a disposal is announced after the close of the day before its period starts
+    (one 2007 TPEx row is the only same-day exception), so the value for day D was public before
+    D's open. `weights[mask] = 0` takes the stock out from the bar of D on (the order fills at the
+    next open, so D itself is still held). Staying out of D as well would need D−1's evening
+    announcement at bar D−1's close — `mask.shift(-1)` is look-ahead.
+
+    `dates`: anything DatetimeIndex accepts; tz-aware stamps are read in Taipei, the time of day
+    is ignored. Whole-market disposals are fetched once (cached per year) from January of the
+    first date's year — never per stock. An id that never appears (an unknown code) is all False.
+    `start` / `end` are the announced period: a 休市 / suspension inside it extends the real end,
+    which the announcement does not record."""
+    index = pd.DatetimeIndex(dates)
+    days = (index.tz_convert('Asia/Taipei').tz_localize(None) if index.tz is not None else index).normalize()
+    ids = list(dict.fromkeys(str(s) for s in stock_ids))
+    out = pd.DataFrame(False, index=index, columns=ids)
+    if len(days) == 0 or not ids:
+        return out
+    events = fetch_twstock_alerts(headers, start=f'{days.min().year}-01-01', kind='disposal')
+    events = events[events['stock_id'].isin(ids)]
+    day_ns = days.to_numpy()
+    for sid, s, e in zip(events['stock_id'], events['start'], events['end']):
+        out[sid] = out[sid].to_numpy() | ((day_ns >= s.to_datetime64()) & (day_ns <= e.to_datetime64()))
+    return out
 
 
 def _broker_day_cache_path(stock_id, date_str):
@@ -2834,7 +4605,7 @@ def fetch_twstock_broker_net(stock_id, broker_id, start, end, headers,
         path = _broker_day_cache_path(stock_id, d.isoformat())
         if not path.exists():
             continue
-        df_day = pd.read_parquet(path)
+        df_day = _read_parquet(path)
         row = df_day[df_day['broker_id'] == broker_id]
         if not row.empty:
             net = float(row['buy'].sum() - row['sell'].sum())
@@ -2845,6 +4616,19 @@ def fetch_twstock_broker_net(stock_id, broker_id, start, end, headers,
     result = pd.DataFrame(frames)
     result['date'] = pd.to_datetime(result['date'])
     return result.set_index('date').sort_index()
+
+
+def fetch_twstock_broker_search(name, headers):
+    """券商分點查詢: branch name → broker_id, for fetch_twstock_broker_net / trader_flows.
+    `name` is any part of the branch name, case-insensitive ('松山' → 凱基-松山 '9217').
+    Returns a list of {'broker_id', 'broker_name'}; [] = no branch matches. ~1,000 branches,
+    no local cache (the server holds the directory)."""
+    name = (name or '').strip()
+    if not name:
+        raise ValueError('fetch_twstock_broker_search: name must be a non-empty string')
+    r = _retry_get(f'{BASE}/studio/market/twstock/broker/search', headers=headers,
+                   params={'name': name}, timeout=30)
+    return r.json().get('data', [])
 
 
 def fetch_twstock_all_broker_net(stock_id, start, end, headers,
@@ -2872,7 +4656,7 @@ def fetch_twstock_all_broker_net(stock_id, start, end, headers,
         path = _broker_day_cache_path(stock_id, d.isoformat())
         if not path.exists():
             continue
-        df_day = pd.read_parquet(path)
+        df_day = _read_parquet(path)
         net = float(df_day['buy'].sum() - df_day['sell'].sum()) if not df_day.empty else 0.0
         frames.append({'date': d.isoformat(), 'net': net})
 
@@ -2909,7 +4693,7 @@ def fetch_twstock_branch_daily_net(stock_id, start, end, headers,
         path = _broker_day_cache_path(stock_id, d.isoformat())
         if not path.exists():
             continue
-        df_day = pd.read_parquet(path)
+        df_day = _read_parquet(path)
         if df_day.empty:
             frames.append(pd.Series(dtype=float, name=d.isoformat()))
             continue
@@ -2965,14 +4749,30 @@ def _only_types(df, types):
     return df[df['type'].isin(types)]
 
 
+_FULL_AT_KEY = b'blave_full_fetched_at'
+
+
+def _full_fetched_at(path):
+    """When this file's whole history was last fetched. A /bulk refresh only replaces the
+    recent rows and keeps the stamp, so the 30-day full re-read still happens; files
+    without it (every full write) are as old as their mtime."""
+    try:
+        raw = (_read_schema(path).metadata or {}).get(_FULL_AT_KEY)
+        if raw:
+            return float(raw)
+    except Exception:
+        pass
+    return path.stat().st_mtime
+
+
 def _load_fundamental_cache(path, max_age_days=30, prefix=None):
     if not path.exists():
         return None
-    if (time.time() - path.stat().st_mtime) / 86400 > max_age_days:
+    if (time.time() - _full_fetched_at(path)) / 86400 > max_age_days:
         return None
     if prefix and _filing_due_since(prefix, path.stat().st_mtime):
         return None
-    return pd.read_parquet(path)
+    return _read_parquet(path)
 
 
 def _filing_due_since(prefix, written_epoch):
@@ -2981,20 +4781,94 @@ def _filing_due_since(prefix, written_epoch):
     previous quarter / month for weeks."""
     rules = {'twstock_rev':  ('MS', (_revenue_available, _revenue_available_insurance)),
              'twstock_fin':  ('QS', (_quarterly_report_available, _quarterly_report_available_finance)),
-             'twstock_bs':   ('QS', (_quarterly_report_available, _quarterly_report_available_finance))}
+             'twstock_bs':   ('QS', (_quarterly_report_available, _quarterly_report_available_finance)),
+             'twstock_cf':   ('QS', (_quarterly_report_available, _quarterly_report_available_finance)),
+             'twstock_ratios': ('QS', (_quarterly_report_available, _quarterly_report_available_finance))}
     if prefix not in rules:
         return False
     freq, fns = rules[prefix]
     now = pd.Timestamp.now(tz='Asia/Taipei')
     written = pd.Timestamp(written_epoch, unit='s', tz='UTC').tz_convert('Asia/Taipei')
-    stamps = pd.date_range((written - pd.Timedelta(days=400)).normalize().tz_localize(None),
-                           now.normalize().tz_localize(None), freq=freq).tz_localize('Asia/Taipei')
-    return any(((fn(stamps) > written) & (fn(stamps) <= now)).any() for fn in fns)
+    key = (prefix, written.normalize(), now.normalize())
+    times = _FILING_TIMES.get(key)
+    if times is None:
+        # one date_range per (written day, today), not per file: 2,000 cache files written in
+        # the same tick spent ~25 s here building the same stamps
+        stamps = pd.date_range((written - pd.Timedelta(days=400)).normalize().tz_localize(None),
+                               now.normalize().tz_localize(None), freq=freq).tz_localize('Asia/Taipei')
+        times = _FILING_TIMES[key] = [fn(stamps) for fn in fns]
+    return any(((t > written) & (t <= now)).any() for t in times)
 
 
-def _save_fundamental_cache(path, df):
+_FILING_TIMES = {}
+
+
+def _save_fundamental_cache(path, df, full_fetched_at=None):
     path.parent.mkdir(exist_ok=True)
-    df.to_parquet(path, compression='snappy')
+    if full_fetched_at is None:
+        df.to_parquet(path, compression='snappy')
+        return
+    table = pa.Table.from_pandas(df)
+    table = table.replace_schema_metadata({**(table.schema.metadata or {}),
+                                           _FULL_AT_KEY: repr(float(full_fetched_at)).encode()})
+    pq.write_table(table, path, compression='snappy')
+
+
+def _fundamental_frame(records):
+    df = pd.DataFrame(records)
+    df['date'] = pd.to_datetime(df['date'])
+    return df.set_index('date').sort_index()
+
+
+def _frame_records(df):
+    """A cached frame back to the api's record shape, so a merged frame is built (and its
+    dtypes inferred) exactly like one parsed from a single full answer."""
+    out = df.reset_index()
+    out['date'] = out['date'].dt.strftime('%Y-%m-%d')
+    return out.to_dict(orient='records')
+
+
+_FUNDAMENTAL_BULK = frozenset({'monthly_revenue', 'ratios'})
+
+
+def _bulk_refresh_fundamental(prefix, endpoint, pending, headers):
+    """Filing-day refresh for a large universe: ids whose full-history cache went stale only
+    because a filing came due (still inside the 30-day full window) get the last
+    _BULK_FUNDAMENTAL_DAYS of rows from one /bulk request, spliced onto their cached older
+    rows. → ({id: frame}, ids still pending for /batch)."""
+    if endpoint not in _FUNDAMENTAL_BULK or len(pending) < _BULK_MIN_IDS:
+        return {}, pending
+    stale = {}
+    for sid in pending:
+        path = _fundamental_cache_path(prefix, sid)
+        if path.exists():
+            full_at = _full_fetched_at(path)
+            if (time.time() - full_at) / 86400 <= 30:
+                stale[sid] = (path, full_at)
+    if len(stale) < _BULK_MIN_IDS:
+        return {}, pending
+    today = datetime.now(_TPE).date()
+    start = (today - timedelta(days=_BULK_FUNDAMENTAL_DAYS - 1)).isoformat()
+    bulk = _fetch_twstock_bulk(endpoint, start, today.isoformat(), headers)
+    if bulk is None:
+        return {}, pending
+    records, covered, failed = bulk
+    done = {}
+    for sid, (path, full_at) in stale.items():
+        if sid not in covered or sid in failed:
+            continue
+        try:
+            cached = _read_parquet(path)
+        except Exception:
+            continue   # unreadable: a full /batch fetch replaces it
+        older = _frame_records(cached[cached.index < pd.Timestamp(start)]) if not cached.empty else []
+        rows = older + list(records.get(sid) or ())
+        if not rows:
+            continue
+        df = _fundamental_frame(rows)
+        _save_fundamental_cache(path, df, full_fetched_at=full_at)
+        done[sid] = df
+    return done, [sid for sid in pending if sid not in done]
 
 
 def _fetch_twstock_fundamental_raw(endpoint, stock_id, headers):
@@ -3032,10 +4906,46 @@ def fetch_twstock_balance_sheet(stock_id, headers):
     return _fetch_fundamental('twstock_bs', 'balance_sheet', stock_id, headers)
 
 
+def fetch_twstock_cashflow(stock_id, headers):
+    """台股季頻現金流量表 (long format). index=date (quarter end), columns: type, value,
+    origin_name; history from 2013; values in TWD (元, full amount, not thousands). Key types:
+    CashFlowsFromOperatingActivities, CashProvidedByInvestingActivities, CashFlowsProvidedFromFinancingActivities,
+    PropertyAndPlantAndEquipment (capex, negative), CashBalancesEndOfPeriod.
+    Flow items are YEAR-TO-DATE cumulative, as filed: the 06-30 row is Q1+Q2. One quarter =
+    this row − the same year's row three months earlier (03-31 as is); balances
+    (CashBalances*) are point-in-time and never differenced. Filter on `type`, not
+    origin_name. Ready-made free cash flow per quarter / TTM: fetch_twstock_ratios."""
+    return _fetch_fundamental('twstock_cf', 'cashflow', stock_id, headers)
+
+
 def fetch_twstock_monthly_revenue(stock_id, headers):
     """台股月營收. index=date, columns: revenue (NTD 元, full amount not thousands), revenue_month, revenue_year.
     YoY = (rev - rev_same_month_last_year) / abs(rev_same_month_last_year)."""
     return _fetch_fundamental('twstock_rev', 'monthly_revenue', stock_id, headers)
+
+
+def _ratios_range(df, start, end):
+    """The cache holds a stock's whole ratio history; start / end only cut what is returned.
+    A ratio that is null in every quarter (a bank's gross margin) arrives as an object column
+    of None — cast, so it is NaN like every other gap."""
+    if df.empty:
+        return df
+    cast = {c: float for c in df.columns if c != 'stock_id' and df[c].dtype != 'float64'}
+    if cast:   # only the odd column: casting all 46 of 2,000 stocks' frames took ~10 s a tick
+        df = df.astype(cast)
+    return df if start is None and end is None else df.loc[start:end]
+
+
+def fetch_twstock_ratios(stock_id, headers, start=None, end=None):
+    """台股季頻財務比率 (wide format), computed by Blave from the three statements.
+    index=date (quarter END, not the publication day — attach with align_feed
+    'twstock_ratios', or 'twstock_financials_finance' timing for 金融業), one column per
+    ratio: <ratio>_q (the quarter alone) / <ratio>_ttm (trailing four quarters), plus
+    debt_ratio, current_ratio, quick_ratio, equity_multiplier (period end). Percentages are
+    already ×100; fcf_* is raw TWD. A ratio the filing cannot support is NaN, never 0.
+    History from 2013-03-31. A stock with no statements (ETFs) raises requests.HTTPError 404.
+    Formulas and null rules: references/twstock.md › Financial ratios."""
+    return _ratios_range(_fetch_fundamental('twstock_ratios', 'ratios', stock_id, headers), start, end)
 
 
 def _twstock_list_cache_path():
@@ -3175,6 +5085,371 @@ def fetch_twstock_market_value_all(headers, top=None):
     return out
 
 
+def _empty_dated(columns=()):
+    return pd.DataFrame(columns=list(columns), index=pd.DatetimeIndex([], name='date'))
+
+
+# The api's column sets (its *_client.py _COLUMNS), so an empty answer keeps the schema.
+_TW_LENDING_COLUMNS = ['stock_id', 'transaction_type', 'volume', 'fee_rate', 'close',
+                       'original_return_date', 'original_lending_period']
+_TW_GOV_BANK_COLUMNS = ['stock_id', 'bank_name', 'buy', 'buy_amount', 'sell', 'sell_amount']
+_TW_NEWS_COLUMNS = ['stock_id', 'title', 'source', 'link']
+_TWFUT_DAILY_COLUMNS = ['futures_id', 'contract_date', 'open', 'max', 'min', 'close', 'spread',
+                        'spread_per', 'volume', 'settlement_price', 'open_interest',
+                        'trading_session']
+_TWFUT_DAILY_AGG_COLUMNS = ['contract_date', 'open', 'high', 'low', 'close', 'settlement_price',
+                            'volume', 'open_interest', 'is_settlement_day']
+_TW_LARGE_TRADER_COLUMNS = ['name', 'contract_type'] + [
+    f'{side}_{top}_{kind}_open_interest{per}' for top in ('top5', 'top10') for side in ('buy', 'sell')
+    for kind in ('trader', 'specific') for per in ('', '_per')] + ['market_open_interest']
+_TWOPT_INST_COLUMNS = ['option_id', 'call_put', 'institutional_investors'] + [
+    f'{side}_{what}' for side in ('long', 'short')
+    for what in ('deal_volume', 'deal_amount', 'open_interest_balance_volume',
+                 'open_interest_balance_amount')]
+
+
+def _tw_dated_rows(path, headers, params=None, columns=()):
+    """GET a Blave TW endpoint answering {'data': [rows with 'date']} → DataFrame indexed by
+    the naive `date` (several rows per date allowed, the api's row order kept). No local
+    cache: these are long-format tables the api already caches, and the month cache keeps
+    one row per date."""
+    r = _retry_get(f'{BASE}/{path}', headers=headers, params=params or {}, timeout=60)
+    df = pd.DataFrame(r.json().get('data', []))
+    if df.empty:
+        return _empty_dated(columns)
+    df['date'] = pd.to_datetime(df['date'])
+    return df.set_index('date')
+
+
+_TW_CAPPED_MAX_SPAN_DAYS = 366
+
+
+def _tw_dated_rows_capped(path, start, end, headers, max_days, columns=()):
+    """_tw_dated_rows for an endpoint that refuses a span over `max_days` (end − start): a
+    longer [start, end] goes in consecutive windows. start None = the 7 days up to `end`
+    (the api's own default when end is None too). The whole span is capped at a year: each
+    window costs the api one upstream read per day from a quota every user shares."""
+    if start is None and end is None:
+        return _tw_dated_rows(path, headers, columns=columns)
+    hi = _date.fromisoformat(end) if end else datetime.now(_TPE).date()
+    lo = _date.fromisoformat(start) if start else hi - timedelta(days=6)
+    if lo > hi:
+        raise ValueError(f'start {lo} is after end {hi}')
+    if (hi - lo).days >= _TW_CAPPED_MAX_SPAN_DAYS:
+        raise ValueError(f'{path.split("/")[-2]}: {lo}..{hi} is over a year — every day costs '
+                         f'the api an upstream read from a shared quota; ask for at most '
+                         f'{_TW_CAPPED_MAX_SPAN_DAYS} days per call')
+    frames = []
+    while lo <= hi:
+        top = min(hi, lo + timedelta(days=max_days))
+        frames.append(_tw_dated_rows(path, headers, {'start': lo.isoformat(), 'end': top.isoformat()},
+                                     columns))
+        lo = top + timedelta(days=1)
+    frames = [f for f in frames if not f.empty]
+    return pd.concat(frames) if frames else _empty_dated(columns)
+
+
+def _fetch_twstock_market_value_raw(stock_id, start, end, headers):
+    end_str = end or datetime.utcnow().strftime('%Y-%m-%d')
+    df = _tw_dated_rows(f'studio/market/twstock/market_value/{stock_id}', headers,
+                        {'start': start, 'end': end_str})
+    if df.empty:
+        return pd.DataFrame(columns=['market_value'])
+    return df.sort_index()[['market_value']].astype(float)
+
+
+def fetch_twstock_market_value(stock_id, start, end, headers):
+    """One stock's daily market cap (市值) history. → DataFrame indexed by naive date, one
+    column `market_value` (NTD 元, float). History from 2004-01-01 (start None = from
+    then). Cached one file per stock like fetch_twstock_per. For a market-cap ranking or a
+    top-N pool use fetch_twstock_market_value_all (one call for the whole market) —
+    never this one per stock across the market."""
+    return _extend_cache_monthly(
+        'twstock_mv', {'id': stock_id},
+        lambda s, e: _fetch_twstock_market_value_raw(stock_id, s, e, headers),
+        start or '2004-01-01', end,
+    )
+
+
+def fetch_twstock_lending(stock_id, start, end, headers):
+    """借券成交明細 (securities-lending trades) of one stock. → DataFrame indexed by naive
+    date, several rows per day: stock_id, transaction_type ('競價' / '議借'), volume (張),
+    fee_rate (%), close, original_return_date, original_lending_period (days). History
+    from 2001-05; start / end None = the whole history / up to today. One request for any
+    span, no local cache (several rows per date). Published after the close: in a strategy use a day's rows from the next trading day on (no FEED_TIMING, align_feed does not take it)."""
+    params = {k: v for k, v in (('start', start), ('end', end)) if v}
+    return _tw_dated_rows(f'studio/market/twstock/lending/{stock_id}', headers, params,
+                          _TW_LENDING_COLUMNS)
+
+
+def fetch_twstock_gov_bank(stock_id, start, end, headers):
+    """八大行庫 (the eight government-owned banks) buying / selling one stock. → DataFrame
+    indexed by naive date, one row per bank per day: stock_id, bank_name, buy / sell (shares
+    股 — divide by 1,000 for 張), buy_amount / sell_amount (NTD 元). Sum the bank rows for the
+    day's total — there is no total row. start None = the 7 days up to end. The api caps a
+    request at 31 days; a longer span goes in 31-day windows here, at most a year per call
+    (each window walks every weekday server-side). No local cache.
+    Published after the close: in a strategy use a day's rows from the next trading day on (no FEED_TIMING, align_feed does not take it)."""
+    return _tw_dated_rows_capped(f'studio/market/twstock/gov_bank/{stock_id}', start, end,
+                                 headers, 31, _TW_GOV_BANK_COLUMNS)
+
+
+def fetch_twstock_news(stock_id, start, end, headers):
+    """Taiwan news headlines tagged to one stock. → DataFrame indexed by the publication
+    time (naive, Taipei), columns stock_id, title, source, link. start None = the 7 days up
+    to end; the api caps a request at 31 days, a longer span goes in 31-day windows, at most a
+    year per call. No local cache.
+
+    Not fetch_news: that one is the licensed market headline feed (all markets, no link,
+    filter with `q`); this one is per stock, links to the outlet's article, and its outlets
+    vary. One story can still appear twice when two outlets ran it."""
+    return _tw_dated_rows_capped(f'studio/market/twstock/news/{stock_id}', start, end,
+                                 headers, 31, _TW_NEWS_COLUMNS)
+
+
+_TW_SECTOR_WINDOWS = (10, 20, 60)
+
+
+def fetch_twstock_sector_overview(headers, window=20):
+    """Sector rotation (板塊輪動) across the ~32 TWSE sector indices (類股指數), latest
+    close. → DataFrame indexed by sector `slug`, one row per sector:
+      name, group ('elec' 電子 / 'fin' 金融 / 'trad' 傳產), weight (% of mapped market cap)
+      returns.d1 / .d5 / .d10 / .d20 / .d60 / .ytd   index return, percent
+      rs, momentum         relative strength vs TAIEX over `window` days (100 = in line) and its
+                           5-day change recentred on 100 — both clamped for the chart (clamped
+                           True when they were); quadrant 'leading' / 'weakening' /
+                           'improving' / 'lagging' is computed from the unclamped values;
+                           migration_days = days in that quadrant; tail = the 4 previous
+                           [rs, momentum] points
+      foreign / trust / dealer   the sector's institutional net buy that day (億元, estimated)
+      foreign_win / trust_win / dealer_win / foreign_win_prev   the same summed over `window`
+                           days (億元), and the previous window's foreign sum
+      stats.*              streaks and one-year percentiles the web page shows
+    attrs: date (as of), summary (dict: up / down sector counts, migrations_today,
+    whole-market foreign_total / trust_total in 億元 with their streaks, margin_change 億元,
+    margin_pctl), concentration (dict: top3_buy_share = the top 3 sectors' share (0–1, not percent) of
+    foreign net buying), flow_caps. window: 10 / 20 / 60. Blave data, any machine; no local
+    cache (the api caches until the next close). Sector `slug`s are the keys
+    fetch_twstock_sector_constituents takes."""
+    if window not in _TW_SECTOR_WINDOWS:
+        raise ValueError(f'window must be one of {_TW_SECTOR_WINDOWS}, got {window!r}')
+    r = _retry_get(f'{BASE}/studio/market/twstock/sector/overview', headers=headers,
+                   params={'window': window}, timeout=60, _body_on_5xx=True)
+    body = r.json()
+    df = pd.json_normalize(body.get('sectors') or [])
+    df = df.set_index('slug') if 'slug' in df.columns else df
+    df.attrs.update({k: body.get(k) for k in ('date', 'summary', 'concentration', 'flow_caps')})
+    return df
+
+
+def fetch_twstock_sector_up_share(headers, days=365):
+    """Daily share of the ~32 TWSE sector indices that closed up — a sector-level breadth
+    line. → Series `pct_up` (percent, 0–100) indexed by naive date over the last `days`
+    calendar days (the api serves at most 730). The denominator is the sector indices that had
+    a change figure that day, so it can vary from day to day. Blave data, any machine, no local
+    cache.
+
+    Not fetch_tw_sector_breadth: that one is the desktop-only count of up / down STOCKS per
+    industry for the latest session, from TWSE open data. This one is a history of how many
+    sector INDICES rose — use it on a cloud machine, or for a breadth time series."""
+    if isinstance(days, bool) or not isinstance(days, numbers.Integral) or days < 1:
+        raise ValueError(f'days must be a positive int, got {days!r}')
+    r = _retry_get(f'{BASE}/studio/market/twstock/sector/breadth', headers=headers,
+                   params={'days': int(days)}, timeout=60, _body_on_5xx=True)
+    body = r.json()
+    return pd.Series(body.get('pct_up') or [], index=pd.to_datetime(body.get('dates') or []),
+                     name='pct_up', dtype=float).rename_axis('date')
+
+
+def fetch_twstock_sector_constituents(slug, headers):
+    """The five largest stocks by market cap in one sector (slug from
+    fetch_twstock_sector_overview, e.g. 'semiconductor'), latest session. → DataFrame
+    columns stock_id, name, chg (that day's change, percent), foreign (外資 net buy, 億元,
+    estimated from net shares × close), themes (list of {'slug', 'name': {'zh', 'en', 'cn'}}
+    for the concept themes in effect, [] when none or the theme store is down); attrs date (as
+    of) and total (how many stocks the sector has). Only the top five come back — the full
+    member list is not on this endpoint. An unknown slug is a 404. No local cache."""
+    r = _retry_get(f'{BASE}/studio/market/twstock/sector/constituents/{slug}',
+                   headers=headers, timeout=60, _body_on_5xx=True)
+    body = r.json()
+    df = pd.DataFrame(body.get('stocks') or [],
+                      columns=['stock_id', 'name', 'chg', 'foreign', 'themes'])
+    df.attrs.update({'date': body.get('date'), 'total': body.get('total')})
+    return df
+
+
+def fetch_twstock_screener(headers, filters=None, include_types=None, sort=None, limit=300):
+    """Taiwan stock screener over Blave's nightly whole-market snapshot (POST
+    /studio/market/twstock/screener/run) — one request, no local cache. → DataFrame of the
+    matching stocks, best first by `sort`, at most `limit` (1–300) rows: stock_id, name,
+    market ('twse' / 'tpex'), sec_type, industry (產業別 code), fin_quarter / rev_month (the
+    filing each fundamental comes from), adj, themes, disposal / notice (None when the alert
+    list was unavailable) and every numeric indicator. attrs: as_of, dates, total (matches
+    before `limit`), columns, sort.
+
+    filters: list of conditions, all must hold —
+      {'indicator': <numeric key>, 'operator_id': 1 '>' | 2 '<' | 3 '>=' | 4 '<=', 'value': n}
+      {'indicator': 'market' | 'industry' | 'theme', 'op': 'in' | 'not_in', 'values': [...]}
+      {'indicator': 'exclude', 'values': ['disposal', 'notice']}   drop 處置股 / 注意股
+    Numeric keys: per, pbr, debt_to_equity, interest_coverage_ttm (倍), dividend_yield, roe_ttm,
+    gross_margin_q, operating_margin_q, rev_yoy, eps_yoy_q, eps_yoy_std_8q (8-quarter std of
+    EPS YoY), debt_ratio, current_ratio, ret_{5,20,60}d (percent), eps_ttm, close (元),
+    market_cap, turnover_20d, fcf_ttm, foreign_{5,20,60}d, trust_{5,20,60}d (億元 —
+    `market_cap >= 300` is 300 億). A null value
+    never matches. industry values are the 產業別 codes ('24' 半導體, see TWSE_INDUSTRY_NAMES).
+    include_types: add any of 'etf', 'etn', 'reit', 'preferred', 'dr' (default: common stock
+    only). sort: {'indicator': <numeric key>, 'dir': 'asc' | 'desc'} (default market cap,
+    descending). An unknown key or value is a 400 whose message names it — fix the
+    condition, never drop it."""
+    body = {'filters': filters or [], 'include_types': include_types or [], 'limit': limit}
+    if sort:
+        body['sort'] = sort
+    r = _retry_get(f'{BASE}/studio/market/twstock/screener/run', _method='post', json=body,
+                   headers=headers, timeout=60, _body_on_5xx=True)
+    out = r.json()
+    df = pd.DataFrame(out.get('rows') or [])
+    df.attrs.update({k: out.get(k) for k in ('as_of', 'dates', 'total', 'columns', 'sort')})
+    return df
+
+_TW_THEME_WINDOWS = (10, 20, 60)
+_TW_THEME_RANGES = ('3m', '1y', '3y')
+_TW_CHIP_SCOPES = ('theme', 'sector')
+
+
+def _tw_groups_frame(rows, index='slug'):
+    """Group rows → DataFrame on `index`: nested dicts flattened to dotted columns
+    ('returns.d5', 'foreign.ratio') except `name`, which stays as the api sends it (a
+    {'zh', 'en', 'cn'} dict for a theme, a plain string for a TWSE sector)."""
+    rows = [dict(r) for r in rows or []]
+    names = [r.pop('name', None) for r in rows]
+    df = pd.json_normalize(rows)
+    if rows:
+        df.insert(0, 'name', names)
+    return df.set_index(index) if index in df.columns else df
+
+
+def _tw_snapshot(path, headers, params=None):
+    r = _retry_get(f'{BASE}/{path}', headers=headers, params=params or {}, timeout=60,
+                   _body_on_5xx=True)
+    return r.json()
+
+
+def fetch_twstock_theme_overview(headers, window=20):
+    """Concept themes (題材族群: Blave's curated stock lists such as 'ai', 'memory'), latest
+    close. → DataFrame indexed by theme `slug`, one row per active theme:
+      name                 {'zh', 'en', 'cn'} — pick the user's language, e.g. name['zh']
+      count                members still listed; snapshot_ym = the monthly list in use
+      returns.d1 … .d60 / .ytd   the theme index's return, percent (equal-weight, total return);
+                           returns_backfill.* True = that return reaches back before the list
+                           first took effect (computed with today's members — say so)
+      foreign / trust / dealer   that day's net buy over the members, 億元 (estimated, net shares
+                           × close); *_win = summed over `window` days; foreign_win_prev = the
+                           window before; foreign_win_ex_top = foreign_win without the largest
+                           member; foreign_buy_members = members the foreign investors net-bought
+      top.stock_id / top.name / top.mv_share   the largest member and its % of the theme's
+                           market cap; top5 = the five largest [{'stock_id', 'name'}]. top,
+                           top5 and mv_share use market caps as of the list's effective date
+      stats.*              streaks and one-year percentiles; indexable (a page flag)
+    attrs: date (as of), summary (up / down theme counts on the day, top / bottom by 20-day return,
+    foreign_top), list_ym, first_ym, list_age_days, stale_months, pctl_includes_backfill,
+    flow_caps. window: 10 / 20 / 60. No local cache. Members of one theme:
+    fetch_twstock_theme_constituents; its index history: fetch_twstock_theme_index."""
+    if window not in _TW_THEME_WINDOWS:
+        raise ValueError(f'window must be one of {_TW_THEME_WINDOWS}, got {window!r}')
+    body = _tw_snapshot('studio/market/twstock/theme/overview', headers, {'window': window})
+    df = _tw_groups_frame(body.get('themes'))
+    df.attrs.update({k: v for k, v in body.items() if k != 'themes'})
+    return df
+
+
+def fetch_twstock_theme_constituents(slug, headers):
+    """One concept theme's member list. → DataFrame, one row per member (delisted ones last):
+    stock_id, name, market ('twse' / 'tpex'), sector_slug, chg (that day's change, percent),
+    foreign (that day's 外資 net buy, 億元, estimated), ret20 (20-day return, percent), rev_yoy
+    (percent), roe (percent), foreign_share_chg_20d (change in foreign holding share, percentage
+    points), disposal, delisted, last_trade_date, also (the other theme slugs holding it),
+    reason ({'zh', 'en', 'cn'}: why it is in the list), sources (list of {'date', 'kind',
+    'label': {'zh', 'en', 'cn'}, 'url'}). attrs: name and intro ({'zh', 'en', 'cn'}), date,
+    count, snapshot_ym, effective_date, published_at, first_ym, status, changes ({'added',
+    'removed', 'prev_ym'} vs last month's list), related, list_age_days, stale_months. The
+    list is Blave's own curation, revised monthly. Unknown slug → 404, retired → 410. No
+    local cache."""
+    body = _tw_snapshot(f'studio/market/twstock/theme/constituents/{slug}', headers)
+    df = pd.DataFrame(body.get('stocks') or [])
+    df.attrs.update({k: v for k, v in body.items() if k != 'stocks'})
+    return df
+
+
+def fetch_twstock_theme_index(slug, headers, range='3m'):
+    """One concept theme's index history. → DataFrame indexed by naive date: value (the theme
+    index — equal weight, total return, 100 on attrs['base_date']), taiex / tpex (the TWSE /
+    TPEx total-return indices scaled to 100 on the same day), n (members counted that day),
+    snapshot_ym (the list used), is_backfill. range: '3m' / '1y' / '3y'. History from 2023.
+
+    is_backfill True = before the theme's first list took effect: those days use that first
+    list, chosen with hindsight — a backtest over them has look-ahead (survivorship) bias. Do
+    not backtest on them; say so when a chart or a return includes them. A day's value is
+    published after the close: use it from the next trading day on. No local cache."""
+    if range not in _TW_THEME_RANGES:
+        raise ValueError(f'range must be one of {_TW_THEME_RANGES}, got {range!r}')
+    body = _tw_snapshot(f'studio/market/twstock/theme/{slug}/index', headers, {'range': range})
+    df = pd.DataFrame(body.get('points') or [])
+    if not df.empty:
+        df['date'] = pd.to_datetime(df['date'])
+        df = df.set_index('date')
+    df.attrs.update({k: v for k, v in body.items() if k != 'points'})
+    return df
+
+
+def fetch_twstock_chip_breadth(scope, headers, window=20, inst='foreign'):
+    """法人買超族群: per group, the share of its companies an institution net-bought over the
+    last `window` trading days, against the same share for the whole market. → DataFrame
+    indexed by group `slug`, ranked best first by `inst`:
+      name                 a theme's {'zh', 'en', 'cn'} dict, or a sector's string
+      total                companies counted (common stock with a known window sum)
+      foreign.buy / .ratio / .gap / .rank   how many were net-bought, that share (percent), the
+                           share minus the market's (percentage points), the rank by share
+      trust.*              the same for investment trusts
+    attrs: as_of (the flows date), baseline ({'foreign': {'buy', 'ratio', 'total'}, 'trust': …,
+    'universe': 'twse' or 'twse+tpex'}), excluded (groups under min_group companies, not
+    ranked), min_group, scope, window, inst, sources (attribution, {'zh', 'en', 'cn'}).
+    scope: 'theme' (concept themes, 上市 + 上櫃) or 'sector' (TWSE sectors, 上市 only, compared
+    with 上市 only). window 10 / 20 / 60; inst 'foreign' / 'trust'. A count of buyers, not
+    money — a group can be mostly bought while its net flow is negative. Built nightly after
+    the close: use from the next trading day on. No local cache."""
+    if scope not in _TW_CHIP_SCOPES:
+        raise ValueError(f'scope must be one of {_TW_CHIP_SCOPES}, got {scope!r}')
+    if window not in _TW_THEME_WINDOWS:
+        raise ValueError(f'window must be one of {_TW_THEME_WINDOWS}, got {window!r}')
+    if inst not in ('foreign', 'trust'):
+        raise ValueError(f"inst must be 'foreign' or 'trust', got {inst!r}")
+    body = _tw_snapshot(f'studio/market/twstock/chip_breadth/{scope}', headers,
+                        {'window': window, 'inst': inst})
+    df = _tw_groups_frame(body.get('groups'))
+    df.attrs.update({k: v for k, v in body.items() if k != 'groups'})
+    return df
+
+
+def fetch_twstock_chip_breadth_constituents(scope, slug, headers, window=20):
+    """The counted companies of one fetch_twstock_chip_breadth group, market cap first. →
+    DataFrame: stock_id, name, market, foreign / trust ('buy' / 'sell' / 'flat' over the
+    window), market_cap (億元), ret_<window>d (percent), foreign_<window>d (外資 net buy over
+    the window, 億元, estimated), themes ([{'slug', 'name': {'zh', 'en', 'cn'}}], the other
+    themes), disposal / notice (None when attrs['alerts_available'] is False). attrs: group
+    (this group's row, as in fetch_twstock_chip_breadth), ranked (False = under min_group),
+    baseline, as_of, price_as_of, excluded_count, alerts_available, min_group, scope, window,
+    slug, sources. No local cache."""
+    if scope not in _TW_CHIP_SCOPES:
+        raise ValueError(f'scope must be one of {_TW_CHIP_SCOPES}, got {scope!r}')
+    if window not in _TW_THEME_WINDOWS:
+        raise ValueError(f'window must be one of {_TW_THEME_WINDOWS}, got {window!r}')
+    body = _tw_snapshot(f'studio/market/twstock/chip_breadth/{scope}/{slug}', headers,
+                        {'window': window})
+    df = pd.DataFrame(body.get('stocks') or [])
+    df.attrs.update({k: v for k, v in body.items() if k != 'stocks'})
+    return df
+
+
 # Retry passes for ids the server could not fetch: smaller chunks, longer waits. The first
 # pass keeps up to _FUNDAMENTAL_BATCH_WORKERS requests in flight: these datasets are read from the
 # api's own whole-market store (no FinMind quota behind them), and a whole-market run is
@@ -3231,6 +5506,9 @@ def _fetch_fundamental_batch(prefix, endpoint, stock_ids, headers, types=None):
         else:
             pending.append(sid)
     pending = list(dict.fromkeys(pending))
+    if not types:
+        refreshed, pending = _bulk_refresh_fundamental(prefix, endpoint, pending, headers)
+        results.update(refreshed)
 
     url = f'{BASE}/studio/market/twstock/batch/{endpoint}'
     params = {'types': ','.join(types)} if types else {}
@@ -3315,6 +5593,15 @@ def fetch_twstock_monthly_revenue_batch(stock_ids, headers):
     return _fetch_fundamental_batch('twstock_rev', 'monthly_revenue', stock_ids, headers)
 
 
+def fetch_twstock_ratios_batch(stock_ids, headers, start=None, end=None):
+    """Batch fetch 台股季頻財務比率. Returns dict {stock_id: DataFrame} (frames as
+    fetch_twstock_ratios). A stock with no statements (ETFs), or no quarter inside
+    start / end, is absent from the result."""
+    frames = _fetch_fundamental_batch('twstock_ratios', 'ratios', stock_ids, headers)
+    out = {sid: _ratios_range(df, start, end) for sid, df in frames.items()}
+    return {sid: df for sid, df in out.items() if not df.empty}
+
+
 def _mark_empty_months(prefix, sid, start, end):
     """Write empty-marker parquets for every PAST month in [start, end] that has
     no cached file.
@@ -3336,6 +5623,72 @@ def _mark_empty_months(prefix, sid, start, end):
             pd.DataFrame().to_parquet(path)
 
 
+# /bulk: one request answers a dataset for every listed stock over a date window (api
+# 2026-10). Worth it once a universe is a sizeable part of the market — below that the
+# ~50-id /batch chunks download less. An older api (404) or any error → the /batch path.
+_BULK_MIN_IDS = 400
+_BULK_FUNDAMENTAL_DAYS = 400   # = the api's BULK_FUNDAMENTAL_MAX_DAYS
+_BULK_BUILDING_WAIT_S = 90     # > the api's build budget (45 s) + its last chunk + gzip + one poll
+# 503 `building` polls per dataset per fetch: every poll counts against the api's
+# `twstock_bulk` 60 / 5 min, and one tick asks up to 4 datasets twice (check + run)
+_BULK_MAX_POLLS = 6
+
+
+def _fetch_twstock_bulk(endpoint, start, end, headers):
+    """→ (records {id: rows}, covered ids, failed ids), or None to fall back to /batch.
+    `covered` is the universe the api answered for: an id in it with no rows has none in
+    the window; an id outside it was not looked at and must be asked of /batch."""
+    url = f'{BASE}/studio/market/twstock/bulk/{endpoint}'
+    give_up = time.monotonic() + _BULK_BUILDING_WAIT_S
+    polls = 0
+    while True:
+        try:
+            # one attempt each, bounded under the edge proxy's 100 s: /batch is the retry
+            r = _retry_get(url, max_retries=1, headers=headers,
+                           params={'start': start, 'end': end}, timeout=90)
+            body = r.json()
+            return body['data'], set(body['stock_ids']), set(body.get('failed') or ())
+        except DataAccessError:
+            raise
+        except requests.HTTPError as e:
+            # 503 `building`: another machine's request is building this very answer
+            building = getattr(e.response, 'status_code', None) == 503 and '"building"' in (
+                getattr(e.response, 'text', '') or '')
+            if building and polls < _BULK_MAX_POLLS and time.monotonic() < give_up:
+                polls += 1
+                try:
+                    wait = float(e.response.headers.get('Retry-After') or 3)
+                except ValueError:
+                    wait = 3.0
+                # jitter: machines that ticked together must not come back together
+                time.sleep(min(wait, 30) + random.uniform(0, 2))
+                continue
+            print(f'  [bulk] {endpoint}: {str(e)[:160]} — using /batch')
+            return None
+        except Exception as e:   # timed out, connection, malformed body
+            print(f'  [bulk] {endpoint}: {type(e).__name__}: {str(e)[:160]} — using /batch')
+            return None
+
+
+def _fresh_since():
+    """BLAVE_FETCH_FRESH_SINCE (naive-UTC ISO): manager/wait_for_bar sets it on the run that
+    follows its freshness check, which fetched the same data moments before — a daily cache
+    whose tail was fetched since then is served as is instead of asking the api again."""
+    v = os.environ.get('BLAVE_FETCH_FRESH_SINCE')
+    if not v:
+        return None
+    try:
+        return datetime.strptime(v, _META_TS_FMT).strftime(_META_TS_FMT)
+    except ValueError:
+        return None
+
+
+def _tail_fresh(meta, fresh_since, cap_to):
+    """The single-file cache already reaches cap_to with a tail fetched at/after fresh_since."""
+    return bool(fresh_since and meta and meta.get('to', '') >= cap_to
+                and meta.get('tail_fetched_at', '') >= fresh_since)
+
+
 class BatchIncomplete(RuntimeError):
     """A batch fetch where some ids still failed after the retry pass (server `failed` —
     upstream quota / error — or an errored request). `partial` holds the ids that did come
@@ -3346,9 +5699,13 @@ class BatchIncomplete(RuntimeError):
         self.partial, self.failed = partial, failed
 
 
+class _NeedsBatchRange(RuntimeError):
+    """A batch id whose cached range does not reach back to `start` (see _make_fetch_fn)."""
+
+
 def _fetch_batch_cached(prefix, batch_url, id_param_name, raw_fn, parse_fn, ids, start, end, headers,
                          chunk_size=50, mark_empty_months=True, start_param='start', end_param='end',
-                         date_chunk_days=None):
+                         date_chunk_days=None, bulk_endpoint=None):
     """Shared batch fetcher for monthly-cached datasets (Taiwan stocks and stock futures).
 
     Phase 1: ids that already have a local cache are extended (current-month delta).
@@ -3363,9 +5720,13 @@ def _fetch_batch_cached(prefix, batch_url, id_param_name, raw_fn, parse_fn, ids,
     Phase 2: ids with no local cache yet are fetched the same way, chunk_size ids per
              request, full requested range.
 
-    raw_fn(id, start, end, headers) -> DataFrame   single-id fallback (missing past months)
+    raw_fn(id, start, end, headers) -> DataFrame   not called: a span before the cache goes to
+                                                   phase 2 (see _make_fetch_fn); kept for callers
     parse_fn(records) -> DataFrame                 one id's batch records -> cached frame
+    bulk_endpoint                                  台股 /bulk name: phase 1's delta comes from one
+                                                   whole-market request when to_extend is large
     """
+    start, end = _ymd(start), _ymd(end)
     results, uncached = {}, []
 
     single = prefix in _SINGLE_FILE_PREFIXES
@@ -3480,18 +5841,53 @@ def _fetch_batch_cached(prefix, batch_url, id_param_name, raw_fn, parse_fn, ids,
         prev_ym = (now.replace(day=1) - timedelta(days=1)).strftime('%Y-%m')
         tomorrow = (now + timedelta(days=1)).strftime('%Y-%m-%d')
 
-        def _prev_month_needs_completion(_id):
+        def _prev_month_from(_id):
+            """The day this id's previous month is read from, None when it needs no read."""
+            whole = f'{prev_ym}-01'
             if single:
                 meta = _read_single_meta(prefix, {'id': _id})   # footer only, no data pages
                 # unknown / older coverage → treat as needing the wider window
-                return meta is None or meta['to'] < prev_ym or _tail_needs_completion(meta, prev_ym)
+                incomplete = meta is None or meta['to'] < prev_ym or _tail_needs_completion(meta, prev_ym)
+                return whole if incomplete else None
             path = _monthly_cache_dir(prefix, {'id': _id}) / f'{prev_ym}.parquet'
-            return not path.exists() or _written_before_month_end(path, prev_ym)
+            if not path.exists() or _written_before_month_end(path, prev_ym):
+                return whole
+            return _reread_from(path, prev_ym, _settle_delay(prefix))
 
-        widen = (prev_ym >= start[:7]
-                 and any(_prev_month_needs_completion(_id) for _id in to_extend))
-        prefetch_start = f'{prev_ym}-01' if widen else f'{current_ym}-01'
-        prefetch_batch, prefetch_failed = _fetch_batch_range(to_extend, prefetch_start, tomorrow)
+        needed = [_prev_month_from(_id) for _id in to_extend] if prev_ym >= start[:7] else []
+        prefetch_start = min([f'{current_ym}-01', *filter(None, needed)])
+        fresh = _fresh_since()
+        if single and fresh:
+            cap_to = min((end or now.strftime('%Y-%m-%d'))[:7], current_ym)
+            to_ask = [_id for _id in to_extend
+                      if not _tail_fresh(_read_single_meta(prefix, {'id': _id}), fresh, cap_to)]
+        else:
+            to_ask = to_extend
+        if single:
+            # every id's seam re-read has to fall inside the window, or it demotes to phase 2
+            metas = (_read_single_meta(prefix, {'id': _id}) for _id in to_ask)
+            upper = tomorrow if (end or tomorrow)[:7] >= current_ym else f'{_next_month(end[:7])}-01'
+            seams = [s for s in (_seam_from(m, current_ym) for m in metas if m) if s and s < upper]
+            prefetch_start = min([prefetch_start, *seams])
+        bulk = None
+        # /bulk only serves the 1st of this or last month: an older start is /batch
+        if bulk_endpoint and len(to_ask) >= _BULK_MIN_IDS and prefetch_start >= f'{prev_ym}-01':
+            bulk = _fetch_twstock_bulk(bulk_endpoint, prefetch_start, tomorrow, headers)
+        if bulk is None:
+            prefetch_batch, prefetch_failed = _fetch_batch_range(to_ask, prefetch_start, tomorrow) \
+                if to_ask else ({}, set())
+        else:
+            records, covered, bulk_failed = bulk
+            prefetch_batch = {}
+            for _id in to_ask:
+                if _id in covered and _id not in bulk_failed and records.get(_id):
+                    df = _normalise_index(parse_fn(records[_id]))
+                    prefetch_batch[_id] = df[~df.index.duplicated(keep='last')].sort_index()
+            rest = [_id for _id in to_ask if _id not in covered or _id in bulk_failed]
+            prefetch_failed = set()
+            if rest:
+                more, prefetch_failed = _fetch_batch_range(rest, prefetch_start, tomorrow)
+                prefetch_batch.update(more)
 
     def _make_fetch_fn(_id):
         def _fetch(s, e):
@@ -3508,9 +5904,12 @@ def _fetch_batch_cached(prefix, batch_url, id_param_name, raw_fn, parse_fn, ids,
                 if df is None:
                     return pd.DataFrame()
                 return df[(df.index >= s) & (df.index < e)]
-            # Deeper past-month holes (rare — a partially-cached id) fall back to
-            # the single-id fetch; not worth batching for an edge case.
-            return raw_fn(_id, s, e, headers)
+            # A span before the pre-fetched window (an earlier start than the cache, a
+            # common edit while iterating on a backtest): not one single-id request per id —
+            # 300 ids that way blew Blave's 500 requests / 5 min and sat in 429 backoff.
+            # Raising demotes the id to the phase-2 batch over the whole range, which
+            # _save_monthly / _save_single merge with what is already cached.
+            raise _NeedsBatchRange(_id)
         return _fetch
 
     def _extend_one(_id):
@@ -3529,15 +5928,17 @@ def _fetch_batch_cached(prefix, batch_url, id_param_name, raw_fn, parse_fn, ids,
             except Exception:
                 uncached.append(_id)
 
-    # Month-aligned start for the single-file layout, like _extend_cache_monthly's
-    # spans: the cache claims the whole start month, so it must hold the whole month
-    # (a later request from the 1st would otherwise find a permanent hole).
-    # (Single layout only: the monthly batch path keeps its exact `start` — sub-5min
-    # kline batches are validated against the server's earliest date and a month-
-    # aligned start before it is a hard 400, not a clamp.)
-    full_start = f'{start[:7]}-01' if (single and start) else start
+    # Whole months, like _extend_cache_monthly's spans: a month stored here counts as
+    # complete from then on, so a mid-month start (or a mid-month `end` in a past month,
+    # monthly layout; the single layout tracks that in tail_fetched_at) would otherwise
+    # leave a permanent hole. The answer is cut back to [start, end] below, and a month
+    # already final on disk takes only that range (_save_monthly).
+    full_start = f'{start[:7]}-01' if start else start
+    full_end = end
+    if end and not single and end[:7] < datetime.utcnow().strftime('%Y-%m'):
+        full_end = (_month_end_utc(end[:7]) - timedelta(days=1)).strftime('%Y-%m-%d')
     answered.clear()
-    fetched, failed_ids = _fetch_batch_range(uncached, full_start, end)
+    fetched, failed_ids = _fetch_batch_range(uncached, full_start, full_end)
     # One serial pass in smaller chunks, no waiting and no loop: the usual cause is the server's
     # hourly upstream quota (2026-10-03: FinMind 27k calls against 18k, 7,254 stock-requests
     # dropped and a backtest went through with 0 trades), which will not come back within the run.
@@ -3546,7 +5947,7 @@ def _fetch_batch_cached(prefix, batch_url, id_param_name, raw_fn, parse_fn, ids,
         retry_ids = [_id for _id in dict.fromkeys(uncached) if _id in failed_ids]
         retry_ids += sorted(failed_ids.difference(retry_ids))
         print(f'  [batch] {batch_url}: retrying {len(retry_ids)} failed ids, one request at a time')
-        again, failed_ids = _fetch_batch_range(retry_ids, full_start, end,
+        again, failed_ids = _fetch_batch_range(retry_ids, full_start, full_end,
                                                size=max(1, chunk_size // 5), workers=1, give_up_after=3)
         for _id, df in again.items():
             df = pd.concat([fetched[_id], df]) if _id in fetched else df
@@ -3560,7 +5961,7 @@ def _fetch_batch_cached(prefix, batch_url, id_param_name, raw_fn, parse_fn, ids,
         if single:
             _save_single(prefix, {'id': _id}, df, start, end)
         else:
-            _save_monthly(prefix, {'id': _id}, df)
+            _save_monthly(prefix, {'id': _id}, df, (start_ts, end_ts))
         # match _extend_cache_monthly's own [start, end] clamp so both phases return
         # the same range regardless of how much extra the raw fetch pulled back
         results[_id] = df[(df.index >= start_ts) & (df.index < end_ts)]
@@ -3593,12 +5994,16 @@ def _fetch_batch_cached(prefix, batch_url, id_param_name, raw_fn, parse_fn, ids,
     return results
 
 
+_TWSTOCK_BULK_DAILY = frozenset({'price', 'price_adj'})
+
+
 def _fetch_twstock_cached_batch(prefix, endpoint, raw_fn, parse_fn, stock_ids, start, end, headers):
     """Shared batch fetcher for monthly-cached 台股 datasets. Thin wrapper over
     _fetch_batch_cached — kept for existing callers (stock_ids param name, 50/chunk)."""
     return _fetch_batch_cached(
         prefix, f'{BASE}/studio/market/twstock/batch/{endpoint}', 'stock_ids',
-        raw_fn, parse_fn, stock_ids, start, end, headers, chunk_size=50)
+        raw_fn, parse_fn, stock_ids, start, end, headers, chunk_size=50,
+        bulk_endpoint=endpoint if endpoint in _TWSTOCK_BULK_DAILY else None)
 
 
 def fetch_twstock_shareholding_batch(stock_ids, start, end, headers):
@@ -3614,17 +6019,40 @@ def fetch_twstock_shareholding_batch(stock_ids, start, end, headers):
         stock_ids, start, end, headers)
 
 
+def _tw_parse_adj_records(records):
+    df = pd.DataFrame(records)
+    df['date'] = pd.to_datetime(df['date'])
+    df = df.set_index('date').sort_index()[['open', 'close']].rename(
+        columns={'open': 'Open', 'close': 'Close'}).astype(float)
+    return df.replace(0, float('nan')).ffill()
+
+
+def _tw_parse_raw_records(records):
+    df = pd.DataFrame(records)
+    df['date'] = pd.to_datetime(df['date'])
+    cols = [c for c in ['open', 'high', 'low', 'close', 'volume'] if c in df.columns]
+    df = df.set_index('date').sort_index()[cols].rename(
+        columns={'open': 'Open', 'high': 'High', 'low': 'Low',
+                 'close': 'Close', 'volume': 'Volume'}).astype(float)
+    return df.replace(0, float('nan')).ffill()
+
+
+def _tw_blave_daily_batch(stock_ids, start, end, headers, adjust):
+    """Daily bars for many stocks from the Blave batch endpoint (price_adj / price), cached."""
+    if adjust:
+        return _fetch_twstock_cached_batch('twstock_price3', 'price_adj', _fetch_twstock_price_raw,
+                                           _tw_parse_adj_records, stock_ids, start, end, headers)
+    return _fetch_twstock_cached_batch('twstock_price_nonadj', 'price', _fetch_twstock_price_nonadj_raw,
+                                       _tw_parse_raw_records, stock_ids, start, end, headers)
+
+
 def fetch_twstock_price_adj_batch(stock_ids, start, end, headers):
     """Batch fetch 台股向後調整日K. Returns dict {stock_id: DataFrame(Open, Close)}."""
-    def _parse(records):
-        df = pd.DataFrame(records)
-        df['date'] = pd.to_datetime(df['date'])
-        df = df.set_index('date').sort_index()[['open', 'close']].rename(
-            columns={'open': 'Open', 'close': 'Close'}).astype(float)
-        return df.replace(0, float('nan')).ffill()
-    return _fetch_twstock_cached_batch(
-        'twstock_price', 'price_adj', _fetch_twstock_price_raw, _parse,
-        stock_ids, start, end, headers)
+    results = _twstock_batch(lambda ids: _tw_blave_daily_batch(ids, start, end, headers, True),
+                             stock_ids, start, end, True, headers)
+    _tw_daily_note(results, start)
+    return {sid: df[['Open', 'Close']] if {'Open', 'Close'} <= set(df.columns) else df
+            for sid, df in results.items()}
 
 
 def fetch_twstock_price_batch(stock_ids, start, end, headers):
@@ -3632,19 +6060,257 @@ def fetch_twstock_price_batch(stock_ids, start, end, headers):
     High, Low, Close, Volume)}. Same data and cache as fetch_twstock_price — use for
     High/Low-based screens (KD, breakout, range) across many stocks; do NOT use for
     backtesting across ex-dividend dates (use fetch_twstock_price_adj_batch)."""
-    def _parse(records):
-        df = pd.DataFrame(records)
-        df['date'] = pd.to_datetime(df['date'])
-        cols = [c for c in ['open', 'high', 'low', 'close', 'volume'] if c in df.columns]
-        df = df.set_index('date').sort_index()[cols].rename(
-            columns={'open': 'Open', 'high': 'High', 'low': 'Low',
-                     'close': 'Close', 'volume': 'Volume'}).astype(float)
-        return df.replace(0, float('nan')).ffill()
-    results = _fetch_twstock_cached_batch(
-        'twstock_price_nonadj', 'price', _fetch_twstock_price_nonadj_raw, _parse,
-        stock_ids, start, end, headers)
+    results = _twstock_batch(lambda ids: _tw_blave_daily_batch(ids, start, end, headers, False),
+                             stock_ids, start, end, False, headers)
+    _tw_daily_note(results, start)
     return {sid: _sanity_check_ohlc(df, f'{sid} twstock price')
             for sid, df in results.items()}
+
+
+_TW_WIDE_FIELDS = {'Open': 'open', 'High': 'high', 'Low': 'low', 'Close': 'close', 'Volume': 'volume',
+                   'Amount': 'amount'}
+_TW_WIDE_PRICES = ('Open', 'High', 'Low', 'Close')
+
+
+def fetch_twstock_wide(stock_ids, start, end, headers, fields=('Open', 'Close'), adjust=True):
+    """台股日線寬表 for a large pool: {field: DataFrame(date × stock_id)} — fields from Open, High,
+    Low, Close (adjusted when `adjust`, as fetch_twstock_price_adj_batch; raw OHLC as
+    fetch_twstock_price_batch, with its invalid-bar drop), Volume (shares) and Amount (成交金額,
+    TWD). The prices are the batch's, cell for cell, built straight from the Blave CDN's
+    whole-market files without one DataFrame per stock: the whole market 2015 on is about 0.85 GB
+    at its peak for Open + Close, the batch about 2.5 GB.
+
+    Volume and Amount are the exchange's numbers as they are — 0 on a listed day with no trade —
+    not carried forward like the batch's Volume. A stock's days without a row (before it lists,
+    halted all day, after a delisting) are NaN in every field. Columns: the ids asked, in order,
+    that have at least one row in the window; the index is every day any of them has a row.
+    attrs['asof'] (on each table) = the day the tables are complete through.
+
+    Same sources and refusals as the batch: a CDN short of the latest 17:35 final takes the
+    missing days from Blave (_tw_blave_tail; Amount is NaN on those days — Blave does not serve
+    it), and in a live scope a table still short raises FeedNotPublished; ids the CDN does not
+    list come from the batch chain (Blave, the desktop's key-free sources), as does everything
+    when the CDN cannot serve — their Volume then is the batch's and Amount NaN (a ⚠️ line says
+    so). BatchIncomplete / an access error as the batch raises them."""
+    fields = tuple(fields)
+    if not fields or any(f not in _TW_WIDE_FIELDS for f in fields):
+        raise ValueError(f'fetch_twstock_wide: fields must be some of {list(_TW_WIDE_FIELDS)}, got {fields}')
+    ids = list(dict.fromkeys(str(i) for i in stock_ids))
+    manifest = None
+    if _twstock_daily_source() == 'cdn':
+        try:
+            manifest = _tw_cdn_manifest()
+        except TwCdnUnavailable as e:
+            print(f"  ⚠️  台股寬表: Blave CDN unavailable ({e}) — using the batch")
+    on_cdn = [i for i in ids if i in manifest['stocks']] \
+        if manifest and start >= manifest.get('first_day', _TW_CDN_FIRST_DAY) else []
+    whole = len(on_cdn) > _TW_CDN_WHOLE_MARKET_IDS or (on_cdn and {'Volume', 'Amount'} & set(fields))
+    tables = None
+    if whole:
+        try:
+            tables, meta = _tw_wide_cdn(on_cdn, start, end, fields, adjust, manifest, headers)
+        except (TwCdnUnavailable, OSError) as e:
+            print(f"  ⚠️  台股寬表: Blave CDN whole-market files unavailable ({type(e).__name__}: {str(e)[:100]}) "
+                  f"— using the batch")
+    if tables is None:
+        meta, on_cdn = {}, []
+    else:
+        _tw_cdn_refuse_behind(meta, end, manifest, _TW_CDN_PUBLISHED, '台股寬表')
+    rest = [i for i in ids if i not in on_cdn]
+    if rest:
+        frames = _twstock_batch(lambda r: _tw_blave_daily_batch(r, start, end, headers, adjust),
+                                rest, start, end, adjust, headers)
+        if not adjust:
+            frames = {sid: _sanity_check_ohlc(df, f'{sid} twstock price') for sid, df in frames.items()}
+        if {'Volume', 'Amount'} & set(fields):
+            print(f"  ⚠️  台股寬表: {len(rest)} id(s) not served from the Blave CDN files — their Volume is the "
+                  f"batch's (carried forward on untraded days), Amount is NaN")
+        meta.update(frames)
+        extra = {f: pd.DataFrame({sid: df[f] for sid, df in frames.items() if not df.empty and f in df.columns})
+                 for f in fields}
+        if tables is None:
+            tables = {f: extra[f] for f in fields}
+        else:
+            tables = {f: pd.concat([tables[f], extra[f]], axis=1) for f in fields}
+    _tw_daily_note(meta, start)
+    order = [i for i in ids if any(i in tables[f].columns and tables[f][i].notna().any() for f in fields)
+             or (i in meta and not meta[i].empty)]
+    asof = min((df.attrs['asof'] for df in meta.values() if df.attrs.get('asof')), default=None)
+    out = {}
+    for f in fields:
+        t = tables[f].reindex(columns=order)
+        t = t.sort_index()
+        t.index.name = 'date'
+        t.attrs = {'asof': asof} if asof else {}
+        out[f] = t
+    index = out[fields[0]].index
+    for f in fields[1:]:
+        index = index.union(out[f].index)
+    return {f: t.reindex(index) if not t.index.equals(index) else t for f, t in out.items()}
+
+
+def _tw_wide_cdn(ids, start, end, fields, adjust, manifest, headers):
+    """The CDN part of fetch_twstock_wide → ({field: DataFrame}, {id: empty frame with the batch's
+    attrs}). The batch's own lag chain runs on the attrs frames: a lagging id gets a one-row frame
+    (its last CDN day and factor) that _tw_blave_tail extends, and the tail rows go back into the
+    tables."""
+    import pyarrow.compute as pc
+    last = min(end or manifest['asof'], manifest['asof'])
+    years = [y for y in sorted(manifest['years']) if y.isdigit() and len(y) == 4 and start[:4] <= y <= last[:4]]
+    need = set(fields) | (set(_TW_WIDE_PRICES) if not adjust else set())
+    cols = ['stock_id', 'date'] + [_TW_WIDE_FIELDS[f] for f in _TW_WIDE_FIELDS if f in need]
+    paths = [_tw_cdn_hashed(f'year/{y}.parquet', manifest,
+                            None if manifest['years'][y].get('immutable') else manifest.get('recent_from'))
+             for y in years]
+    paths.append(_tw_cdn_hashed('recent.parquet', manifest))
+    events = _read_parquet(_tw_cdn_hashed('events.parquet', manifest))
+    complete = _tw_cdn_whole_complete(ids, end, manifest)
+    # from the start year's first day, as the batch: a stock untraded on the window's first days
+    # carries the price before the window in (filled first, cut to `start` after)
+    lo = pa.scalar(pd.Timestamp(start[:4] + '-01-01').date())
+    hi = pa.scalar(pd.Timestamp(end).date()) if end else None
+    want = pa.array(ids)
+    parts = []
+    for p in paths:
+        t = _read_table(p, columns=cols)
+        keep = pc.and_(pc.is_in(t['stock_id'], value_set=want), pc.greater_equal(t['date'], lo))
+        if hi is not None:
+            keep = pc.and_(keep, pc.less_equal(t['date'], hi))
+        parts.append(t.filter(keep))
+    days = np.unique(np.concatenate([p['date'].to_numpy() for p in parts] + [np.array([], 'datetime64[D]')]))
+    present = set().union(*(pc.unique(p['stock_id']).to_pylist() for p in parts))
+    columns = [i for i in ids if i in present]
+    cpos = {s: k for k, s in enumerate(columns)}
+    shape = (len(days), len(columns))
+    arrays = {f: np.full(shape, np.nan) for f in _TW_WIDE_FIELDS if f in need}
+    has_row = np.zeros(shape, dtype=bool)
+    for t in parts:   # the years in order, then recent.parquet: a later file's row wins (the batch's keep='last')
+        r = np.searchsorted(days, t['date'].to_numpy())
+        enc = t['stock_id'].combine_chunks().dictionary_encode()
+        c = np.array([cpos[s] for s in enc.dictionary.to_pylist()], dtype=np.int64)[enc.indices.to_numpy()]
+        has_row[r, c] = True
+        for f, a in arrays.items():
+            a[r, c] = t[_TW_WIDE_FIELDS[f]].to_numpy(zero_copy_only=False).astype(float)
+    del parts
+    index = pd.DatetimeIndex(days.astype('datetime64[ns]'), name='date')
+    factor = np.ones(shape)
+    if adjust and columns:
+        ev = events[events['stock_id'].isin(columns) & (events['prev_close'] > 0) & (events['ref_price'] > 0)]
+        ev_day = pd.to_datetime(ev['date'])
+        first = pd.to_datetime(ev['stock_id'].map(lambda s: manifest['stocks'][s][1]))
+        ev, ev_day = ev[ev_day > first], ev_day[ev_day > first]
+        step = np.ones((len(days) + 1, len(columns)))
+        # an event before the window scales the whole window, one after its last day nothing
+        np.multiply.at(step, (index.searchsorted(ev_day.to_numpy(), 'left'),
+                              pd.Index(columns).get_indexer(ev['stock_id'])),
+                       (ev['prev_close'] / ev['ref_price']).to_numpy())
+        factor = np.cumprod(step[:-1], axis=0)
+        del step
+    for f, a in arrays.items():
+        if f in _TW_WIDE_PRICES:
+            a[a == 0] = np.nan
+            if adjust:
+                np.round(a * factor, 2, out=a)
+            a[:] = pd.DataFrame(a).ffill().to_numpy()
+        a[~has_row] = np.nan
+    cut = index >= pd.Timestamp(start)
+    if not cut.all():
+        arrays = {f: a[cut] for f, a in arrays.items()}
+        has_row, factor, index = has_row[cut], factor[cut], index[cut]
+        k = has_row.any(axis=0)
+        if not k.all():   # a stock whose rows all fall before `start` is not a column, as in the batch
+            columns = [c for c, keep in zip(columns, k) if keep]
+            arrays = {f: a[:, k] for f, a in arrays.items()}
+            has_row, factor = has_row[:, k], factor[:, k]
+    if not adjust:
+        _tw_wide_drop_invalid(arrays, has_row)
+        keep = has_row.any(axis=1)   # a day whose only bars were dropped is not a day of the batch's tables
+        if not keep.all():
+            arrays = {f: a[keep] for f, a in arrays.items()}
+            has_row, factor, index = has_row[keep], factor[keep], index[keep]
+    tables = {f: pd.DataFrame(arrays.pop(f), index=index, columns=columns) for f in fields}
+    del arrays
+
+    def stub(sid):
+        df = pd.DataFrame(columns=_TW_DAILY_COLS)
+        df.attrs.update({'source': 'TWSE' if manifest['stocks'][sid][0] == 'twse' else 'TPEx',
+                         'via': 'Blave CDN', 'asof': complete})
+        return df
+    meta = {sid: stub(sid) for sid in ids}
+    lagging = _tw_cdn_lagging(meta, end, manifest, headers)
+    if lagging:
+        _tw_wide_tail(tables, meta, lagging, factor, has_row, columns, index, end, adjust, headers)
+    return tables, meta
+
+
+def _tw_wide_tail(tables, meta, lagging, factor, has_row, columns, index, end, adjust, headers):
+    """The batch's Blave tail for the lagging ids, joined onto the tables in place."""
+    rows = {}
+    for sid in lagging:
+        k = columns.index(sid) if sid in columns else None
+        last = np.flatnonzero(has_row[:, k]) if k is not None else []
+        if not len(last):
+            continue
+        day = index[last[-1]]
+        df = pd.DataFrame({c: [np.nan] for c in _TW_DAILY_COLS}, index=pd.DatetimeIndex([day], name='date'))
+        df.attrs.update({**meta[sid].attrs, 'tw_factor': float(factor[last[-1], k])})
+        rows[sid] = df
+        meta[sid] = df
+
+    def _tail(group, s, adj):
+        try:
+            return _tw_blave_daily_batch(group, s, end, headers, adj)
+        except BatchIncomplete as e:
+            return e.partial
+    try:
+        _tw_blave_tail(meta, list(rows), end, adjust, _tail)
+    except Exception as e:
+        if not _no_blave_access(e):
+            print(f"  ⚠️  台股寬表: Blave failed for the days after the CDN's ({type(e).__name__}: "
+                  f"{str(e)[:100]}) — serving the CDN through its day")
+    for sid, one in rows.items():
+        df = meta[sid]
+        meta[sid] = _tw_attrs_only(df)
+        tail = df[df.index > one.index[0]]
+        if tail.empty:
+            continue
+        if not adjust:
+            tail = _sanity_check_ohlc(tail, f'{sid} twstock price')
+        for f, t in tables.items():
+            if f == 'Amount' or f not in tail.columns:
+                continue
+            new = tail.index.difference(t.index)
+            if len(new):
+                tables[f] = t = pd.concat([t, pd.DataFrame(np.nan, index=new, columns=t.columns)]).sort_index()
+            t.loc[tail.index, sid] = tail[f].to_numpy(float)
+
+
+def _tw_attrs_only(df):
+    out = pd.DataFrame(columns=_TW_DAILY_COLS)
+    out.attrs = dict(df.attrs)
+    return out
+
+
+def _tw_wide_drop_invalid(arrays, has_row):
+    """_sanity_check_ohlc on the raw tables: a bar with high < low or a missing / non-positive price
+    is dropped (NaN in every field), an open or close outside the range widens it."""
+    o, h, l, c = (arrays[f] for f in _TW_WIDE_PRICES)
+    with np.errstate(invalid='ignore'):
+        bad = has_row & ((h < l) | np.isnan(o) | np.isnan(h) | np.isnan(l) | np.isnan(c)
+                         | (o <= 0) | (h <= 0) | (l <= 0) | (c <= 0))
+    if bad.any():
+        print(f"  ⚠️  台股寬表: dropped {int(bad.sum())} bar(s) with invalid OHLC (high<low, non-positive or NaN price) "
+              f"in {int(bad.any(axis=0).sum())} id(s)")
+        for a in arrays.values():
+            a[bad] = np.nan
+        has_row &= ~bad
+    with np.errstate(invalid='ignore'):
+        body_hi, body_lo = np.fmax(o, c), np.fmin(o, c)
+        fix = has_row & ((h < body_hi * (1 - 1e-9)) | (l > body_lo * (1 + 1e-9)))
+    if fix.any():
+        print(f"  ⚠️  台股寬表: widened the high/low of {int(fix.sum())} bar(s) whose open or close lay outside it")
+        h[fix] = np.maximum(h, body_hi)[fix]
+        l[fix] = np.minimum(l, body_lo)[fix]
 
 
 def fetch_twstock_per_batch(stock_ids, start, end, headers):
@@ -3777,12 +6443,12 @@ def _drop_twmarket_inst_off_total():
     if good.exists():
         return
     try:
-        df = pd.read_parquet(path, columns=_TWMARKET_INST_COLUMNS)
+        df = _read_parquet(path, columns=_TWMARKET_INST_COLUMNS)
     except Exception:
         return                            # nothing cached yet, or an old monthly dir not migrated
     drops = path.with_name(f'{path.name}.dealer_sum_drops')
     try:
-        days = drops.read_text().split()
+        days = _read_text(drops).split()
     except OSError:
         days = []
     today = datetime.utcnow().strftime('%Y-%m-%d')
@@ -3820,6 +6486,19 @@ def fetch_twmarket_margin(start, end, headers):
         'twmarket_margin', {'id': 'TWSE'},
         lambda s, e: _fetch_twmarket_raw('margin', _TWMARKET_MARGIN_COLUMNS, s, e, headers),
         start, end,
+    )
+
+
+def fetch_twmarket_margin_maintenance(start, end, headers):
+    """大盤融資維持率 (whole-market margin maintenance ratio). → DataFrame indexed by naive date,
+    one column `maintenance_ratio` in percent (151.93 = 151.93 %). 上市 (TWSE) only — there is no
+    上櫃 series. History from 2002-11-26 (start None = from then). Cached one file like
+    fetch_twmarket_margin. Published after the close: in a strategy use a day's value from the
+    next trading day on (no FEED_TIMING entry, align_feed does not take it)."""
+    return _extend_cache_monthly(
+        'twmarket_margin_maint', {'id': 'TWSE'},
+        lambda s, e: _fetch_twmarket_raw('margin_maintenance', ['maintenance_ratio'], s, e, headers),
+        start or '2002-11-26', end,
     )
 
 
@@ -3879,6 +6558,9 @@ def fetch_twmarket_dividend_points(start, end, headers):
 
 _HOLIDAY_MEMO = {}
 _HOLIDAY_MEMO_TTL = 3600
+# Row types of the holiday table that close the market. The api's contract is "every row
+# is a closure"; manager/wait_for_bar reads this set too, so a new type is decided here once.
+TW_CLOSED_TYPES = frozenset({'holiday', 'settlement_only', 'adhoc_closed'})
 _TPE = timezone(timedelta(hours=8))
 
 
@@ -3898,17 +6580,22 @@ def _taipei_date(value):
     raise TypeError(f"date must be 'YYYY-MM-DD', a date or a datetime, got {type(value).__name__}")
 
 
-def fetch_twstock_holidays(headers, year=None):
-    """TWSE 年度休市表 (annual market holiday schedule) for `year` (default: this Taipei year).
+def fetch_twstock_holidays(headers, year=None, timeout=20, max_retries=2):
+    """Taiwan market closures for `year` (default: this Taipei year): TWSE 年度休市表 plus the
+    ad-hoc closures Blave has confirmed.
 
-    DataFrame, one row per listed day: date (Timestamp), name, type, note. type is
-    'holiday' or 'settlement_only' (市場無交易,僅辦理結算交割 — nothing trades that day either);
-    the table's 「…開始/最後交易日」 marker rows are already removed server-side. Weekend
-    dates may appear. **Ad-hoc closures (typhoon days) are never in it.**
+    DataFrame, one row per closed day: date (Timestamp), name, type, note. type is one of
+    TW_CLOSED_TYPES: 'holiday' / 'settlement_only' (市場無交易,僅辦理結算交割 — nothing trades
+    that day either) from the TWSE annual schedule, whose 「…開始/最後交易日」 marker rows are
+    already removed server-side (weekend dates may appear); 'adhoc_closed' (name 臨時停市) = a
+    weekday both TWSE and TPEx published no closing quotes for (typhoon days), added by Blave
+    **after the fact** — the evening of that day or the next morning. It can never say in
+    advance whether tomorrow trades.
 
-    df.attrs: year, source / source_zh (the licence attribution — copy one verbatim into
-    any report or reply that cites the table), note, stale (True = TWSE was unreachable
-    and this is the last stored copy).
+    df.attrs: year, source / source_zh (the TWSE schedule's licence attribution — copy one
+    verbatim into any report or reply that cites the table), adhoc_source / adhoc_source_zh
+    (present when the year has 'adhoc_closed' rows: the attribution for those rows), note,
+    stale (True = TWSE was unreachable and this is the last stored copy).
 
     Returns None — and prints why — when the endpoint is unreachable or TWSE has not
     published that year (published:false). None means "unknown", never "no holidays"."""
@@ -3921,7 +6608,7 @@ def fetch_twstock_holidays(headers, year=None):
     try:
         # 5xx 預設退避約兩分鐘;休市表只是判斷用,拿不到就回 None,不值得讓報告卡那麼久。
         r = _retry_get(f'{BASE}/studio/market/twmarket/holidays', headers=headers,
-                       params={'year': year}, timeout=20, max_retries=2)
+                       params={'year': year}, timeout=timeout, max_retries=max_retries)
         payload = r.json()
     except (requests.exceptions.RequestException, ValueError) as e:
         print(f"  [holidays] {year}: holiday table unavailable ({type(e).__name__}) — trading-day status unknown")
@@ -3940,25 +6627,30 @@ def fetch_twstock_holidays(headers, year=None):
     df['date'] = pd.to_datetime(df['date'])
     df = df[['date', 'name', 'type', 'note']].sort_values('date').reset_index(drop=True)
     df.attrs = {k: payload.get(k) for k in ('year', 'source', 'source_zh', 'note', 'stale')}
+    for k in ('adhoc_source', 'adhoc_source_zh'):
+        if payload.get(k):
+            df.attrs[k] = payload[k]
     if payload.get('stale'):
         print(f"  [holidays] {year}: WARNING TWSE unreachable, this is the last stored copy of the table")
     _HOLIDAY_MEMO[year] = (time.time(), df)
     return df
 
 
-def is_tw_trading_day(date, headers):
+def is_tw_trading_day(date, headers, timeout=20, max_retries=2):
     """Is `date` a TWSE trading day? 'YYYY-MM-DD', date, datetime or Timestamp; a tz-aware
     value is converted to Taipei first, a naive one is taken as a Taipei date. True / False,
     or None when unknown (holiday table unavailable or that year not published).
-    Saturday/Sunday → False without any fetch; a 'holiday' or 'settlement_only' row → False.
-    True only means "not in the official table": a typhoon closure is not in it."""
+    Saturday/Sunday → False without any fetch; a row of any TW_CLOSED_TYPES type → False.
+    True only means "not in the table yet": an ad-hoc (typhoon) closure is added the evening
+    of the day or the next morning, so True about today or a future day is no promise."""
     d = _taipei_date(date)
     if d.weekday() >= 5:
         return False
-    table = fetch_twstock_holidays(headers, d.year)
+    kw = {} if (timeout, max_retries) == (20, 2) else {'timeout': timeout, 'max_retries': max_retries}
+    table = fetch_twstock_holidays(headers, d.year, **kw)
     if table is None:
         return None
-    closed = table[table['type'].isin(['holiday', 'settlement_only'])]['date'].dt.date
+    closed = table[table['type'].isin(TW_CLOSED_TYPES)]['date'].dt.date
     return d not in set(closed)
 
 
@@ -3980,13 +6672,13 @@ def _fetch_twfutures_raw(symbol, schema, start, end, headers):
         cursor = chunk_end
 
     def _fetch_one(cs, ce):
-        r = requests.get(
+        # The 500/5min limit is per machine: a TW-stock strategy on the same box can spend it.
+        r = _retry_get(
             f'{BASE}/studio/market/twfutures/ohlcv/{symbol}/{schema}',
             headers=headers,
             params={'start': cs, 'end': ce},
             timeout=60,
         )
-        r.raise_for_status()
         return r.json().get('data', [])
 
     rows = []
@@ -4090,6 +6782,364 @@ def _fetch_twfutures_raw_smart(symbol, schema, start, end, headers):
     return _fetch_twfutures_raw(symbol, schema, start, end, headers)
 
 
+# ── TW live quote feed (達錢 / 統一 / 群益) ─────────────────────────────────────
+# A feed's worker writes state/<feed>_bars_TXF_1m.json (lib/touchance_quote, lib/president_quote,
+# lib/capital_quote) in the cache's own convention (END labels, naive UTC epoch,
+# closing-match bars dropped); a live tick extends the Blave series past its last bar from
+# it. Blave stays first: the delta fetch runs as always, the feed only adds the minutes
+# Blave does not have yet (an overlap is Blave's; a snapshot that starts after Blave's last
+# bar cannot be joined → the next feed, then Blave alone). The feeds' bars never enter the
+# parquet cache, so a backtest reads the same series as any other machine. The feeds are tried
+# in order (_tw_feed_sources: 達錢 on a Windows desktop that connected it, then the bound
+# broker); another broker's leftover snapshot is never read.
+_STATE_DIR = Path(__file__).parent.parent / 'state'
+_PRESIDENT_BARS_MAX_AGE_S = 90
+# a paused snapshot whose rows end within this is the session that just closed: its closing
+# bin (label 13:45 / 05:00) is complete, and the tick that asks for it comes when the bin is
+# due — up to an hour after the last label (the 60m 05:00 bin is due at 06:00)
+_PRESIDENT_CLOSE_TAIL_S = 65 * 60
+_PRESIDENT_NOT_ENABLED = 'QUOTE_NOT_ENABLED'
+_TW_FEED_SCALE_TOL = 0.05
+_TOUCHANCE = 'touchance'
+_ON_WINDOWS = os.name == 'nt'   # 達錢 is Windows only (a module flag: tests cannot flip os.name under pathlib)
+# 達錢 is usable only while its last bar is this young in a trading minute (Wei 12-03: "90 秒沒更新" is the age
+# of the last 1m bar's END label) — the trade page's tr.quote.why.stale says 90 seconds, keep the two equal
+_TOUCHANCE_LAG_S = 90
+# the overlap check every feed passes (spec touchance-live-tail §7.3): fewer than _LABEL_OVERLAP_MIN whole bars
+# both have = not judged; a share of equal closes under _LABEL_MATCH_MIN = the feed's labels (or month) are off
+_LABEL_OVERLAP_MIN = 10
+_LABEL_MATCH_MIN = 0.60
+# the backup message's name for a feed lib/venue_traits does not know (it lists order venues only)
+_TW_FEED_NAMES = {_TOUCHANCE: '達錢'}
+
+
+def _tw_feed_file(broker, root):
+    from lib import venue_traits
+    return {venue_traits.PRESIDENT: f'president_bars_{root}_1m.json',
+            venue_traits.CAPITAL: f'capital_bars_{root}_1m.json',
+            _TOUCHANCE: f'touchance_bars_{root}_1m.json'}.get(broker)
+
+
+def _tw_feed_broker():
+    """The bound TW broker whose quote feed this tick may read, or None: a live tick
+    (BLAVE_MODE=live, not a scheduled report) of a machine bound to 統一 / 群益 — the
+    daemon passes the bound broker as BLAVE_TW_BROKER (runtime/command_listener.
+    _tw_broker_flag); this module never asks lib/venue_wiring itself (it would drag every
+    strategy's data import into the money-module closure the scheduled-run guard blocks).
+    On the desktop (BLAVE_AGENT_LOCAL=1) either broker; a cloud machine 群益 only — the cloud
+    統一 tick stays Blave-only until that is decided on its own."""
+    from lib import venue_traits
+    if os.environ.get('BLAVE_MODE') != 'live' or os.environ.get('BLAVE_SCHEDULED_RUN') == '1':
+        return None
+    broker = os.environ.get('BLAVE_TW_BROKER') or None
+    if broker is None or _tw_feed_file(broker, 'TXF') is None:
+        return None
+    if os.environ.get('BLAVE_AGENT_LOCAL') != '1' and broker != venue_traits.CAPITAL:
+        return None
+    if broker == _TOUCHANCE:
+        return None
+    return broker
+
+
+def _tw_feed_touchance():
+    """True when this tick may read 達錢's snapshot: a live tick (not a scheduled report) on the Windows
+    desktop app whose daemon passed BLAVE_TW_QUOTE=touchance (runtime/command_listener._tw_quote_flag: the user
+    connected it on this computer). Never a cloud machine, a Mac or a backtest."""
+    return (os.environ.get('BLAVE_MODE') == 'live' and os.environ.get('BLAVE_SCHEDULED_RUN') != '1'
+            and os.environ.get('BLAVE_AGENT_LOCAL') == '1' and _ON_WINDOWS
+            and os.environ.get('BLAVE_TW_QUOTE') == _TOUCHANCE)
+
+
+def _tw_feed_sources():
+    """The feeds this tick tries, in order: 達錢 (when _tw_feed_touchance), then the bound broker."""
+    out = [_TOUCHANCE] if _tw_feed_touchance() else []
+    broker = _tw_feed_broker()
+    if broker:
+        out.append(broker)
+    return out
+
+
+def _read_broker_bars(broker, root, now):
+    """(1m DataFrame in the cache convention, None, written_at) or (None, reason, written_at)."""
+    try:
+        snap = json.loads(_read_text(_STATE_DIR / _tw_feed_file(broker, root), encoding='utf-8'))
+    except (OSError, ValueError):
+        return None, 'no_file', None
+    if not isinstance(snap, dict):
+        return None, 'no_file', None
+    written_at = float(snap.get('written_at') or 0)
+    rows = [r for r in (snap.get('rows') or []) if isinstance(r, list) and len(r) == 6]
+    if snap.get('paused'):
+        # no session / broker maintenance: nothing to be stale about — except right after the
+        # close, when the worker is still re-stamping `paused` (fresh written_at), its last poll
+        # was good and the rows end minutes ago: the market cannot add to that session, so the
+        # rows are read as live and the pause stamp is the clock that closes the final bin
+        # (_resample_broker). Maintenance windows never fall inside a session.
+        if not (snap.get('ok') and rows and now - written_at <= _PRESIDENT_BARS_MAX_AGE_S
+                and now - float(rows[-1][0]) <= _PRESIDENT_CLOSE_TAIL_S):
+            from lib import venue_traits
+            if snap.get('ok') or broker != venue_traits.CAPITAL:
+                return None, 'paused', written_at
+            # 群益 closed with a feed that was not good when the session ended: the app must not
+            # say 群益's quotes are in use (`paused` reads as the normal line there). 統一's pause
+            # also covers its maintenance windows and keeps its shipped wording.
+            return None, f"not_ok:{snap.get('error') or ''}"[:120], written_at
+    if not snap.get('ok'):
+        err = str(snap.get('error') or '')
+        return None, 'not_enabled' if err == _PRESIDENT_NOT_ENABLED else f'not_ok:{err}'[:120], written_at
+    if now - written_at > _PRESIDENT_BARS_MAX_AGE_S:
+        return None, 'stale', written_at
+    if not rows:
+        return None, 'empty', written_at
+    df = pd.DataFrame(rows, columns=['ts', 'Open', 'High', 'Low', 'Close', 'Volume'])
+    df.index = pd.to_datetime(df.pop('ts'), unit='s')
+    df.index.name = 'time'
+    df = df[~df.index.duplicated(keep='last')].sort_index().astype(float)
+    raw = snap.get('raw_last_label')   # 達錢: the newest bar before its volume-0 bars were dropped
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        df.attrs['raw_last_label'] = float(raw)
+    return df, None, written_at
+
+
+_TW_SESSION_FIRST_LABELS = ((0, 46), (7, 1))   # UTC: the 08:46 / 15:01 Taipei END labels that open a session
+
+
+def _resample_broker(df, rule, clock):
+    """The broker's 1m rows → the server's intraday schema (same resample as
+    _fetch_twfutures_via_export), whole bins only: a bin is whole once its last
+    minute's END label is in the rows, or that minute had passed when the
+    snapshot was written (`clock` = its written_at, not the wall clock — a feed
+    that fell a minute behind must not pass a short bin off as closed). The first
+    bin is dropped unless the rows start on its first label or on a session's
+    opening bar (the rolling window's edge lands on any minute)."""
+    out = df.resample(rule).agg(Open=('Open', 'first'), High=('High', 'max'), Low=('Low', 'min'),
+                                Close=('Close', 'last'), Volume=('Volume', 'sum')).dropna(subset=['Open'])
+    if out.empty:
+        return out
+    step = pd.Timedelta(rule)
+    last_minute = out.index + step - pd.Timedelta(minutes=1)
+    whole = last_minute.isin(df.index) | ((out.index + step) <= pd.Timestamp(clock, unit='s'))
+    first = df.index[0]
+    if first != out.index[0] and (first.hour, first.minute) not in _TW_SESSION_FIRST_LABELS:
+        whole = whole & (out.index != out.index[0])
+    return out[whole]
+
+
+def _scale_mismatch(hist, bars_1m):
+    """True when the broker's price level is off Blave's over the stretch both cover by more
+    than _TW_FEED_SCALE_TOL (median close to median close: a divisor error, not noise; works
+    whatever bar size `hist` is)."""
+    seg = hist.loc[bars_1m.index[0]:, 'Close']
+    if seg.empty:
+        return False
+    return bool(abs(bars_1m['Close'].median() / seg.median() - 1) > _TW_FEED_SCALE_TOL)
+
+
+def _label_match(hist, bars):
+    """Share of the whole bars both have whose closes are equal, or None under _LABEL_OVERLAP_MIN of them (spec
+    touchance-live-tail §7.3). Closes only: 統一's volume is ~0.6 % above the cache by design."""
+    h = hist[~hist.index.duplicated(keep='last')]
+    ov = bars.index.intersection(h.index)
+    if len(ov) < _LABEL_OVERLAP_MIN:
+        return None
+    return float(((bars.loc[ov, 'Close'] - h.loc[ov, 'Close']).abs() < 1e-6).mean())
+
+
+def _tw_session_open(now):
+    """Epoch of the opening of the Taipei session `now` is in (twf_feed.session_open: 08:45 / 15:00, the early hours
+    the 15:00 of the day before); `now` itself outside the feed windows."""
+    from lib import twf_feed
+    op = twf_feed.session_open(datetime.fromtimestamp(now, _TPE))
+    return op.timestamp() if op is not None else now
+
+
+def _tw_feed_lag(bars, now):
+    """達錢 only: its last bar's END is over _TOUCHANCE_LAG_S old in a minute a trade can print (twf_feed.trading)
+    — a link that answers but no longer brings bars. In the **night** session the age is measured on the snapshot's
+    raw_last_label (the newest bar TOUCHANCE answered, its volume-0 no-trade bars included), so a quiet night minute
+    is not lag. In the **day** session TXF trades nearly every minute, so only a bar with volume counts: no such bar
+    for _TOUCHANCE_LAG_S is lag even while TOUCHANCE keeps sending empty bars (a link cut upstream). Nothing can be
+    older than the session's own open."""
+    from lib import twf_feed
+    t = datetime.fromtimestamp(now, _TPE)
+    if not twf_feed.trading(t):
+        return False
+    op = twf_feed.session_open(t)
+    night = op is not None and (op.hour, op.minute) == twf_feed.NIGHT_OPEN
+    last = bars.index[-1].timestamp()
+    if night:
+        last = max(last, bars.attrs.get('raw_last_label') or 0)
+    return now - max(last, _tw_session_open(now)) > _TOUCHANCE_LAG_S
+
+
+def _tw_feed_closed(now, headers):
+    """True when Blave's trading calendar says the trading day of the session `now` is in is a closed day
+    (a holiday inside the feed windows twf_feed.in_session cannot know). Asked only before a feed would be given
+    up for a stale / failed snapshot or lag; one short try (timeout 3 s, no retry); unknown = a trading day.
+    The night session's early hours belong to the day before (twf_feed.session_open)."""
+    from lib import twf_feed
+    t = datetime.fromtimestamp(now, _TPE)
+    if not twf_feed.in_session(t):
+        return False
+    op = twf_feed.session_open(t)
+    if op is None:
+        return False
+    day = op.date()
+    try:
+        return is_tw_trading_day(day, headers, timeout=3, max_retries=0) is False
+    except Exception:  # noqa: BLE001 — an optional lookup never fails the tick
+        return False
+
+
+def _with_broker_tail(hist, traded, schema, sources, headers=None):
+    """`hist` extended from the first usable feed in `sources` (_tw_feed_sources), as the module note above:
+    each feed in turn is read (fresh `ok` snapshot), joined (starts by Blave's last bar), checked for its price
+    level and its overlap with Blave (_label_match) and, for 達錢, its last bar's age (_tw_feed_lag); the first
+    that passes adds the minutes Blave lacks. A paused feed (no session), or one that would be given up for a
+    stale / failed snapshot or lag on a day the calendar says is closed, makes the whole tick "closed": no other
+    feed is tried, nothing counts as an outage. The outcome goes to state/twfutures_live_source.json."""
+    if isinstance(sources, str):
+        sources = [sources]
+    sources = list(sources)
+    now = time.time()
+    broker = next((x for x in sources if x != _TOUCHANCE), None)
+    tc = _TOUCHANCE in sources
+    source, added, out = 'blave', 0, hist
+    reasons, match, cal = {}, {}, {}
+
+    def closed():
+        if 'v' not in cal:
+            cal['v'] = _tw_feed_closed(now, headers)
+        return cal['v']
+
+    for src in sources:
+        try:
+            bars, why, written_at = _read_broker_bars(src, 'TXF', now)
+            if bars is None:
+                if why == 'paused' or ((why == 'stale' or why.startswith('not_ok:')) and closed()):
+                    reasons[src] = 'paused'
+                    break
+                reasons[src] = why
+                continue
+            if hist.empty or bars.index[0] > hist.index[-1]:
+                reasons[src] = 'no_overlap'
+                continue
+            # the price level, every feed (群益's push prices are raw integers divided locally)
+            if _scale_mismatch(hist, bars):
+                reasons[src] = 'price_mismatch'
+                continue
+            rule = _TW_FUTURES_RESAMPLE_RULES.get(schema)
+            whole = _resample_broker(bars, rule, written_at) if rule else bars
+            rate = _label_match(hist, whole)
+            if rate is not None:
+                match[src] = round(rate, 4)
+                if rate < _LABEL_MATCH_MIN:
+                    reasons[src] = 'label_mismatch'
+                    continue
+            if src == _TOUCHANCE and _tw_feed_lag(bars, now):
+                if closed():
+                    reasons[src] = 'paused'
+                    break
+                reasons[src] = 'lag'
+                continue
+            new = whole[~whole.index.isin(hist.index) & (whole.index > hist.index[0])]
+            if not new.empty:
+                out = pd.concat([hist, new[hist.columns.intersection(new.columns)]]).sort_index()
+                added = len(new)
+            source = src
+            break
+        except Exception as e:  # noqa: BLE001 — an optional source never fails the tick
+            reasons[src] = f'error:{type(e).__name__}'
+    first = sources[0] if sources else broker
+    reason = None if source == first else reasons.get(first)
+    status = {'source': source, 'reason': reason, 'at': int(now), 'root': 'TXF', 'traded': traded,
+              'schema': schema, 'added': added, 'broker': broker,
+              'last_bar': out.index[-1].strftime('%Y-%m-%dT%H:%M:%SZ') if not out.empty else None}
+    if tc:
+        status['tc'] = True
+        status['match'] = match
+        if source == 'blave' and broker:
+            status['broker_reason'] = reasons.get(broker)
+    elif match:
+        status['match'] = match
+    try:
+        path = _STATE_DIR / 'twfutures_live_source.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _tmp_path(path)
+        tmp.write_text(json.dumps(status, ensure_ascii=False))
+        _winreplace.atomic_replace(tmp, path)
+    except OSError:
+        pass
+    if source == 'blave' and reason != 'paused':
+        logging.warning(f'[twfutures] live bars from the Blave cache, not {"/".join(sources)} ({reason})')
+    # the outage is the first feed's (its marker, its name in the notice); a reason that never counts there
+    # (達錢 not set up: no_file) does not hide the bound broker's own outage
+    counted = reason
+    if counted in _TW_FEED_UNCOUNTED and counted != 'paused' and source == 'blave' and broker and broker != first:
+        counted = reasons.get(broker) or counted
+    _tw_feed_episode(first, source, counted, now)
+    return out
+
+
+# One tw_feed_fallback (P2) per outage of a broker's own quote feed. Not counted: `paused` (no
+# session), `no_file` / `not_enabled` (never logged in / quote right not opened — setup, shown on
+# the 自動下單 line and by the login notices). A session's first minute or two is routinely
+# `no_overlap` (Blave has not got the opening bar yet), hence the dwell: the notice goes once the
+# fallback has lasted _TW_FEED_NOTICE_AFTER_S across ticks — a 60m strategy's second tick. The
+# outage ends on the first tick that reads the broker again; a pause before the notice went
+# forgets the start, so last night's two stale minutes do not page at this morning's open.
+_TW_FEED_NOTICE_AFTER_S = 300
+_TW_FEED_UNCOUNTED = ('paused', 'no_file', 'not_enabled')
+
+
+def _tw_feed_episode(broker, source, reason, now):
+    try:
+        path, marker = _STATE_DIR / 'tw_feed_down.json', _STATE_DIR / f'tw_feed_notified_{broker}'
+        try:
+            book = json.loads(_read_text(path, encoding='utf-8'))
+            book = book if isinstance(book, dict) else {}
+        except (OSError, ValueError):
+            book = {}
+        since = book.get(broker)
+
+        def save():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = _tmp_path(path)
+            tmp.write_text(json.dumps(book))
+            _winreplace.atomic_replace(tmp, path)
+
+        # the outage ends on the first tick that reads any feed again (達錢 down but the broker read: no notice)
+        if source != 'blave' or reason is None or (reason == 'paused' and not marker.exists()):
+            if since is not None:
+                book.pop(broker, None)
+                save()
+            if source != 'blave':
+                marker.unlink(missing_ok=True)
+            return
+        if reason in _TW_FEED_UNCOUNTED:
+            return
+        if not isinstance(since, (int, float)) or isinstance(since, bool):
+            book[broker] = now
+            save()
+            return
+        if now - since < _TW_FEED_NOTICE_AFTER_S:
+            return
+        try:   # several strategies tick in the same minute: the one that creates the marker sends
+            os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            return
+        from lib.events import emit
+        if emit("tw_feed_fallback", venue=broker, reason=str(reason)[:32]):
+            return
+        from lib import venue_traits
+        from lib.notify import send_text
+        venue_of = getattr(venue_traits, 'venue_of', None) or (lambda v: v)   # an older venue_traits: one account
+        name = _TW_FEED_NAMES.get(broker) or venue_traits.get(venue_of(broker), 'label') or '券商'
+        send_text(f'⚠️ {name}的台指期即時行情斷了，訊號改用 Blave 的資料，會慢 1–2 分鐘。行情回來會自動切回。')
+    except Exception as e:  # noqa: BLE001 — a notice never fails the tick
+        logging.warning(f'[twfutures] feed-outage notice skipped ({e})')
+
+
 def fetch_twfutures_ohlcv(symbol, schema, start, end, headers):
     """台灣期貨 OHLCV. Returns DataFrame with Open/High/Low/Close/Volume/Amount columns.
 
@@ -4116,6 +7166,12 @@ def fetch_twfutures_ohlcv(symbol, schema, start, end, headers):
     = 'TAIFEX'); with access the Blave series is unchanged and a `start` before its first bar
     (2011-01-03) gets the TAIFEX bars in front of it (attrs['source'] = 'TAIFEX/Blave'). A
     cloud machine, and every intraday schema, is the Blave series alone as before.
+
+    Intraday on a live tick of a 統一 / 群益-bound machine, or a Windows desktop that connected 達錢: the
+    Blave series (cache + delta, as always) is extended past its last bar from the first usable 1m feed —
+    達錢 first, then the bound broker (state/<feed>_bars_TXF_1m.json, lib/touchance_quote / president_quote /
+    capital_quote); every feed must pass the overlap check against Blave — see _with_broker_tail; the outcome
+    goes to state/twfutures_live_source.json. Backtests never read it.
     """
     symbol = symbol.upper()
     if symbol.endswith('R1') and len(symbol) > 2:
@@ -4138,6 +7194,9 @@ def fetch_twfutures_ohlcv(symbol, schema, start, end, headers):
         blave_start, end,
         empty_marker_ttl_hours=24,   # history is backfilled progressively server-side
     )
+    feeds = _tw_feed_sources() if symbol == 'TXF' and schema != '1d' else []
+    if feeds:
+        df = _with_broker_tail(df, traded, schema, feeds, headers)
     df = _sanity_check_ohlc(df, f'{symbol} {schema} twfutures')
     if schema == '1d' and not df.empty:
         # Cache stores naive UTC (midnight TWN = prev-day 16:00 UTC). Convert to Asia/Taipei
@@ -4173,6 +7232,124 @@ def fetch_twfutures_ohlcv_batch(symbols, schema, start, end, headers, max_worker
             except Exception as e:
                 print(f"  [twfutures batch] skip {sym}: {e}")
     return results
+
+
+# 達錢 TOUCHANCE chips (Windows desktop that connected 達錢; written by lib/touchance_quote's worker, one file per
+# UTC day). Column order = lib/touchance_quote.CHIP_COLUMNS (tests/check_touchance_chips.py pins the two equal).
+_TOUCHANCE_CHIP_COLUMNS = ('up_volume', 'down_volume', 'unch_volume', 'up_tick', 'down_tick',
+                           'total_bid_count', 'total_bid_volume', 'total_ask_count', 'total_ask_volume', 'session')
+_TOUCHANCE_BOOK = ('total_bid_count', 'total_bid_volume', 'total_ask_count', 'total_ask_volume')
+
+
+_TOUCHANCE_CHIP_DEFAULT_DAYS = 365
+_TOUCHANCE_WARNED = set()
+
+
+def _touchance_coverage(prog, names, today):
+    """(covered_from, covered_to, gaps) of the up / down history: the progress file's oldest..newest, then every
+    weekday in it with no day file that the backfill did not confirm empty, the days it gave up on, and the
+    weekdays between `newest` and yesterday it has not reached yet."""
+    oldest = prog.get('oldest') if isinstance(prog.get('oldest'), str) else None
+    newest = prog.get('newest') if isinstance(prog.get('newest'), str) else None
+    if not oldest or not newest:
+        return oldest, newest, []
+    have = {n[:10] for n in names}
+    empty = set(prog.get('empty_weekdays') or [])
+    gaps = set(x for x in (prog.get('failed') or []) if isinstance(x, str))
+    d = datetime.strptime(oldest, '%Y-%m-%d').date()
+    end = max(datetime.strptime(newest, '%Y-%m-%d').date(), today - timedelta(days=1))
+    while d <= end:
+        k = d.strftime('%Y-%m-%d')
+        if d.weekday() < 5 and k not in have and k not in empty:
+            gaps.add(k)
+        d += timedelta(days=1)
+    return oldest, newest, sorted(gaps)
+
+
+def fetch_twfutures_touchance_chips(start=None, end=None):
+    """達錢 TOUCHANCE 籌碼 for the TXF series, per minute (END label, naive UTC index `time` — the same index as
+    fetch_twfutures_ohlcv('TXF', '1m', ...), join on it). Local files only, no request, no headers.
+
+    start / end: 'YYYY-MM-DD' (UTC days, inclusive). **start=None reads only the last 365 days**; pass
+    start='2016-10-01' for the whole history (read file by file into float32 columns: ~2,600 days is a few hundred MB).
+    Columns:
+      up_volume, down_volume, unch_volume, up_tick, down_tick — TOUCHANCE's own split of each 1-minute bar
+        (Up + Down + Unch = the bar's volume). Its definition is TOUCHANCE's; it has NOT been compared with Blave's
+        own aggressor split (fetch_twfutures_bid_ask_vol), so never treat the two as the same series. Minutes with
+        no trade have no row (like the bars). History goes back to TOUCHANCE's first day (2016-10): it is backfilled
+        in the background after the first connect, so it may still be partial — see attrs.
+      total_bid_count, total_bid_volume, total_ask_count, total_ask_volume — the resting order counts / contracts
+        TOUCHANCE pushes live, the minute's last value. **No history**: only minutes since this computer connected
+        TOUCHANCE; NaN before that and whenever a push was not received.
+      session — 'YYYYMMDDD' / 'YYYYMMDDN' (the session's opening Taipei day + day / night).
+      total_*_delta — the per-minute change of each book total within its session: the first minute of a session
+        (and a total that went down) is the total itself, never a jump from the previous session.
+    A field TOUCHANCE did not send is NaN. No files (not a Windows desktop, 達錢 not connected yet) → an empty frame
+    with these columns.
+
+    attrs: source 'TOUCHANCE'; covered_from / covered_to = the UTC days the up / down history covers so far (None
+    before the backfill starts); gaps = weekdays inside that span (or up to yesterday) with no data yet; history_complete
+    = True only once it reached TOUCHANCE's first day with no gap. A backtest starting before covered_from, or over a
+    gap, has no up / down data there — say so, never fill it (a one-time warning is logged too)."""
+    base = _STATE_DIR / 'touchance_chips_TXF'
+    cols = list(_TOUCHANCE_CHIP_COLUMNS) + [c + '_delta' for c in _TOUCHANCE_BOOK]
+    try:   # lib/touchance_quote.Backfill's progress
+        prog = json.loads(_read_text(base / '_backfill.json', encoding='utf-8'))
+        prog = prog if isinstance(prog, dict) else {}
+    except (OSError, ValueError):
+        prog = {}
+    try:
+        names = sorted(n for n in os.listdir(base) if re.fullmatch(r'\d{4}-\d{2}-\d{2}\.json', n))
+    except OSError:
+        names = []
+    today = datetime.now(timezone.utc).date()
+    cov_from, cov_to, gaps = _touchance_coverage(prog, names, today)
+    meta = {'source': 'TOUCHANCE', 'covered_from': cov_from, 'covered_to': cov_to, 'gaps': gaps,
+            'history_complete': prog.get('done') is True and bool(cov_from) and not gaps}
+    lo = datetime.strptime(start, '%Y-%m-%d').date() if start else today - timedelta(days=_TOUCHANCE_CHIP_DEFAULT_DAYS)
+    hi = datetime.strptime(end, '%Y-%m-%d').date() if end else None
+    if names and (not cov_from or lo < datetime.strptime(cov_from, '%Y-%m-%d').date() or gaps) \
+            and (lo, cov_from) not in _TOUCHANCE_WARNED:
+        _TOUCHANCE_WARNED.add((lo, cov_from))
+        logging.warning(f'[touchance chips] up/down history covers {cov_from}..{cov_to} with {len(gaps)} gap day(s); '
+                        f'the asked span starts {lo} — no data there, do not fill it')
+    num = [c for c in _TOUCHANCE_CHIP_COLUMNS if c != 'session']
+    parts = []
+    for n in names:
+        day = datetime.strptime(n[:10], '%Y-%m-%d').date()
+        if day < lo or (hi and day > hi):
+            continue
+        try:
+            doc = json.loads(_read_text(base / n, encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        rows = [r for r in ((doc.get('rows') or []) if isinstance(doc, dict) else [])
+                if isinstance(r, list) and len(r) == 11 and isinstance(r[0], (int, float))]
+        if not rows:
+            continue
+        arr = np.array([[np.nan if v is None or isinstance(v, (str, bool)) else v for v in r[1:10]] for r in rows],
+                       dtype=np.float32)
+        part = pd.DataFrame(arr, columns=num, index=pd.to_datetime([int(r[0]) for r in rows], unit='s'))
+        part['session'] = [r[10] if isinstance(r[10], str) else None for r in rows]
+        parts.append(part)
+        del doc, rows, arr
+    if not parts:
+        out = pd.DataFrame(columns=cols, index=pd.DatetimeIndex([], name='time'))
+        out.attrs.update(meta)
+        return out
+    df = pd.concat(parts, copy=False)
+    del parts
+    df.index.name = 'time'
+    df = df[~df.index.duplicated(keep='last')].sort_index()
+    df['session'] = df['session'].astype('category')
+    for c in _TOUCHANCE_BOOK:
+        # the previous known total in the same session (a minute with no push in between is skipped over)
+        prev = df.groupby('session', observed=True, dropna=False)[c].transform(lambda x: x.ffill().shift())
+        d = df[c] - prev
+        df[c + '_delta'] = d.where(prev.notna() & (d >= 0), df[c]).astype(np.float32)
+    out = df[cols]
+    out.attrs.update(meta)
+    return out
 
 
 _TW_BAV_START = '2018-02-22'   # first row the server has (blave-quant-skill: "Data from 2018-02-22 (TXF)")
@@ -4343,6 +7520,148 @@ def fetch_twfutures_carrying_cost(identity, start, end, headers, scope='all'):
     return df
 
 
+def fetch_twfutures_daily(futures_id, start, end, headers, aggregate=False):
+    """期貨日行情 per contract month (GET /studio/market/twfutures/daily/<futures_id>). →
+    DataFrame indexed by naive trading date.
+
+    aggregate=False (default): every row as the exchange publishes it — several per day, one
+    per contract month × trading_session ('position' = regular session, 'after_market' =
+    the evening session dated to the business day it settles into) plus calendar-spread
+    rows (contract_date with '/', e.g. '202505/202506'). Columns futures_id, contract_date,
+    open, max, min, close, spread, spread_per, volume, settlement_price, open_interest,
+    trading_session.
+    aggregate=True: one row per date — the nearest monthly contract still trading that day
+    (the one expiring that day is skipped) for contract_date / open / high / low / close /
+    settlement_price, volume and open_interest summed over all months (regular session,
+    spreads out), is_settlement_day. A 0 price (no trade that day) comes back as NaN.
+
+    futures_id: 'TX' 台指期, 'MTX' 小台, 'TMF' 微台, 'TE' / 'TF', or a stock-futures id
+    ('CDF'); 'TXF' → 'TX' and 'MXF' → 'MTX' map automatically. start / end None = the whole
+    history (TX from 1998) / up to today — pass a start: the raw full history is a large
+    answer. One request, no local cache. For bars to trade or backtest use
+    fetch_twfutures_ohlcv (the continuous near-month series with the roll rule); this one is
+    for open interest, settlement prices and per-month detail. Published after the close: in a strategy use a day's rows from the next trading day on (no FEED_TIMING, align_feed does not take it)."""
+    futures_id = _TWFUT_INST_ALIASES.get(futures_id.upper(), futures_id.upper())
+    params = {k: v for k, v in (('start', start), ('end', end)) if v}
+    if aggregate:
+        params['aggregate'] = '1'
+    return _tw_dated_rows(f'studio/market/twfutures/daily/{futures_id}', headers, params,
+                          _TWFUT_DAILY_AGG_COLUMNS if aggregate else _TWFUT_DAILY_COLUMNS)
+
+
+def fetch_twfutures_large_traders(futures_id, start, end, headers):
+    """期貨大額交易人未沖銷部位 (large-trader open interest). → DataFrame indexed by naive
+    trading date, three rows per day by contract_type: 'week' (the weekly contract), the
+    near month ('202505'-style) and 'all'. Columns futures_id, name, contract_type,
+    {buy|sell}_{top5|top10}_trader_open_interest(_per) (contracts / percent of market OI),
+    the same for _specific_ (特定法人), market_open_interest. futures_id 'TX' / 'MTX' ('TXF' /
+    'MXF' map); stock futures have no large-trader data (404). start / end None = the whole
+    history / up to today. One request, no local cache. Published after the close: in a strategy use a day's rows from the next trading day on (no FEED_TIMING, align_feed does not take it)."""
+    futures_id = _TWFUT_INST_ALIASES.get(futures_id.upper(), futures_id.upper())
+    params = {k: v for k, v in (('start', start), ('end', end)) if v}
+    return _tw_dated_rows(f'studio/market/twfutures/large_traders/{futures_id}', headers, params,
+                          ['futures_id'] + _TW_LARGE_TRADER_COLUMNS)
+
+
+def fetch_twoption_large_traders(option_id, start, end, headers):
+    """選擇權大額交易人未沖銷部位. → DataFrame indexed by naive trading date, six rows per day:
+    put_call ('call' / 'put') × contract_type ('week' / near month / 'all'). Columns
+    option_id, name, put_call, contract_type, {buy|sell}_{top5|top10}_trader_open_interest
+    (_per), the same for _specific_, market_open_interest. option_id 'TXO' (台指選擇權).
+    start / end None = the whole history / up to today. One request, no local cache.
+    The official put/call ratio is fetch_twfutures_pcr — do not rebuild it from this.
+    Published after the close: in a strategy use a day's rows from the next trading day on (no FEED_TIMING, align_feed does not take it)."""
+    params = {k: v for k, v in (('start', start), ('end', end)) if v}
+    return _tw_dated_rows(f'studio/market/twfutures/option/large_traders/{option_id.upper()}',
+                          headers, params, ['option_id', 'put_call'] + _TW_LARGE_TRADER_COLUMNS)
+
+
+def fetch_twoption_institutional(option_id, start, end, headers):
+    """選擇權三大法人 (option positions of the three institutional investor groups). →
+    DataFrame indexed by naive trading date, six rows per day: call_put ('買權' / '賣權') ×
+    institutional_investors ('外資' / '投信' / '自營商'). Columns option_id, call_put,
+    institutional_investors, long_ / short_deal_volume / _amount (that day's trades),
+    long_ / short_open_interest_balance_volume / _amount (open interest).
+    option_id 'TXO'. start / end None = from 2018-06 / up to today. One request, no local
+    cache. Published after the close: in a strategy use a day's rows from the next trading day on (no FEED_TIMING, align_feed does not take it)."""
+    params = {k: v for k, v in (('start', start), ('end', end)) if v}
+    return _tw_dated_rows(f'studio/market/twfutures/option/institutional/{option_id.upper()}',
+                          headers, params, _TWOPT_INST_COLUMNS)
+
+
+def fetch_twfutures_retail_long_short_ratio(futures_id, headers, date=None):
+    """散戶多空比 (retail long/short open-interest ratio) of one index future for ONE trading
+    day. → dict: date, futures_id, market_open_interest, institutional_long_open_interest,
+    institutional_short_open_interest, retail_long_open_interest, retail_short_open_interest,
+    retail_long_short_ratio (percent). retail long = market OI − the three institutions'
+    long OI, retail short likewise; ratio = (retail long − retail short) / market OI × 100,
+    positive = retail net long. date 'YYYY-MM-DD' or None = the latest settled day; a date
+    with no data is a 404. futures_id 'TX' 大台 / 'MTX' 小台 / 'TMF' 微台 ('TXF' / 'MXF' map);
+    TMF has data from 2024-07-29 (its listing day). The three are different contracts with different
+    retail shares (2026-11-06: TMF +47.14 %, MTX +17.37 %, TX +5.92 %) — never compare one
+    with another or pick one silently. When the user says 散戶多空比 without a contract, the
+    one Blave Studio's page shows is TMF; name the contract with the number. For a series
+    use fetch_twfutures_retail_long_short_ratio_history (one call), never one call per day."""
+    futures_id = _TWFUT_INST_ALIASES.get(futures_id.upper(), futures_id.upper())
+    r = _retry_get(f'{BASE}/studio/market/twfutures/retail_long_short_ratio/{futures_id}',
+                   headers=headers, params={'date': date} if date else {}, timeout=60)
+    return r.json()
+
+
+_TWFUT_RETAIL_LSR_COLUMNS = ['futures_id', 'market_open_interest',
+                             'institutional_long_open_interest', 'institutional_short_open_interest',
+                             'retail_long_open_interest', 'retail_short_open_interest',
+                             'retail_long_short_ratio']
+
+
+def fetch_twfutures_retail_long_short_ratio_history(futures_id, start, end, headers):
+    """散戶多空比 series of one index future. → DataFrame indexed by naive trading date, oldest
+    first, one row per day: futures_id, market_open_interest, institutional_long_open_interest,
+    institutional_short_open_interest, retail_long_open_interest, retail_short_open_interest
+    (contracts), retail_long_short_ratio (percent, unrounded; > 0 = retail net long). Same
+    formula as fetch_twfutures_retail_long_short_ratio. futures_id 'TX' / 'MTX' / 'TMF' ('TXF' /
+    'MXF' map). start / end 'YYYY-MM-DD'; start None = the whole history (TX / MTX from
+    2018-06-05, TMF from 2024-07-29, its listing day), end None = up to today. A range with no
+    settled day is an empty frame, not an error; an id with no data at all is a 404. TX, MTX
+    and TMF are different contracts with different retail shares (2026-11-06: TMF +47.14 %,
+    MTX +17.37 %, TX +5.92 %) — never compare one with another; name the contract with the
+    number. One request, no local cache. Published after the close: in a strategy use a day's
+    value from the next trading day on (no FEED_TIMING, align_feed does not take it)."""
+    futures_id = _TWFUT_INST_ALIASES.get(futures_id.upper(), futures_id.upper())
+    params = {k: v for k, v in (('start', start), ('end', end)) if v}
+    return _tw_dated_rows(f'studio/market/twfutures/retail_long_short_ratio/{futures_id}/history',
+                          headers, params, _TWFUT_RETAIL_LSR_COLUMNS)
+
+
+def fetch_stock_futures_list(headers):
+    """Every listed stock future (股票期貨) on TAIFEX now. → DataFrame indexed by futures_id
+    ('CDF'): code, stock_id (the underlying), stock_name, stock_full_name, unit (shares per
+    contract: 2,000 standard, 100 mini — one stock can have both, e.g. 2330 has CDF and QFF,
+    and their contract counts are not comparable), minute_line_enabled (True = intraday bars
+    exist, the same set as fetch_stock_futures_ohlcv_symbols). The count changes as TAIFEX
+    lists and delists — never hard-code it. No local cache."""
+    r = _retry_get(f'{BASE}/studio/market/twfutures/stock_futures/list', headers=headers,
+                   timeout=60)
+    df = pd.DataFrame(r.json().get('data') or [])
+    return df.set_index('futures_id') if 'futures_id' in df.columns else df
+
+
+def fetch_stock_futures_liquidity_ranking(headers):
+    """Stock futures ranked by liquidity. → DataFrame indexed by futures_id, best first: rank,
+    avg_volume and avg_open_interest (contracts, mean of the last 20 trading days; regular
+    session only — evening session and calendar spreads out, weekly contracts in), the
+    fetch_stock_futures_list columns (unit, stock_id, …) and minute_line_enabled. Compare
+    volumes only within one `unit` — a mini contract is 1/20 of a standard one. A contract
+    with no daily data is absent. The api rebuilds the ranking after the close and caches it
+    an hour; no local cache."""
+    r = _retry_get(f'{BASE}/studio/market/twfutures/stock_futures/liquidity_ranking',
+                   headers=headers, timeout=120)
+    df = pd.DataFrame(r.json().get('data') or [])
+    if 'rank' in df.columns:
+        df = df.sort_values('rank')
+    return df.set_index('futures_id') if 'futures_id' in df.columns else df
+
+
 # ── Market-wide series straight from TWSE / TAIFEX (free, no key) ────────────
 # The key-free twin of fetch_twmarket_* and fetch_twfutures_institutional, for the two TAIEX
 # report templates when this turn has no Blave data access. Same columns and units as the
@@ -4354,11 +7673,13 @@ _TWSE_BFI82U     = 'https://www.twse.com.tw/fund/BFI82U'
 _TWSE_MI_MARGN   = 'https://www.twse.com.tw/exchangeReport/MI_MARGN'
 _TAIFEX_FUT_INST = 'https://www.taifex.com.tw/cht/3/futContractsDateDown'
 # Not "開放授權": BFI82U (三大法人) is not in the TWSE open-data set, so the line names the site
-# the four series are read from and claims no licence.
+# the four series are read from and claims no licence. TAIFEX the same: its open-data set is the
+# latest day only, so _TAIFEX_SOURCE_ZH names the exchange and nothing else. The open-data
+# line (_TWSE_OPENDATA_SOURCE_ZH) is for what is read from openapi.twse.com.tw alone.
 _TWSE_SOURCE_ZH   = '資料來源:臺灣證券交易所網站'
 _TWSE_SOURCE_EN   = 'Source: Taiwan Stock Exchange website'
-_TAIFEX_SOURCE_ZH = '資料來源:臺灣期貨交易所(政府資料開放授權)'
-_TAIFEX_SOURCE_EN = 'Source: Taiwan Futures Exchange (Open Government Data License)'
+_TAIFEX_SOURCE_ZH = '資料來源:臺灣期貨交易所'
+_TAIFEX_SOURCE_EN = 'Source: Taiwan Futures Exchange'
 # zh attribution line → its en twin, for a report published with lang="en".
 _TWSE_OPENDATA_SOURCE_ZH = '資料來源:臺灣證券交易所(政府資料開放授權)'
 _TWSE_OPENDATA_SOURCE_EN = 'Source: Taiwan Stock Exchange (Open Government Data License)'
@@ -4500,9 +7821,9 @@ def _drop_bfi82u_stale_months():
         return
     for path in d.glob('*.parquet'):
         try:
-            if not set(_TWMARKET_INST_COLUMNS) <= set(pq.read_schema(path).names):
+            if not set(_TWMARKET_INST_COLUMNS) <= set(_read_schema(path).names):
                 continue                      # empty-month marker
-            if _inst_off_total(pd.read_parquet(path, columns=_TWMARKET_INST_COLUMNS)).any():
+            if _inst_off_total(_read_parquet(path, columns=_TWMARKET_INST_COLUMNS)).any():
                 path.unlink(missing_ok=True)
         except Exception:
             path.unlink(missing_ok=True)      # unreadable → re-fetch, as _extend_cache_monthly would
@@ -4681,13 +8002,88 @@ def _taifex_txf_daily_raw(s, e):
     return _taifex_near_month_bars(rows, col)
 
 
+# ── TXF and 股票期貨 daily bars from the Blave CDN (desktop) ─────────────────────
+# TAIFEX's own futDataDown numbers, fetched once a day by Blave for every contract and
+# published at download.blave.org: txf.parquet is the series _taifex_near_month_bars builds
+# (the server runs the same function), year/<YYYY>.parquet + recent.parquet are the 股票期貨
+# rows in the Blave API's columns. A cold 1998 → today TXF backtest is two GETs instead of ~340
+# throttled TAIFEX requests. Same numbers, same attribution (_TAIFEX_SOURCE_ZH). Desktop only;
+# a CDN that cannot serve (unreachable, enabled:false, id not on it) falls back to TAIFEX.
+_TWFUT_CDN_BASE      = os.environ.get('BLAVE_TWFUTURES_CDN_BASE', 'https://download.blave.org/data/twfutures/daily/v1/')
+_TWFUT_CDN_SCHEMA    = 'twfutures-daily-v1'
+_TWFUT_CDN_PUBLISHED = (15, 35)    # Taipei: the job runs 15:20, after TAIFEX's day-session rows
+_TAIFEX_DAY_ROWS_OUT = (14, 50)    # TAIFEX futDataDown carries the day's 一般 rows by then
+_TWFUT_SF_COLS = ['date', 'futures_id', 'contract_date', 'open', 'max', 'min', 'close', 'spread',
+                  'spread_per', 'volume', 'settlement_price', 'open_interest', 'trading_session']
+_TWFUT_SF_FROM = '2010-01-25'      # first 股票期貨 trading day
+
+
+def _twfut_cdn_dir():
+    return _CACHE_DIR / 'twfutures_cdn'
+
+
+def _twfut_cdn_get(key, etag=None):
+    return _tw_cdn_get(key, etag, _TWFUT_CDN_BASE)
+
+
+_TWFUT_CDN_SPEC = _CdnSpec(lambda: _twfut_cdn_dir(), lambda key, etag=None: _twfut_cdn_get(key, etag),
+                           _TWFUT_CDN_SCHEMA, ('asof', 'txf', 'stock_futures', 'years', 'files'),
+                           lambda: _tw_cdn_expected_asof(published=_TWFUT_CDN_PUBLISHED))
+
+
+def _taifex_expected_day(now=None):
+    """The latest weekday whose TAIFEX day-session rows are out (holidays not known here)."""
+    now = now or datetime.now(_TPE)
+    d = now.date() if (now.hour, now.minute) >= _TAIFEX_DAY_ROWS_OUT else now.date() - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d.strftime('%Y-%m-%d')
+
+
+def _txf_daily_taifex(start, end):
+    return _extend_cache_monthly('twfutures_public_1d', {'symbol': 'TXF'}, _taifex_txf_daily_raw,
+                                 start, end, month_by_month=True)
+
+
+def _txf_daily_cdn(start, end):
+    """What _txf_daily_taifex returns for [start, end] (naive UTC, Taipei midnight − 8 h, sliced
+    the same way), from the CDN's txf.parquet; days after the CDN's asof that TAIFEX already
+    has come from TAIFEX (its monthly cache, one request). Raises TwCdnUnavailable."""
+    manifest = _tw_cdn_manifest(_TWFUT_CDN_SPEC)
+    try:
+        raw = _read_parquet(_tw_cdn_hashed('txf.parquet', manifest, spec=_TWFUT_CDN_SPEC))
+    except TwCdnUnavailable:
+        raise
+    except Exception as e:
+        raise TwCdnUnavailable(f'txf.parquet: unreadable cached file ({type(e).__name__})') from e
+    idx = pd.DatetimeIndex(pd.to_datetime(raw['date']), name='time') - pd.Timedelta(hours=8)
+    df = pd.DataFrame({'Open': raw['open'].values, 'High': raw['high'].values, 'Low': raw['low'].values,
+                       'Close': raw['close'].values, 'Volume': raw['volume'].values}, index=idx).astype(float)
+    # an edge copy older than the manifest: its own last day is what we have
+    asof = min(manifest['asof'], (df.index.max() + pd.Timedelta(hours=8)).strftime('%Y-%m-%d')) \
+        if not df.empty else manifest['asof']
+    end_str = end or datetime.utcnow().strftime('%Y-%m-%d')
+    if end_str > asof and _taifex_expected_day() > asof:
+        try:
+            # from `asof`, not the day after: a cache window [d, …) in naive UTC starts with d+1's bar
+            extra = _txf_daily_taifex(asof, end)
+            if not extra.empty:
+                df = pd.concat([df, extra[_TW_DAILY_COLS].astype(float)])
+        except (TwPublicUnavailable, requests.exceptions.RequestException) as e:
+            print(f"  ⚠️  TXF daily bars: days after the CDN's {asof} not available from TAIFEX "
+                  f"({type(e).__name__}: {str(e)[:120]}) — serving through {asof}")
+    end_ts = pd.Timestamp(end_str) + pd.Timedelta(days=1)
+    return df[(df.index >= pd.Timestamp(start)) & (df.index < end_ts)]
+
+
 def fetch_txf_daily_public(start, end=None, symbol='TXF'):
     """fetch_twfutures_ohlcv('TXF', '1d') from TAIFEX futDataDown — the same frame (Open/High/
     Low/Close/Volume in contracts, Asia/Taipei midnight index), no Blave key. Desktop only
-    (tw_market_public_allowed); attrs['source'] = 'TAIFEX'. One request per month through the
-    monthly cache (cache/twfutures_public_1d_TXF/: a past month is fetched once and kept, the
-    current month is re-asked from its last bar), so a cold 1998→today backfill is ~340
-    requests at one per second. History from 1998-07-21; an earlier start is clamped.
+    (tw_market_public_allowed); attrs['source'] = 'TAIFEX'. From the Blave CDN (the same TAIFEX
+    bars, cache/twfutures_cdn/); when the CDN cannot serve, one TAIFEX request per month through
+    the monthly cache (cache/twfutures_public_1d_TXF/: a past month is fetched once and kept,
+    the current month is re-asked from its last bar) — ~340 requests at one per second for a
+    cold 1998→today. History from 1998-07-21; an earlier start is clamped.
     symbol 'MXF' / 'TMF': the same TX bars, from that contract's own listing day on."""
     _tw_market_public_gate()
     listed = _TAIFEX_INDEX_FUT_LISTED.get(symbol)
@@ -4697,8 +8093,12 @@ def fetch_txf_daily_public(start, end=None, symbol='TXF'):
     if end is not None and end < start:
         df = pd.DataFrame(columns=_TW_DAILY_COLS, dtype=float)
     else:
-        df = _extend_cache_monthly('twfutures_public_1d', {'symbol': 'TXF'}, _taifex_txf_daily_raw,
-                                   start, end, month_by_month=True)
+        try:
+            df = _txf_daily_cdn(start, end)
+        except Exception as e:
+            print(f"  ⚠️  {symbol} daily bars: Blave CDN unavailable ({type(e).__name__}: {str(e)[:120]}) "
+                  f"— fetching from TAIFEX, one request per uncached month (~8 min from 1998)")
+            df = _txf_daily_taifex(start, end)
     df = _sanity_check_ohlc(df, 'TXF 1d taifex')
     if not df.empty:
         df = df.copy()
@@ -4836,11 +8236,16 @@ def fetch_stock_futures_batch_daily(futures_ids, start, end, headers):
     moves daily, so the first run each day re-fetches the full range; later runs the
     same day hit the cache.
 
-    Same fields as fetch_twfutures_daily: date, futures_id, contract_date,
+    The raw fetch_twfutures_daily columns, `date` a column here: date, futures_id, contract_date,
     open, max, min, close, spread, spread_per, volume, settlement_price,
     open_interest, trading_session. futures_ids must be valid stock futures
     ids (股票期貨, e.g. 'CDF') — arbitrary ids are rejected (400).
+
+    Desktop without Blave data access this turn: the same rows from TAIFEX instead
+    (_stock_futures_batch_free), each frame's attrs['source'] = 'TAIFEX'.
     """
+    if tw_market_public_allowed() and _no_data_access(headers):
+        return _stock_futures_batch_free(futures_ids, start, end)
     end_str = end or datetime.utcnow().strftime('%Y-%m-%d')
     cache_dir = _CACHE_DIR / 'twfutures_stockfut'
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -4849,7 +8254,7 @@ def fetch_stock_futures_batch_daily(futures_ids, start, end, headers):
     for fid in futures_ids:
         path = cache_dir / f'{fid}__{start}__{end_str}.parquet'
         if path.exists():
-            results[fid] = pd.read_parquet(path)
+            results[fid] = _read_parquet(path)
         else:
             to_fetch.append(fid)
 
@@ -4873,6 +8278,128 @@ def fetch_stock_futures_batch_daily(futures_ids, start, end, headers):
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(_fetch_chunk, chunks))
 
+    return results
+
+
+def _taifex_num0(value, as_int=False):
+    """A futDataDown cell as the Blave API's 股票期貨 rows carry it: '-' / blank → 0, '%' stripped."""
+    v = str(value or '').strip().replace(',', '').replace('%', '')
+    try:
+        x = float(v) if v not in ('', '-') else 0.0
+    except ValueError:
+        x = 0.0
+    return int(x) if as_int else x
+
+
+def _stock_futures_frame(rows):
+    """Rows in _TWFUT_SF_COLS order → the frame pd.DataFrame(<Blave API rows>) gives: date
+    'YYYY-MM-DD', prices float, volume / open_interest int, sorted by date, month, session."""
+    df = pd.DataFrame(rows, columns=_TWFUT_SF_COLS)
+    df = df.astype({c: float for c in ('open', 'max', 'min', 'close', 'spread', 'spread_per', 'settlement_price')})
+    df = df.astype({'volume': 'int64', 'open_interest': 'int64'})
+    return df.sort_values(['date', 'contract_date', 'trading_session'], kind='stable').reset_index(drop=True)
+
+
+def _taifex_stock_futures_rows(rows, col):
+    session_of = {'一般': 'position', '盤後': 'after_market'}
+    out = []
+    for x in rows:
+        cd, session = x[col['到期月份(週別)']].strip(), session_of.get(x[col['交易時段']].strip())
+        if '/' in cd or session is None:
+            continue    # calendar spreads are not on the CDN either
+        out.append((x[col['交易日期']].strip().replace('/', '-'), x[col['契約']].strip(), cd,
+                    *(_taifex_num0(x[col[k]]) for k in ('開盤價', '最高價', '最低價', '收盤價', '漲跌價', '漲跌%')),
+                    _taifex_num0(x[col['成交量']], True), _taifex_num0(x[col['結算價']]),
+                    _taifex_num0(x[col['未沖銷契約數']], True), session))
+    return out
+
+
+def _stock_futures_taifex(fid, start, end):
+    """One 股票期貨's rows straight from TAIFEX futDataDown, one request per month, cached per
+    contract-month under cache/twfutures_sf_taifex/<id>/ (a month written after it ended is
+    kept; the current one is re-asked). Not the monthly bar cache: a day has many rows here."""
+    today = datetime.now(_TPE).date()
+    end_str = end or today.strftime('%Y-%m-%d')
+    cache_dir = _CACHE_DIR / 'twfutures_sf_taifex' / fid
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    frames = []
+    for ym in _iter_months(max(start, _TWFUT_SF_FROM[:8] + '01'), end_str):
+        path = cache_dir / f'{ym}.parquet'
+        first = _date(int(ym[:4]), int(ym[5:7]), 1)
+        if first > today:
+            break
+        if path.exists() and not _written_before_month_end(path, ym):
+            frames.append(_read_parquet(path))
+            continue
+        last = min((pd.Timestamp(first) + pd.offsets.MonthEnd(0)).date(), today)
+        rows, col = _taifex_fut_daily_window(fid, first, last)
+        df = _stock_futures_frame(_taifex_stock_futures_rows(rows, col))
+        _atomic_to_parquet(df, path)
+        frames.append(df)
+    df = _stock_futures_frame(pd.concat(frames, ignore_index=True).values.tolist()) if frames \
+        else _stock_futures_frame([])
+    return df[(df['date'] >= start) & (df['date'] <= end_str)].reset_index(drop=True)
+
+
+def _stock_futures_cdn(ids, start, end, manifest):
+    """{id: rows} for the ids on the CDN, from its year files + recent.parquet (each checked
+    against the manifest's sha256)."""
+    end_str = end or datetime.now(_TPE).strftime('%Y-%m-%d')
+    last = min(end_str, manifest['asof'])
+    known = [f for f in ids if f in manifest['stock_futures']]
+    if not known or last < start:
+        return {f: _stock_futures_frame([]) for f in known}
+    frames = []
+    for y in sorted(manifest['years']):
+        if not (start[:4] <= y <= last[:4]):
+            continue
+        info = manifest['years'][y]
+        path = _tw_cdn_hashed(f'year/{y}.parquet', manifest,
+                              None if info.get('immutable') else manifest.get('recent_from'), spec=_TWFUT_CDN_SPEC)
+        frames.append(_read_table(path, filters=[('futures_id', 'in', known)]).to_pandas())
+    recent = _tw_cdn_hashed('recent.parquet', manifest, spec=_TWFUT_CDN_SPEC)
+    frames.append(_read_table(recent, filters=[('futures_id', 'in', known)]).to_pandas())
+    rows = pd.concat(frames, ignore_index=True)
+    rows['date'] = pd.to_datetime(rows['date']).dt.strftime('%Y-%m-%d')
+    rows = rows.drop_duplicates(['date', 'futures_id', 'contract_date', 'trading_session'], keep='last')
+    rows = rows[(rows['date'] >= start) & (rows['date'] <= end_str)]
+    by_id = {f: g for f, g in rows.groupby('futures_id')}
+    return {f: _stock_futures_frame(by_id[f][_TWFUT_SF_COLS].values.tolist()) if f in by_id
+            else _stock_futures_frame([]) for f in known}
+
+
+def _stock_futures_batch_free(futures_ids, start, end):
+    """fetch_stock_futures_batch_daily without Blave data (desktop only): the Blave CDN, else
+    TAIFEX per contract and month. Same columns and dtypes as the Blave API's rows; calendar
+    spreads (contract_date with '/') are not included. An id the CDN does not list is not a
+    股票期貨 TAIFEX knows: dropped with a printed line, as the Blave API refuses it. A day the
+    CDN has not published yet (TAIFEX ~14:50, CDN 15:35) is not in the frame;
+    attrs['asof'] names the last day it holds."""
+    _tw_market_public_gate()
+    results, manifest = {}, None
+    try:
+        manifest = _tw_cdn_manifest(_TWFUT_CDN_SPEC)
+        cdn = _stock_futures_cdn(futures_ids, start, end, manifest)
+    except Exception as e:
+        print(f"  ⚠️  股票期貨 daily rows: Blave CDN unavailable ({type(e).__name__}: {str(e)[:120]}) "
+              f"— fetching from TAIFEX, one request per contract-month")
+        cdn = None
+    for fid in futures_ids:
+        if cdn is not None:
+            if fid not in cdn:
+                print(f"  [fetch_stock_futures_batch_daily] {fid}: not a 股票期貨 on the Blave CDN — skipped")
+                continue
+            df = cdn[fid]
+            df.attrs['asof'] = manifest['asof']
+            df.attrs['via'] = 'Blave CDN'
+        else:
+            try:
+                df = _stock_futures_taifex(fid, start, end)
+            except (TwPublicUnavailable, requests.exceptions.RequestException) as e:
+                print(f"  [fetch_stock_futures_batch_daily] {fid}: TAIFEX failed ({type(e).__name__}: {str(e)[:120]}) — skipped")
+                continue
+        df.attrs['source'] = 'TAIFEX'
+        results[fid] = df
     return results
 
 
@@ -4953,10 +8480,23 @@ def txf_settlement_mask(index):
     if pd.notna(bar):
         end = end + bar
 
-    local = (index.tz_localize('UTC') if index.tz is None else index).tz_convert(twn)
     daily = pd.notna(bar) and bar >= pd.Timedelta(days=1)
-    day_session = local if daily else local[(local.hour >= 8) & (local.hour < 14)]
-    open_days = sorted(set(day_session.normalize().unique().date))
+    # Taipei has been a fixed UTC+8 since 1980, so the open days come straight from the epoch
+    # integers: tz-converting and normalizing every bar cost seconds per call on two years of 1m
+    # (every look-ahead replay and every live tick). asi8 is UTC in the index's own unit.
+    per_sec = {'s': 1, 'ms': 10**3, 'us': 10**6, 'ns': 10**9}[getattr(index, 'unit', 'ns')]
+    utc = index.asi8
+    if len(utc) and utc.min() >= 315532800 * per_sec:   # 1980-01-01 UTC; NaT is below it too
+        local_t = utc + 8 * 3600 * per_sec
+        day = local_t // (86400 * per_sec)
+        if not daily:
+            hour = (local_t // (3600 * per_sec)) % 24
+            day = day[(hour >= 8) & (hour < 14)]
+        open_days = np.unique(day).astype('datetime64[D]').tolist()
+    else:
+        local = (index.tz_localize('UTC') if index.tz is None else index).tz_convert(twn)
+        day_session = local if daily else local[(local.hour >= 8) & (local.hour < 14)]
+        open_days = sorted(set(day_session.normalize().unique().date))
     open_set = set(open_days)
 
     def _mark(ts_settle):
@@ -5015,7 +8555,7 @@ def fetch_twstock_trader_flows(trader_id, start, end, headers,
         path = _trader_day_cache_path(trader_id, d.isoformat())
         if not path.exists():
             continue
-        df_day = pd.read_parquet(path)
+        df_day = _read_parquet(path)
         if df_day.empty or 'stock_id' not in df_day.columns:
             continue
         df_day = df_day.copy()
@@ -5092,6 +8632,61 @@ def fetch_twse_day_all_public():
     df.attrs['date'] = _roc_ymd(day).strftime('%Y-%m-%d') if day else None
     df.attrs['source'] = _TWSE_OPENDATA_SOURCE_ZH
     return df
+
+
+def _twse_common_day_all():
+    """fetch_twse_day_all_public cut down to 4-digit codes not starting with 0 — the feed has no
+    type column, and that rule drops ETFs (00xx), 特別股 (2881A) and every longer code.
+    → (traded rows with change_pct added, count of kept codes with no close / change that day)."""
+    df = fetch_twse_day_all_public()
+    kept = df[[len(c) == 4 and c.isascii() and c.isdigit() and c[0] != '0' for c in df.index]]
+    traded = kept[kept['close'].notna() & kept['change'].notna()].copy()
+    prev = traded['close'] - traded['change']
+    traded['change_pct'] = (traded['change'] / prev.where(prev > 0)) * 100
+    traded.attrs = dict(df.attrs)
+    return traded, len(kept) - len(traded)
+
+
+def fetch_tw_breadth_public():
+    """上市漲跌家數 of the last published session, counted from TWSE open data STOCK_DAY_ALL.
+    Desktop only (TwPublicUnavailable on a cloud machine, before any request). dict: date
+    ('YYYY-MM-DD'), up, down, flat, total (= up + down + flat), untraded, source (attribution).
+
+    What it is not: 上櫃 is not in it (TWSE-listed only); it is the finished session, never
+    intraday — compare `date` with the day you are describing, the feed keeps the previous
+    session until TWSE publishes the new one; and it is our own count over 4-digit codes not
+    starting with 0 (ETFs, 特別股 and longer codes dropped, 4-digit 存託憑證 kept), so it can differ from
+    TWSE's official 漲跌家數. `change` is against TWSE's reference price. A kept code with no
+    close or no change that day is `untraded`, never flat."""
+    df, untraded = _twse_common_day_all()
+    up, down = int((df['change'] > 0).sum()), int((df['change'] < 0).sum())
+    return {'date': df.attrs.get('date'), 'up': up, 'down': down, 'flat': len(df) - up - down,
+            'total': len(df), 'untraded': untraded, 'source': df.attrs.get('source')}
+
+
+def fetch_tw_sector_breadth(headers):
+    """上市各產業的漲跌家數與平均漲跌幅 — fetch_tw_breadth_public's rows grouped by the
+    `industry_code` of fetch_twstock_list. Needs both: the desktop (TwPublicUnavailable on a
+    cloud machine) and Blave data access for the stock list. DataFrame indexed by industry_code
+    ('24'), best avg_change_pct first: name (twstock_industry_name), up, down, flat,
+    avg_change_pct (percent; equal-weighted mean of each stock's change, NOT cap-weighted and
+    not TWSE's 類股指數). attrs: date, source, unclassified (traded stocks the list gives no
+    industry for — left out of every row). Same limits as fetch_tw_breadth_public: 上市 only,
+    finished session, same code filter. An empty stock list → an empty frame."""
+    df, _ = _twse_common_day_all()
+    lst = fetch_twstock_list(headers)
+    codes = lst['industry_code'].reindex(df.index) if 'industry_code' in lst else pd.Series(index=df.index, dtype=object)
+    codes = codes.map(lambda c: None if c is None or c != c or not str(c).strip()
+                      else (str(c).strip().zfill(2) if str(c).strip().isdigit() else str(c).strip()))
+    g = df.assign(industry_code=codes, up=df['change'] > 0, down=df['change'] < 0,
+                  flat=df['change'] == 0).dropna(subset=['industry_code']).groupby('industry_code')
+    out = g[['up', 'down', 'flat']].sum().astype(int)
+    out['avg_change_pct'] = g['change_pct'].mean()
+    out.insert(0, 'name', [twstock_industry_name(c) for c in out.index])
+    out = out.sort_values('avg_change_pct', ascending=False)
+    out.attrs = {'date': df.attrs.get('date'), 'source': df.attrs.get('source'),
+                 'unclassified': int(codes.isna().sum())}
+    return out
 
 
 def _roc_ymd(s):
@@ -5269,10 +8864,10 @@ def fetch_fear_greed(start=None, end=None):
     return df
 
 
-# ── US stock daily bars: Yahoo Finance, desktop only ──────────────────────────
-# Fetched only by the desktop app, on the user's own computer for the user's own use
-# (data-onboarding canon §9, gate BLAVE_AGENT_LOCAL=1); anywhere else the fetcher raises.
-# Yahoo's public v8 chart endpoint first, the yfinance package as the fallback.
+# ── US stock daily bars: Yahoo Finance ──────────────────────────
+# Fetched on the user's own machine — the desktop app or their cloud machine — for the user's own
+# use (data-onboarding canon §9). Yahoo's public v8 chart endpoint first, the yfinance package as
+# the fallback where it is installed (the desktop installs it; without it a Yahoo failure ends the chain).
 #
 # Caliber, both sources: Yahoo's quote series is split-adjusted but not dividend-adjusted.
 # Open/High/Low are scaled by adjclose / close and Close becomes adjclose; Volume stays as
@@ -5302,27 +8897,18 @@ _YF_CACHE_SET  = False
 _US_BLOCK_S    = 900
 _US_BLOCKED    = {'yahoo': 0.0, 'yfinance': 0.0}
 
-_US_DESKTOP_ONLY = (
-    "US stock data is fetched only by the desktop app, on the user's own computer — in its chat "
-    "turns, backtests and scheduled reports — never on a cloud machine. Stop here (no other source, no web page) and "
-    "tell the user in one sentence: 美股資料目前只在電腦版可用 / US stock data is currently "
-    "available only in the desktop app.")
-
-
-_US_NOT_LIVE = (
-    "US stock data is fetched only in the desktop app's chat turns, backtests and scheduled reports; "
-    "a live trading tick (desktop or cloud) cannot fetch it, so a US strategy cannot go live yet. "
-    "Stop here and tell the user in one sentence: 美股策略目前還不能上線,美股資料只能在電腦版回測與對話裡用 / "
-    "US stock strategies cannot go live yet; US data works only for backtests and chat in the desktop app.")
+def _us_not_live(reason):
+    return (f"This live tick may not fetch US stock data: {reason}. The position is left as it is. "
+            f"Stop here and tell the user in one sentence: 這支美股策略不能自動下單:{reason}")
 
 
 class UsStockUnavailable(RuntimeError):
-    """US daily bars cannot be served here: not the desktop app, or neither Yahoo nor yfinance
-    answered. The message is written to be relayed to the user, not debugged."""
+    """US daily bars cannot be served here: a live tick that may not fetch them, or neither Yahoo
+    nor yfinance answered. The message is written to be relayed to the user, not debugged."""
 
 
 class UsStockNotHere(UsStockUnavailable):
-    """This process may not fetch US data at all (no desktop flag) — raised before any request."""
+    """This process may not fetch US data (a live tick the US rule refuses) — raised before any request."""
 
 
 class UsStockNotFound(LookupError):
@@ -5330,22 +8916,114 @@ class UsStockNotFound(LookupError):
     asks the same Yahoo, so the chain stops here."""
 
 
-def _usstock_allowed():
-    return os.environ.get('BLAVE_AGENT_LOCAL') == '1'
+# What differs between the markets served from Yahoo's daily chart. type: the meta
+# instrumentType a new market's answer must carry (with exchangeTimezoneName == tz) — None for
+# the US, whose answers are EQUITY / ETF / MUTUALFUND and whose recorded fixtures predate the check.
+_US_MARKET = {'tz': _US_TZ, 'prefix': _US_PREFIX, 'feed': 'usstock_price', 'type': None,
+              'what': 'US ticker', 'label': 'US', 'cache_sym': lambda s: s,
+              'closed': lambda d: us_market_closed(d),
+              'unavailable': UsStockUnavailable, 'not_found': UsStockNotFound}
 
 
-def _us_require_desktop():
+def _us_live_tick():
+    """A live tick, or a live lib.runner / wait_for_bar fetch under us_live_strategy — even inside
+    a scheduled report (BLAVE_SCHEDULED_RUN=1): its run.py can call lib.runner.run on a picked
+    strategy, and that run writes the state.json the reconciler trades."""
+    if _US_LIVE is not None:
+        return True
+    return os.environ.get('BLAVE_MODE') == 'live' and os.environ.get('BLAVE_SCHEDULED_RUN') != '1'
+
+
+_US_LIVE = None    # (strategy name, SYMBOL) while a live tick fetches under us_live_strategy()
+_us_live_pass = 0  # >0 inside fetch_usstock_price once _us_live_gate let this live tick through
+
+
+class us_live_strategy:
+    """Scope naming the strategy a live tick fetches for (lib.runner, manager/wait_for_bar):
+    the US gate (_us_live_gate) needs its SYMBOL and the venue it is routed to."""
+    def __init__(self, name, symbol):
+        self.scope = (name, symbol)
+
+    def __enter__(self):
+        global _US_LIVE
+        self.prior, _US_LIVE = _US_LIVE, self.scope
+        return self
+
+    def __exit__(self, *exc):
+        global _US_LIVE
+        _US_LIVE = self.prior
+        return False
+
+
+def _us_request_gate():
     """Every function that sends a request to Yahoo calls this first, so no path — public or
-    private — reaches Yahoo off the desktop, and no live trading tick reaches it anywhere: the
-    desktop daemon's ticks carry BLAVE_AGENT_LOCAL=1 too (the key-free TAIFEX / TWSE paths need
-    it), and there is no venue a US signal could be sent to, so the refusal is by BLAVE_MODE, not
-    by the flag happening to be absent. A live tick gets the "cannot go live yet" sentence; a
-    cloud machine (scheduled report included, which also runs with BLAVE_MODE=live) gets the
-    desktop-only one."""
-    live_tick = os.environ.get('BLAVE_MODE') == 'live' and os.environ.get('BLAVE_SCHEDULED_RUN') != '1'
-    if _usstock_allowed() and not live_tick:
+    private — reaches Yahoo from a live trading tick unless fetch_usstock_price's _us_live_gate
+    found it trading the stock's own perp. Desktop and cloud alike: a scheduled report runs with
+    BLAVE_MODE=live but BLAVE_SCHEDULED_RUN=1, so it is not a tick unless it runs a strategy live."""
+    if not _us_live_tick() or _us_live_pass:
         return
-    raise UsStockNotHere(_US_NOT_LIVE if live_tick else _US_DESKTOP_ONLY)
+    raise UsStockNotHere(_us_not_live("美股資料只在對話、回測、報告,與綁在加密交易所的股票永續策略上用得到"))
+
+
+def _us_routed_venues(name):
+    """The venues the 下單設定 sends `name` to (lib.accounts.venues: each funded account's, else
+    its `exchanges` route) — the UI mirror when it is valid, as lib.portfolio.load_portfolio_config
+    reads it (not imported: lib.data stays out of the order-placing import closure,
+    tests/check_sched_bash_guard.py); empty when unrouted."""
+    from lib import accounts
+    src = None
+    try:
+        ui = json.loads(_read_text(Path('manager/amounts.ui.json'), encoding='utf-8'))
+        if isinstance(ui.get('amounts'), dict) and isinstance(ui.get('exchanges'), dict):
+            src = ui
+    except FileNotFoundError:
+        pass
+    except (ValueError, AttributeError):
+        pass  # a malformed mirror is ignored, as load_portfolio_config does
+    # any other OSError (still locked after the retries) raises: the config's routing may differ
+    if src is None:
+        try:
+            src = json.loads(_read_text(Path('manager/portfolio_config.json'), encoding='utf-8'))
+        except FileNotFoundError:
+            return set()
+    allocations = src.get('allocations')
+    return accounts.venues(name, src.get('amounts') or {}, src.get('exchanges') or {},
+                           allocations if isinstance(allocations, dict) else None)
+
+
+def _us_live_gate(sym):
+    """A live tick (desktop or cloud) may fetch `sym` only for a Type A strategy routed to a crypto
+    exchange or paper whose SYMBOL is `sym`'s Binance stock perp (lib.stock_perps
+    us_signal_refusal). UsStockNotHere with the reason otherwise; UsStockUnavailable when the
+    routing or Binance's contract list cannot be read this round (the tick fails, the position
+    stays). Whether the bound exchange lists that perp is the order's check
+    (symbol_unavailable) and the save's, not this one's."""
+    if _US_LIVE is None:
+        raise UsStockNotHere(_us_not_live("這次執行沒有標明是哪一支策略,請更新 blave agent"))
+    name, symbol = _US_LIVE
+    try:
+        venues = _us_routed_venues(name)
+    except (OSError, ValueError, AttributeError) as e:
+        raise UsStockUnavailable(f"{name}: the 下單設定 is unreadable this round ({type(e).__name__}) — "
+                                 f"US bars not fetched, the position is left as it is") from e
+    from lib import stock_perps, venue_traits
+    if not venues:
+        raise UsStockNotHere(_us_not_live(f"「{name}」還沒綁交易所"))
+    venue_of = getattr(venue_traits, 'venue_of', None)
+    if venue_of is None:   # an older venue_traits: one account per machine, or refuse
+        if os.environ.get('BLAVE_ACCOUNT'):
+            raise ImportError("lib/venue_traits.py predates exchange accounts")
+        venue_of = lambda v: v  # noqa: E731
+    if any(v != 'paper' and not venue_traits.get(venue_of(v), 'perp') for v in venues):
+        raise UsStockNotHere(_us_not_live(f"「{name}」綁的是台灣期貨商,美股訊號只能下加密交易所的股票永續"))
+    if symbol is None:
+        raise UsStockNotHere(_us_not_live(f"「{name}」沒有單一 SYMBOL,投資組合(Type C)策略還不能用美股訊號下單"))
+    try:
+        why = stock_perps.us_signal_refusal(symbol, {sym})
+    except requests.exceptions.ConnectionError as e:
+        raise UsStockUnavailable(f"{name}: {e} — US bars not fetched, the position is left as it is") from e
+    if why:
+        raise UsStockNotHere(_us_not_live(f"「{name}」{why}"))
 
 
 def _us_check_block(src):
@@ -5356,14 +9034,20 @@ def _us_check_block(src):
 
 def _us_symbol(symbol):
     """'aapl' → 'AAPL', 'BRK.B' → 'BRK-B' (Yahoo's class-share spelling). ValueError naming the
-    right fetcher for a Taiwan id or a Binance perp, and for anything that is not a ticker."""
+    right fetcher for a Taiwan id, a currency pair or a Binance perp, and for anything that is not
+    a ticker."""
     s = str(symbol or '').strip().upper()
+    if s.endswith(('.SS', '.SZ')):
+        raise ValueError(f"fetch_usstock_price: {symbol!r} is a Shanghai / Shenzhen A-share code — "
+                         f"A-share daily bars are not offered")
+    if re.fullmatch(r'[A-Z]{6}(=X)?', s):
+        raise ValueError(f"fetch_usstock_price: {symbol!r} is a currency pair — use fetch_forex_price")
     if s[:1].isdigit():
         raise ValueError(f"fetch_usstock_price: {symbol!r} looks like a Taiwan stock id — "
                          f"use fetch_twstock_price")
     if s.endswith(('USDT', 'USDC')):
-        raise ValueError(f"fetch_usstock_price: {symbol!r} is a Binance perp symbol (tokenized US "
-                         f"stocks included) — use fetch_kline")
+        raise ValueError(f"fetch_usstock_price: {symbol!r} is a Binance perp symbol — its own candles "
+                         f"come from fetch_kline; for US daily bars pass the ticker ('NVDA')")
     s = s.replace('.', '-')
     if not re.fullmatch(r'[A-Z]{1,5}(-[A-Z]{1,2})?', s):
         raise ValueError(f"fetch_usstock_price: expects a US ticker as Yahoo spells it ('AAPL', "
@@ -5372,9 +9056,9 @@ def _us_symbol(symbol):
 
 
 def _yahoo_session():
-    """Yahoo's own session — and the desktop gate every direct Yahoo request passes."""
+    """Yahoo's own session — and the live-tick gate every direct Yahoo request passes."""
     global _YAHOO_SESSION
-    _us_require_desktop()
+    _us_request_gate()
     if _YAHOO_SESSION is None:
         _YAHOO_SESSION = requests.Session()
     return _YAHOO_SESSION
@@ -5385,7 +9069,7 @@ def _yahoo_get(url, params, tries=3):
     sources' (_tw_public_get), whose requests stay exactly as they are. Timeouts, connection
     errors, 429 and 5xx are retried twice; the answer comes back unraised so a 404 can be read.
     A 429 that outlasts the retries opens the circuit breaker for the rest of the process. The
-    desktop gate is in _yahoo_session, which every request here goes through."""
+    live-tick gate is in _yahoo_session, which every request here goes through."""
     _us_check_block('yahoo')
     for attempt in range(tries):
         _YAHOO_LIMITER.acquire()
@@ -5419,8 +9103,9 @@ def _us_tidy(df):
     return df[~df.index.duplicated(keep='last')].sort_index()
 
 
-def _fetch_usstock_yahoo_raw(sym):
-    """The whole daily history in one v8 chart answer → _US_RAW_COLS."""
+def _yahoo_chart(sym, mk):
+    """One v8 chart answer for `sym` → its result dict (meta, timestamp, indicators), raising
+    the market's NotFound / Unavailable."""
     r = _yahoo_get(_YAHOO_CHART + sym, {'interval': '1d', 'events': 'div,splits',
                                         'period1': _YAHOO_PERIOD1, 'period2': int(time.time()) + 86400})
     try:
@@ -5429,24 +9114,35 @@ def _fetch_usstock_yahoo_raw(sym):
         j = {}
     err = (j.get('chart') or {}).get('error') or {}
     if r.status_code == 404 and err.get('code') == 'Not Found':
-        raise UsStockNotFound(f"Yahoo has no US ticker {sym!r} ({err.get('description')}) — "
+        raise mk['not_found'](f"Yahoo has no {mk['what']} {sym!r} ({err.get('description')}) — "
                               f"check the symbol with the user")
     r.raise_for_status()
     if err:
-        raise UsStockUnavailable(f"Yahoo chart {sym}: {err.get('code')} {str(err.get('description'))[:120]}")
+        raise mk['unavailable'](f"Yahoo chart {sym}: {err.get('code')} {str(err.get('description'))[:120]}")
     res = ((j.get('chart') or {}).get('result') or [None])[0] or {}
-    stamps = res.get('timestamp') or []
-    if not stamps:
+    if not res.get('timestamp'):
         # a ticker Yahoo does not have is a 404 (above); 200 with nothing in it is a soft block or
         # a glitch, and caching it would serve an empty history until the next bar is final
-        raise UsStockUnavailable(f'Yahoo chart {sym}: 200 with no bars')
+        raise mk['unavailable'](f'Yahoo chart {sym}: 200 with no bars')
+    if mk['type']:
+        meta = res.get('meta') or {}
+        got = (meta.get('instrumentType'), meta.get('exchangeTimezoneName'))
+        if got != (mk['type'], mk['tz']):
+            raise mk['unavailable'](f"Yahoo chart {sym}: instrumentType / exchangeTimezoneName are {got}, "
+                                    f"not {(mk['type'], mk['tz'])} — not served")
+    return res
+
+
+def _fetch_usstock_yahoo_raw(sym):
+    """The whole daily history in one v8 chart answer → _US_RAW_COLS."""
+    res = _yahoo_chart(sym, _US_MARKET)
     ind = res.get('indicators') or {}
     q = (ind.get('quote') or [{}])[0] or {}
     adj = ((ind.get('adjclose') or [{}])[0] or {}).get('adjclose')
     if adj is None:
         # without it the caliber cannot be reached — never hand back half-adjusted bars
         raise UsStockUnavailable(f'Yahoo chart {sym}: the answer has no adjclose series')
-    idx = pd.to_datetime(stamps, unit='s', utc=True).tz_convert(_US_TZ).tz_localize(None).normalize()
+    idx = pd.to_datetime(res['timestamp'], unit='s', utc=True).tz_convert(_US_TZ).tz_localize(None).normalize()
     return _us_tidy(pd.DataFrame({'Open': q.get('open'), 'High': q.get('high'), 'Low': q.get('low'),
                                   'Close': q.get('close'), 'AdjClose': adj,
                                   'Volume': q.get('volume')}, index=idx))
@@ -5456,7 +9152,7 @@ def _fetch_usstock_yfinance_raw(sym):
     """Same frame from yfinance (Chrome-impersonating TLS via curl_cffi), auto_adjust=False so
     the one adjustment below applies to both sources."""
     global _YF_CACHE_SET
-    _us_require_desktop()
+    _us_request_gate()
     _us_check_block('yfinance')
     try:
         import yfinance as yf
@@ -5501,69 +9197,185 @@ def _us_adjust(raw):
     return out
 
 
+def _final_at(days, mk):
+    """Naive exchange-zone dates → when each day's bar is final (FEED_TIMING[mk['feed']])."""
+    return FEED_TIMING[mk['feed']]['available'](pd.DatetimeIndex(days).tz_localize(mk['tz']))
+
+
 def _us_final_at(days):
     """Naive New York dates → when each day's bar is final (FEED_TIMING['usstock_price'])."""
-    return FEED_TIMING['usstock_price']['available'](pd.DatetimeIndex(days).tz_localize(_US_TZ))
+    return _final_at(days, _US_MARKET)
 
 
-def _us_published(df, now):
+# NYSE full-day closures outside the rule table below (national days of mourning, storms).
+_NYSE_SPECIAL_CLOSED = ('2001-09-11', '2001-09-12', '2001-09-13', '2001-09-14', '2004-06-11',
+                        '2007-01-02', '2012-10-29', '2012-10-30', '2018-12-05', '2025-01-09')
+
+
+def us_market_closed(day):
+    """True when NYSE does not trade on `day` (a date): weekends, its holiday rules (NYSE Rule
+    7.2: New Year's Day — not moved back to a Friday — MLK Day, Washington's Birthday, Good
+    Friday, Memorial Day, Juneteenth from 2022, Independence Day, Labor Day, Thanksgiving,
+    Christmas; a Saturday holiday closes the Friday before, a Sunday one the Monday after) and
+    _NYSE_SPECIAL_CLOSED. Not the federal calendar (_us_fed_closed_days): Columbus and Veterans
+    Day trade. A closure announced later (a new day of mourning) reads as open."""
+    d = pd.Timestamp(day).normalize()
+    if d.dayofweek >= 5:
+        return True
+    if d.strftime('%Y-%m-%d') in _NYSE_SPECIAL_CLOSED:
+        return True
+    from pandas.tseries.holiday import (AbstractHolidayCalendar, GoodFriday, Holiday,
+                                        USLaborDay, USMartinLutherKingJr, USMemorialDay,
+                                        USPresidentsDay, USThanksgivingDay, nearest_workday,
+                                        sunday_to_monday)
+
+    class _Nyse(AbstractHolidayCalendar):
+        rules = [Holiday('NewYear', month=1, day=1, observance=sunday_to_monday),
+                 USMartinLutherKingJr, USPresidentsDay, GoodFriday, USMemorialDay,
+                 Holiday('Juneteenth', month=6, day=19, start_date='2022-01-01',
+                         observance=nearest_workday),
+                 Holiday('Independence', month=7, day=4, observance=nearest_workday),
+                 USLaborDay, USThanksgivingDay,
+                 Holiday('Christmas', month=12, day=25, observance=nearest_workday)]
+    return d in _Nyse().holidays(d - pd.Timedelta(days=3), d + pd.Timedelta(days=3))
+
+
+def _published(df, now, mk):
     """Rows whose bar is final by `now`: Yahoo hands today's bar back while the session is still
     open, and a half session must reach neither the cache nor a backtest."""
     if df.empty:
         return df
-    return df[np.asarray(_us_final_at(df.index) <= now)]
+    return df[np.asarray(_final_at(df.index, mk) <= now)]
 
 
-def _us_stale(fetched_at, end, now):
+def _us_published(df, now):
+    return _published(df, now, _US_MARKET)
+
+
+# A snapshot missing the latest final bar the request covers is asked again at most this often:
+# Yahoo's first answer after the bar is due can still lack it (a day the exchange did trade).
+_YAHOO_RECHECK = pd.Timedelta(hours=1)
+_YAHOO_RECENT = pd.Timedelta(days=7)
+
+
+def _stale(fetched_at, end, now, mk, last=None):
     """True when a snapshot taken at `fetched_at` may lack a bar the request covers: the latest
-    weekday on or before min(end, New York today) whose bar is final by `now` became final after
-    the snapshot. A market holiday counts as a weekday — one refetch it did not need."""
-    day = now.tz_convert(_US_TZ).tz_localize(None).normalize()
+    weekday on or before min(end, exchange-zone today) whose bar is final by `now` became final
+    after the snapshot — or, when the snapshot's `last` bar is older than that day and the
+    market traded it (mk['closed']) within the last _YAHOO_RECENT, the snapshot is _YAHOO_RECHECK
+    old (an old `end` past a delisted ticker's last bar is not a missing bar). A holiday the closed
+    rule does not know costs one refetch per _YAHOO_RECHECK that day."""
+    today = now.tz_convert(mk['tz']).tz_localize(None).normalize()
+    day = today
     if end:
         day = min(day, pd.Timestamp(end))
     for _ in range(7):
         if day.dayofweek < 5:
-            final = _us_final_at([day])[0]
+            final = _final_at([day], mk)[0]
             if final <= now:
-                return final > fetched_at
+                if final > fetched_at:
+                    return True
+                return (last is not None and pd.Timestamp(last) < day and today - day <= _YAHOO_RECENT
+                        and not mk['closed'](day) and now - fetched_at >= _YAHOO_RECHECK)
         day -= pd.Timedelta(days=1)
     return False
 
 
-def _us_cache_read(sym, src):
-    path = _single_path(_US_PREFIX, {'symbol': sym, 'src': src})
+def _us_stale(fetched_at, end, now, last=None):
+    return _stale(fetched_at, end, now, _US_MARKET, last)
+
+
+def _yahoo_cache_read(prefix, sym, src):
+    """(snapshot, fetched_at, meta) — (None, None, {}) when absent or unreadable."""
+    path = _single_path(prefix, {'symbol': sym, 'src': src})
     try:
-        meta = json.loads((pq.read_schema(path).metadata or {})[_META_KEY])
-        return pd.read_parquet(path), pd.Timestamp(meta['fetched_at'], tz='UTC')
+        meta = json.loads((_read_schema(path).metadata or {})[_META_KEY])
+        return _read_parquet(path), pd.Timestamp(meta['fetched_at'], tz='UTC'), meta
     except Exception:
-        return None, None
+        return None, None, {}
+
+
+def _us_cache_read(sym, src):
+    df, fetched_at, _ = _yahoo_cache_read(_US_PREFIX, sym, src)
+    return df, fetched_at
+
+
+def _yahoo_merge(new, old):
+    """(snapshot to keep, ⚠️ text or None) for a fresh answer `new` against the cached `old`.
+    An answer that starts later than the cache (a truncated history no empty / no-adjclose / 404
+    check catches) keeps the cached bars before its first one, rescaled onto its factors at the
+    median ratio over the shared days (split: OHLC and Volume; dividend: AdjClose — one revised
+    day cannot shift the seam), and takes everything else —
+    newer bars included — from `new`. When the shared days disagree after that (the ticker now
+    names something else) or there are none, `new` replaces the cache as before."""
+    if old is None or old.empty or new.empty or new.index[0] <= old.index[0]:
+        return new, None
+    shared = new.index.intersection(old.index)
+    if not len(shared):
+        return new, f"starts {new.index[0].date()}, after every cached bar — it replaces the cache"
+    s = float((new.loc[shared, 'Close'] / old.loc[shared, 'Close']).median())
+    prices = [c for c in ('Open', 'High', 'Low', 'Close') if c in old.columns]
+    head = old.copy()
+    head[prices] = head[prices] * s
+    if 'Volume' in head.columns:
+        head['Volume'] = head['Volume'] / s
+    if 'AdjClose' in head.columns:
+        head['AdjClose'] = head['AdjClose'] * float((new.loc[shared, 'AdjClose'] / old.loc[shared, 'AdjClose']).median())
+    if not ((head.loc[shared, 'Close'] / new.loc[shared, 'Close'] - 1).abs() < 0.01).mean() >= 0.99:
+        return new, (f"starts {new.index[0].date()} and disagrees with the cached bars on the days both "
+                     f"hold — it replaces the cache")
+    head = head[head.index < new.index[0]]
+    return (pd.concat([head, new]).sort_index(),
+            f"starts {new.index[0].date()}, the cached one {old.index[0].date()} — the {len(head)} earlier "
+            f"cached bars are kept")
+
+
+def _yahoo_daily(sym, end, mk, sources):
+    """Raw snapshot for `sym` from the first of `sources` ((src, label, fetch), read at call time
+    so a test can replace a fetcher) that can serve it, cached or fetched, with attrs['source']
+    naming it and attrs['null_days'] the dates whose null close was dropped (forex). Each call
+    answers from ONE source's snapshot."""
+    now = pd.Timestamp.now(tz='UTC')
+    failed = []
+    for i, (src, label, fetch) in enumerate(sources):
+        key = {'symbol': mk['cache_sym'](sym), 'src': src}
+        df, fetched_at, meta = _yahoo_cache_read(mk['prefix'], key['symbol'], src)
+        if df is None or _stale(fetched_at, end, now, mk, df.index.max() if len(df) else None):
+            try:
+                new = _published(fetch(sym), now, mk)
+            except mk['not_found']:
+                raise
+            except Exception as e:
+                failed.append(f'{label}: {type(e).__name__}: {str(e)[:120]}')
+                print(f"  ⚠️  {sym} daily bars: {failed[-1]} — "
+                      + (f'trying {sources[i + 1][1]}' if i + 1 < len(sources) else 'no source left'))
+                continue
+            null_days = new.attrs.get('null_days')
+            merged, why = _yahoo_merge(new, df)
+            if why:
+                print(f"  ⚠️  {sym} daily bars: {label}'s answer {why}")
+            if merged is not new:
+                null_days = None if null_days is None else sorted(
+                    {d for d in meta.get('null_days') or () if pd.Timestamp(d) < new.index[0]} | set(null_days))
+                new = merged
+            meta = {'fetched_at': now.strftime(_META_TS_FMT)}
+            if null_days is not None:
+                meta['null_days'] = list(null_days)
+            _write_single(mk['prefix'], key, new, meta)
+            df = new
+        df.attrs['source'] = label
+        df.attrs['null_days'] = list(meta.get('null_days') or [])
+        logging.info('%s daily bars served by %s', sym, label)
+        return df
+    raise mk['unavailable'](f"{sym}: no {mk['label']} daily bars this time — {'; '.join(failed)}")
 
 
 def _usstock_daily(sym, end):
     """Raw snapshot for `sym` from the first source that can serve it, cached or fetched, with
     attrs['source'] naming it. Each call answers from ONE source's snapshot."""
-    _us_require_desktop()
-    now = pd.Timestamp.now(tz='UTC')
-    failed = []
-    for src, label, fetch in (('yahoo', 'Yahoo', _fetch_usstock_yahoo_raw),
-                              ('yfinance', 'yfinance', _fetch_usstock_yfinance_raw)):
-        df, fetched_at = _us_cache_read(sym, src)
-        if df is None or _us_stale(fetched_at, end, now):
-            try:
-                df = _us_published(fetch(sym), now)
-            except UsStockNotFound:
-                raise
-            except Exception as e:
-                failed.append(f'{label}: {type(e).__name__}: {str(e)[:120]}')
-                print(f"  ⚠️  {sym} daily bars: {failed[-1]} — "
-                      + ('trying yfinance' if src == 'yahoo' else 'no source left'))
-                continue
-            _write_single(_US_PREFIX, {'symbol': sym, 'src': src}, df,
-                          {'fetched_at': now.strftime(_META_TS_FMT)})
-        df.attrs['source'] = label
-        logging.info('%s daily bars served by %s', sym, label)
-        return df
-    raise UsStockUnavailable(f"{sym}: no US daily bars this time — {'; '.join(failed)}")
+    _us_request_gate()
+    return _yahoo_daily(sym, end, _US_MARKET, (('yahoo', 'Yahoo', _fetch_usstock_yahoo_raw),
+                                               ('yfinance', 'yfinance', _fetch_usstock_yfinance_raw)))
 
 
 def fetch_usstock_price(symbol, start, end, headers=None):
@@ -5575,9 +9387,10 @@ def fetch_usstock_price(symbol, start, end, headers=None):
     returns across splits and dividends are real; the level of old bars is NOT what was quoted
     then. Volume is Yahoo's (split-adjusted, never dividend-scaled).
 
-    Desktop app only (BLAVE_AGENT_LOCAL=1): fetched on the user's own computer from Yahoo
-    Finance's public chart endpoint, then the yfinance package; elsewhere raises
-    UsStockUnavailable with a sentence to relay. `headers` is accepted for a uniform fetch_data
+    Desktop app and cloud machine alike: fetched from Yahoo Finance's public chart endpoint, then
+    the yfinance package where it is installed. A live tick fetches it only for a Type A
+    strategy routed to a crypto exchange (or paper) whose SYMBOL is this ticker's Binance stock
+    perp, NVDA → 'NVDAUSDT' (_us_live_gate). `headers` is accepted for a uniform fetch_data
     signature and never sent. A day's bar appears from 17:00 New York time
     (FEED_TIMING['usstock_price']). df.attrs['source'] = 'Yahoo' or 'yfinance'; a report or
     reply that shows these numbers carries _US_SOURCE_ZH (personal use only, may be wrong).
@@ -5586,13 +9399,158 @@ def fetch_usstock_price(symbol, start, end, headers=None):
     datetime.strptime(start, '%Y-%m-%d')
     if end:
         datetime.strptime(end, '%Y-%m-%d')
-    raw = _usstock_daily(sym, end)
+    global _us_live_pass
+    if _us_live_tick():
+        _us_live_gate(sym)
+        _us_live_pass += 1
+        try:
+            raw = _usstock_daily(sym, end)
+        finally:
+            _us_live_pass -= 1
+    else:
+        raw = _usstock_daily(sym, end)
     df = _us_adjust(raw)
     keep = df.index >= pd.Timestamp(start)
     if end:
         keep &= df.index < pd.Timestamp(end) + pd.Timedelta(days=1)
     df = _sanity_check_ohlc(df[keep], f'{sym} usstock price')
     df.attrs['source'] = raw.attrs['source']
+    return df
+
+
+# ── Forex daily bars: Yahoo Finance ─────────────────────────────────────────────
+# Same endpoint, throttle, circuit breaker and caching as the US bars above, on the user's own
+# machine (desktop and cloud alike, data-onboarding canon §9). Backtest only: no supported venue
+# trades a currency pair, so a live tick never fetches it (ForexNotHere) and the save refuses
+# any strategy that calls it (runtime command_listener FX_NO_LIVE). No yfinance fallback: its
+# history() normalizes today's running bar to 00:00, so the running bar cannot be told apart.
+#
+# Measured 2026-11-30 (EURUSD=X, USDJPY=X, USDTWD=X, full history against 30 days of 1h bars):
+# a day's bar is stamped 00:00 Europe/London (23:00 UTC under BST) and today's running bar
+# carries the current time instead; High / Low span that London day to a few bp, but from 2011
+# the daily `close` is within a few bp of the same bar's open (97–100 % of bars, |close − open|
+# under a tenth of the range) — a 00:00 print, not the day's last. The next bar's Open sits from
+# the day's last 1h close a median 2.5 bp (EURUSD) / 1.9 bp (USDJPY) Monday–Thursday, p90 7–10 bp,
+# EURUSD's daily and hourly series also carrying a ~2.6 pip fixed offset (independent review,
+# 2026-11-30). So Close here is the next bar's Open, never an intraday bar: the bar runs 00:00 →
+# 00:00 London, and the last day in an answer (no next Open yet) is left out. Friday's Close is
+# Monday's open, so the weekend gap is Friday's. No Volume (Yahoo's is 0 throughout), no adjustment.
+_FX_TZ     = 'Europe/London'
+_FX_PREFIX = 'forex_daily'
+
+
+class ForexUnavailable(RuntimeError):
+    """Forex daily bars cannot be served here: Yahoo did not answer, or answered something that
+    is not a London-stamped currency series. Relayed to the user, not debugged."""
+
+
+class ForexNotHere(ForexUnavailable):
+    """A live tick asked for forex bars — forex is backtest-only; raised before any request."""
+
+
+class ForexNotFound(LookupError):
+    """Yahoo has no such currency pair (its 404)."""
+
+
+_FX_MARKET = {'tz': _FX_TZ, 'prefix': _FX_PREFIX, 'feed': 'forex_price', 'type': 'CURRENCY',
+              'what': 'currency pair', 'label': 'forex', 'cache_sym': lambda s: s[:6],
+              'closed': lambda d: False, 'unavailable': ForexUnavailable, 'not_found': ForexNotFound}
+
+
+def _fx_refuse_live():
+    if _us_live_tick():
+        raise ForexNotHere("This live tick may not fetch forex data: forex is backtest-only, no venue "
+                           "trades it. The position is left as it is. Stop here and tell the user in one "
+                           "sentence: 這支策略用到外匯日線,外匯目前只能回測,不能自動下單")
+
+
+def _fx_symbol(pair):
+    """'eurusd' / 'EURUSD' → 'EURUSD=X'. ValueError for any other spelling."""
+    s = str(pair or '').strip().upper()
+    if re.fullmatch(r'[A-Z]{6}', s):
+        s += '=X'
+    if not re.fullmatch(r'[A-Z]{6}=X', s) or s[:3] == s[3:6]:
+        raise ValueError(f"fetch_forex_price: expects a currency pair as Yahoo spells it ('EURUSD=X', "
+                         f"'USDJPY=X'; 'EURUSD' is accepted), got {pair!r}")
+    return s
+
+
+def _fetch_forex_yahoo_raw(sym):
+    """The whole daily history in one v8 chart answer → Open/High/Low/Close on naive London
+    dates, Close = the next bar's Open (header above); attrs['null_days'] = the dates dropped:
+    those Yahoo answered with no prices, and those whose next weekday has none (no Close). The
+    last day has no next Open yet and is left out, uncounted."""
+    res = _yahoo_chart(sym, _FX_MARKET)
+    q = ((res.get('indicators') or {}).get('quote') or [{}])[0] or {}
+    local = pd.to_datetime(res['timestamp'], unit='s', utc=True).tz_convert(_FX_TZ)
+    df = pd.DataFrame({'Open': q.get('open'), 'High': q.get('high'), 'Low': q.get('low'),
+                       'Close': q.get('close')}, index=local).astype(float)
+    dates = local.normalize()
+    first = df['Open'].groupby(dates).first()
+    days = first.index
+    # Close is the next weekday's first Open, only when that weekday is the next row and has
+    # prices: the bar is published at that weekday's 01:00 (_fx_available). A day before an empty
+    # one (25 Dec, Good Friday) has no such Open — dropped and counted, never closed at a later one
+    nxt_day = pd.Series(days, index=days).shift(-1)
+    due = pd.Series(_fx_available(days).normalize(), index=days)
+    ok = (nxt_day == due) & first.shift(-1).notna()
+    close = first.shift(-1).where(ok)
+    df['Close'] = close.reindex(dates).to_numpy()
+    df['Close'] = df['Close'].where(df['Open'].notna())
+    unclosed = {str(d.date()) for d in days[:-1][first.notna().to_numpy()[:-1] & ~ok.to_numpy()[:-1]]}
+    # Yahoo's daily High / Low miss that next Open on ~1 bar in 4 (median by 11 bp, 2026-11-30): widened to hold it here, as _sanity_check_ohlc would, without its ⚠️ on every fetch
+    df['High'] = df[['High', 'Open', 'Close']].max(axis=1, skipna=False)
+    df['Low'] = df[['Low', 'Open', 'Close']].min(axis=1, skipna=False)
+    day = local == local.normalize()   # filter first: the running bar's date is a day's own date
+    df = df[day]
+    null_days = sorted({str(d.date()) for d in df.index[df['Open'].isna()]} | unclosed)
+    df.index = df.index.tz_localize(None)
+    out = _us_tidy(df)
+    out.attrs['null_days'] = null_days
+    return out
+
+
+def _forex_daily(sym, end):
+    _fx_refuse_live()
+    return _yahoo_daily(sym, end, _FX_MARKET, (('yahoo', 'Yahoo', _fetch_forex_yahoo_raw),))
+
+
+def fetch_forex_price(pair, start, end, headers=None):
+    """Forex daily bars, BACKTEST ONLY. Returns Open/High/Low/Close (no Volume — Yahoo has none
+    for currencies) on naive London dates (bar_tz='Europe/London' for align_feed).
+
+    `pair` is Yahoo's spelling, 'EURUSD=X' ('EURUSD' is accepted); the price is the quote currency
+    per unit of the base (USDJPY=X: yen per dollar). A bar runs 00:00 → 00:00 London — not the
+    17:00 New York cut most FX charts use, so its levels will not match those charts. Close is
+    the next weekday's Open (Yahoo's own daily close is a 00:00 print), so a day's bar appears at
+    01:00 London on the next weekday (FEED_TIMING['forex_price']). Days Yahoo has no prices for,
+    and the day before each (no next-weekday Open), are dropped, never filled; attrs['dropped_rows'] counts them in the window, with a ⚠️ line
+    over 1 %.
+
+    Desktop app and cloud machine alike, from Yahoo Finance's public chart endpoint (no
+    fallback). A live tick never fetches it (ForexNotHere): no venue trades a currency pair, so
+    a strategy calling this cannot be saved to 下單設定, as a filter on another market
+    included. `headers` is accepted for a uniform fetch_data signature and never sent.
+    df.attrs['source'] is the attribution line a reply or report showing these numbers carries.
+    Raises ForexNotFound for a pair Yahoo does not have."""
+    sym = _fx_symbol(pair)
+    datetime.strptime(start, '%Y-%m-%d')
+    if end:
+        datetime.strptime(end, '%Y-%m-%d')
+    raw = _forex_daily(sym, end)
+    lo = pd.Timestamp(start)
+    hi = pd.Timestamp(end) + pd.Timedelta(days=1) if end else None
+    keep = raw.index >= lo
+    if hi is not None:
+        keep &= raw.index < hi
+    df = _sanity_check_ohlc(raw.loc[keep, ['Open', 'High', 'Low', 'Close']], f'{sym} forex price')
+    gone = [d for d in raw.attrs.get('null_days') or ()
+            if pd.Timestamp(d) >= lo and (hi is None or pd.Timestamp(d) < hi)]
+    df.attrs = {'source': _US_SOURCE_ZH, 'dropped_rows': len(gone)}
+    if gone and len(gone) > 0.01 * (len(gone) + len(df)):
+        print(f"  ⚠️  {sym}: {len(gone)} of {len(gone) + len(df)} weekdays "
+              f"({len(gone) / (len(gone) + len(df)):.1%}) have no prices on Yahoo and were dropped, "
+              f"not filled — last {gone[-1]}")
     return df
 
 
@@ -5632,6 +9590,22 @@ def _next_day_at(hour, minute=0):
 
 def _next_day_start(stamps):
     return stamps.normalize() + pd.Timedelta(days=1)
+
+
+# align_feed calendars that are "the weekdays the bars span" → the ⚠️ wording for a weekday without a row
+_WEEKDAY_CALENDARS = {
+    'us_trading_days': "no US row for weekday(s) {names}: most likely a US market holiday (align_feed "
+                       "does not apply the NYSE calendar), else a day missing from the data",
+    'fx_weekdays': "no forex row for weekday(s) {names}: Yahoo has no prices that day, or none the next "
+                   "weekday to close it (25 Dec, 1 Jan, Good Friday, Easter Monday and the days before them)",
+}
+
+
+def _fx_available(stamps):
+    """Forex day D (London) → 01:00 London on the next weekday (Friday → Monday)."""
+    d = stamps.tz_convert(_FX_TZ).tz_localize(None).normalize()
+    step = np.where(d.dayofweek == 4, 3, np.where(d.dayofweek == 5, 2, 1))
+    return (d + pd.to_timedelta(step, unit='D') + pd.Timedelta(hours=1)).tz_localize(_FX_TZ)
 
 
 def _after_own_period(stamps, period):
@@ -5769,6 +9743,9 @@ FEED_TIMING = {
         'holder_concentration', 'funding_rate', 'taker_intensity', 'whale_hunter',
         'unusual_movement', 'squeeze_momentum', 'liquidation', 'market_direction',
         'capital_shortage', 'market_sentiment', 'top_trader_exposure')},
+    'supertrend': {**_alpha(), 'basis': "a bucket's row is final at the bucket's close; "
+                   "fetch_supertrend drops the forming bucket's row. Arrival lag after the close is "
+                   "the same as a kline bar's; the live gate waits for the row."},
     'twstock_price': _tw_daily(
         _same_day_at(17, 35), f"TWSE 每日收盤行情 is produced 14:00 / 15:30 / 17:30 ({_TWSE_ESHOP}"
         "cfec9a1470e448ec91bfde006db361e8); the STOCK_DAY page, TPEx tradingStock and FinMind all "
@@ -5795,11 +9772,20 @@ FEED_TIMING = {
     'twstock_broker_sparse': _tw_daily(_next_day_start, "as twstock_broker; one broker has no row "
                                        "on a day it did not trade, so freshness cannot be checked",
                                        fresh=None),
+    'twstock_alerts': _tw_daily(
+        _next_day_at(7, 30), "row = announcement day (a disposal takes effect the next trading day). "
+        "TWSE / TPEx announce after the close and publish no time; Blave's store is rewritten only "
+        "by apijob@tw.twstock.daily_bulk_update (17:45 / 21:30 / 07:00 Taipei, alerts last), and a "
+        "TPEx evening announcement may first land in the 07:00 run → next day 07:30 kept "
+        "(unconfirmed). Sparse per stock, so freshness cannot be checked", fresh=None),
     'twmarket_institutional': _tw_daily(
         _same_day_at(19, 45), f"TWSE 三大法人買賣金額統計表 14:50 without, 約19:40 with 綜合帳戶/鉅額 "
         f"({_TWSE_ESHOP}d31c1b9570ae47058ec83a0bb1ffa419); FinMind 15:00 ({_FINMIND_CHIP}); + api "
         "cache 5 min. Assumes the stored history is the 19:40 version (unconfirmed) — if it is the "
         "14:50 one this is late, never early"),
+    'twstock_margin': _tw_daily(
+        _same_day_at(21, 5), f"TWSE 融資融券 per stock, same 約21:00 report as twmarket_margin "
+        f"({_TWSE_ESHOP}388dd3a09824427d8c01a9d2b21e820b); + api cache 5 min"),
     'twmarket_margin': _tw_daily(
         _same_day_at(21, 5), f"TWSE 融資融券餘額 約21:00 ({_TWSE_ESHOP}388dd3a09824427d8c01a9d2b21e820b); "
         f"FinMind 21:00 ({_FINMIND_CHIP}); + api cache 5 min"),
@@ -5854,10 +9840,12 @@ FEED_TIMING = {
                  f"{_FSC_FIN_RULES} §3(3)); Q1/Q3/annual as twstock_financials"},
     'twfutures_bid_ask_vol': {'tz': 'UTC', 'period': 'infer', 'available': 'after_period',
                               'delay': pd.Timedelta(seconds=30), 'calendar': 'bars', 'fresh': 'raise',
+                              'bars_label': 'close',
                               'basis': "api snapshot/run_sinopac_backfill.py _aggregate_ticks floors "
                                        "ticks to the minute (row = minute open); today's minutes are "
                                        "fetched on request and cached 30 s (tw/sinopac/services.py), "
-                                       "so a row is final 30 s after its minute closes"},
+                                       "so a row is final 30 s after its minute closes. TXF 1m bars "
+                                       "are stamped at their close minute (bars_label)"},
     'fear_greed': {'tz': 'UTC', 'period': pd.Timedelta(days=1), 'available': _same_day_at(1),
                    'calendar': 'days', 'fresh': 'raise',
                    'basis': "alternative.me publishes one row a day at 00:00 UTC: on 2026-09-24 "
@@ -5874,6 +9862,13 @@ FEED_TIMING = {
                                "(05:00 Taipei in summer, 06:00 in winter). fetch_usstock_price drops "
                                "a day's bar before this time, so a session still running never "
                                "reaches the cache or a backtest"},
+    'forex_price': {'tz': _FX_TZ, 'period': pd.Timedelta(days=1), 'available': _fx_available,
+                    'calendar': 'fx_weekdays', 'fresh': 'raise',
+                    'basis': "Yahoo stamps a currency's daily bar 00:00 Europe/London and its Close is "
+                             "the next bar's Open (fetch_forex_price), so day D is complete once the "
+                             "next weekday's bar has opened at 00:00 London — +1 h kept. How soon after "
+                             "00:00 Yahoo's answer carries the new bar is unconfirmed (one reading, "
+                             "2026-11-30 02:57 London: Monday's running bar was there). Backtest only"},
     'economic_calendar': {'tz': 'Asia/Taipei', 'period': None, 'available': 'econ',
                           'calendar': 'self', 'fresh': 'raise', 'columns': ['real'],
                           'basis': "`real` at the release time + api cache 5 min (market/anue/"
@@ -5894,8 +9889,11 @@ for _alias, _key in (('twstock_price_adj', 'twstock_price'),
                      ('twstock_shareholding_batch', 'twstock_shareholding'),
                      ('twstock_monthly_revenue_batch', 'twstock_monthly_revenue'),
                      ('twstock_balance_sheet', 'twstock_financials'),
+                     ('twstock_cashflow', 'twstock_financials'),
                      ('twstock_financials_batch', 'twstock_financials'),
-                     ('twstock_balance_sheet_batch', 'twstock_financials')):
+                     ('twstock_balance_sheet_batch', 'twstock_financials'),
+                     ('twstock_ratios', 'twstock_financials'),
+                     ('twstock_ratios_batch', 'twstock_financials')):
     FEED_TIMING[_alias] = FEED_TIMING[_key]
 
 
@@ -5912,18 +9910,29 @@ class FeedNotPublished(RuntimeError):
 
 _live_feeds = 0   # >0 while a LIVE tick's fetch_data runs (runner / wait_for_bar)
 _feed_trims = None   # a list while lib.runner's look-ahead replay listens: the bars align_feed cut
+_feed_refused = None   # the first FeedNotPublished raised in the current live scope
 
 
 class live_feeds:
-    """Scope marking a live tick: align_feed raises FeedNotPublished instead of trimming."""
+    """Scope marking a live tick: align_feed raises FeedNotPublished instead of trimming.
+
+    A strategy that swallows it (a per-symbol try/except → skip) would trade a partial
+    universe, so the outermost exit re-raises the first one a clean scope left behind."""
     def __enter__(self):
-        global _live_feeds
+        global _live_feeds, _feed_refused
+        if not _live_feeds:
+            _feed_refused = None
         _live_feeds += 1
         return self
 
-    def __exit__(self, *exc):
-        global _live_feeds
+    def __exit__(self, exc_type, *exc):
+        global _live_feeds, _feed_refused
         _live_feeds -= 1
+        if _live_feeds:
+            return False
+        refused, _feed_refused = _feed_refused, None
+        if refused is not None and exc_type is None:
+            raise refused
         return False
 
 
@@ -5996,7 +10005,7 @@ def align_feed(bars, feed, source, interval, bar_tz=None, columns=None):
               was available by label + interval.
     bar_tz:   required when the bars' index is naive: 'UTC' for fetch_kline / intraday
               fetch_twfutures_ohlcv, 'Asia/Taipei' for fetch_twstock_price* daily bars,
-              'America/New_York' for fetch_usstock_price.
+              'America/New_York' for fetch_usstock_price, 'Europe/London' for fetch_forex_price.
 
     A bar whose due row is missing while an older one exists (a late source, a hole) gets
     NaN, not the older value. Live (live_feeds()) the LAST bar being in that state raises
@@ -6012,7 +10021,7 @@ def align_feed(bars, feed, source, interval, bar_tz=None, columns=None):
             raise ValueError("align_feed: the bars' index is naive — pass bar_tz ('UTC' for "
                              "fetch_kline and intraday fetch_twfutures_ohlcv, 'Asia/Taipei' for "
                              "fetch_twstock_price* daily bars, 'America/New_York' for "
-                             "fetch_usstock_price)")
+                             "fetch_usstock_price, 'Europe/London' for fetch_forex_price)")
         index = index.tz_localize(bar_tz)
     bar_close = index + pd.Timedelta(interval)
 
@@ -6050,8 +10059,8 @@ def align_feed(bars, feed, source, interval, bar_tz=None, columns=None):
                 local = local[(local.hour >= 8) & (local.hour < 14)]
             days = pd.DatetimeIndex(local.floor('D').unique())
             cand = days[days.dayofweek < 5]
-        elif spec['calendar'] == 'us_trading_days':
-            # New York weekdays the bars span; an exchange holiday is not known here, so on one
+        elif spec['calendar'] in _WEEKDAY_CALENDARS:
+            # weekdays the bars span in the feed's zone; the NYSE calendar (us_market_closed) is not applied, so on a holiday
             # a live tick waits for a row that never comes (as a TW holiday does for the TW feeds)
             days = pd.DatetimeIndex(local.floor('D').unique())
             cand = days[days.dayofweek < 5]
@@ -6067,10 +10076,34 @@ def align_feed(bars, feed, source, interval, bar_tz=None, columns=None):
         req = _latest_by(_utc_ns(c_avail), c_s, close_ns)
         if len(c_s):   # bars that span no trading day (a weekend) have no row to wait for
             need_ns = np.where(req >= 0, c_s[np.maximum(req, 0)], -1)
+        if spec.get('bars_label') == 'close' and len(c_s) and pd.Timedelta(interval) == period \
+                == pd.Timedelta(minutes=1):
+            # 1m only: 5m and longer TXF bars are resampled label-left (08:45 opens the day), so
+            # their session-open need is not handled here and stays as it was.
+            # Bars stamped at their close minute, rows at their open minute: the first bar of a
+            # session (08:46, 15:01) would wait for a row stamped like the last bar of the one
+            # before (05:00, 13:45), which does not exist, instead of its own (08:45, 15:00).
+            # Such a need moves to the bar's own open minute. In history a need the feed does hold
+            # stays: the store's minute-END days (through 2026-06-10, see
+            # _drop_txf_settlement_window) stamp rows like the bars, and there the old need is what
+            # the bar can use; the row's presence is read at a stamp due by the bar's close, so the
+            # look-ahead replay sees the same need. A live tick's last bar always waits for its own
+            # minute — today's rows are tick aggregates stamped at the minute open, and the 13:45
+            # or 05:00 row some days carry must not stand in for 15:00 / 08:45.
+            opens = cand - period
+            o_avail = _after_own_period(opens, period) + spec.get('delay', pd.Timedelta(0))
+            o_s = _utc_ns(opens)
+            o_req = _latest_by(_utc_ns(o_avail), o_s, close_ns)
+            o_need = np.where(o_req >= 0, o_s[np.maximum(o_req, 0)], -1)
+            phantom = (need_ns >= 0) & ~np.isin(need_ns, s_ns[present])
+            if _live_feeds:
+                phantom[-1] = need_ns[-1] >= 0
+            need_ns = np.where(phantom, o_need, need_ns)
+            cand, c_avail, c_s = cand.append(opens), c_avail.append(o_avail), np.concatenate([c_s, o_s])
         used_ns = np.where(row >= 0, s_ns[np.maximum(row, 0)], -1)
         stale = (need_ns >= 0) & (used_ns < need_ns)
         out.loc[stale] = np.nan
-        if spec['calendar'] == 'us_trading_days':
+        if spec['calendar'] in _WEEKDAY_CALENDARS:
             mid = stale.copy()
             if len(mid) and mid[-1]:       # the trailing run is reported (and cut) below
                 mid[np.flatnonzero(~mid)[-1] + 1 if (~mid).any() else 0:] = False
@@ -6078,13 +10111,16 @@ def align_feed(bars, feed, source, interval, bar_tz=None, columns=None):
                 days = pd.DatetimeIndex(np.unique(need_ns[mid])).tz_localize('UTC').tz_convert(stamps.tz)
                 names = ', '.join(str(d.date()) for d in days[:5]) + ('' if len(days) <= 5 else f' (+{len(days) - 5} more)')
                 print(f"  ⚠️  {source}: {int(mid.sum())} bar(s) set to NaN, {index[mid][0]} → "
-                      f"{index[mid][-1]} — no US row for weekday(s) {names}: most likely a US market "
-                      f"holiday (the lib has no holiday table), else a day missing from the data")
+                      f"{index[mid][-1]} — {_WEEKDAY_CALENDARS[spec['calendar']].format(names=names)}")
         if len(stale) and stale[-1]:
             k = int(np.flatnonzero(c_s == need_ns[-1])[0])
             need, due = cand[k], c_avail[k]
             if _live_feeds:
-                raise FeedNotPublished(source, need, due, index[-1])
+                global _feed_refused
+                err = FeedNotPublished(source, need, due, index[-1])
+                if _feed_refused is None:
+                    _feed_refused = err
+                raise err
             tail = len(stale) - (np.flatnonzero(~stale)[-1] + 1 if (~stale).any() else 0)
             print(f"  ⚠️  {source}: the last {tail} bar(s) are cut — the row for {need} was due by "
                   f"{due} and is not in the data yet (live refuses these bars until it lands)")
@@ -6105,12 +10141,78 @@ def align_feed(bars, feed, source, interval, bar_tz=None, columns=None):
     return out
 
 
+# ── the user's own manually updated data (資料頁 › 手動更新; lib/userdata.py writes it) ──
+try:
+    from lib.userdata import UserDataNotHere as _UserDataNotHere
+except ImportError:   # half-updated workspace (lib/userdata.py not landed)
+    class _UserDataNotHere(RuntimeError):
+        pass
+UserDataNotHere = _UserDataNotHere
+_userdata_used = None   # {'assumed': {id: [days]}, 'forced': {id: [days]}} while lib.runner's backtest listens
+
+
+def fetch_userdata(data_id):
+    """The user's manual data set `data_id` (write the id as a literal 'ud_…' string — the app
+    finds the strategies that use it by that string). → DataFrame indexed by known_at (when the
+    value was known, tz-aware), sorted, columns: date, one per field, assumed, forced. Every
+    version is a row: a changed value is a later row of the same date. Attach it with
+    align_userdata, never reindex it yourself. Desktop app's own computer only (UserDataNotHere
+    elsewhere); never raises FeedNotPublished — live keeps using the last value."""
+    try:
+        from lib import userdata as _ud
+    except ImportError:
+        raise UserDataNotHere("lib/userdata.py is missing — update the workspace")
+    return _ud.read_frame(data_id)
+
+
+def align_userdata(bars, frame, interval, bar_tz=None, columns=None):
+    """Attach fetch_userdata's frame to `bars`: each bar gets, among the versions known by its
+    close (label + interval), the latest version of the newest date. → DataFrame on the bars'
+    index with the field columns (NaN before the first known row); a missing day keeps the last
+    value — never raises FeedNotPublished (a strategy keeps running on a stale manual value).
+
+    interval: the bars' interval ('1h', '1d', …), required.
+    bar_tz:   required when the bars' index is naive: 'UTC' for fetch_kline and intraday
+              fetch_twfutures_ohlcv, 'Asia/Taipei' for fetch_twstock_price* daily bars."""
+    index = bars if isinstance(bars, pd.DatetimeIndex) else bars.index
+    if index.tz is None:
+        if not bar_tz:
+            raise ValueError("align_userdata: the bars' index is naive — pass bar_tz ('UTC' for "
+                             "fetch_kline and intraday fetch_twfutures_ohlcv, 'Asia/Taipei' for "
+                             "fetch_twstock_price* daily bars)")
+        index = index.tz_localize(bar_tz)
+    if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.tz is None or 'date' not in frame.columns:
+        raise ValueError("align_userdata: pass the frame fetch_userdata returned (known_at index, date column)")
+    fields = [c for c in frame.columns if c not in ('date', 'assumed', 'forced')]
+    cols = list(columns) if columns else fields
+    out_index = bars if isinstance(bars, pd.DatetimeIndex) else bars.index
+    close_ns = _utc_ns(index + pd.Timedelta(interval))
+    if len(frame):
+        stamp_ns = pd.DatetimeIndex(frame['date']).tz_localize('UTC').as_unit('ns').asi8
+        row = _latest_by(_utc_ns(frame.index), stamp_ns, close_ns)
+        out = frame[cols].reset_index(drop=True).iloc[np.maximum(row, 0)].set_axis(out_index)
+        out.loc[row < 0] = np.nan
+        if _userdata_used is not None:
+            used = np.unique(row[row >= 0])
+            data_id = frame.attrs.get('userdata_id', '?')
+            for flag in ('assumed', 'forced'):
+                if flag in frame.columns:
+                    hit = used[frame[flag].to_numpy(dtype=bool)[used]]
+                    if len(hit):
+                        days = _userdata_used[flag].setdefault(data_id, set())
+                        days.update(pd.DatetimeIndex(frame['date'].iloc[hit]).strftime('%Y-%m-%d'))
+    else:
+        out = pd.DataFrame(np.nan, index=out_index, columns=cols)
+    return out
+
+
 # kind → (fetcher name, FEED_TIMING source, needs an id, default column prefix)
 TW_FLOWS = {
     'futures_institutional': ('fetch_twfutures_institutional', 'twfutures_institutional', True, 'fut_'),
     'stock_institutional':   ('fetch_twstock_institutional',   'twstock_institutional',   True, 'inst_'),
     'market_institutional':  ('fetch_twmarket_institutional',  'twmarket_institutional',  False, 'mkt_'),
     'margin':                ('fetch_twmarket_margin',         'twmarket_margin',         False, ''),
+    'stock_margin':          ('fetch_twstock_margin',          'twstock_margin',          True, 'sm_'),
     'pcr':                   ('fetch_twfutures_pcr',           'twfutures_pcr',           False, ''),
     'carrying_cost':         ('fetch_twfutures_carrying_cost', 'twfutures_carrying_cost', True, 'cc_'),
     'per':                   ('fetch_twstock_per',             'twstock_per',             True, ''),
@@ -6128,7 +10230,8 @@ def join_tw_flow(df, kind, interval, start, end, headers, id=None, prefix=None):
     futures_institutional  'TX' / 'MTX' / 'TMF' (TXF/MXF accepted)   {foreign|investment_trust|dealer}_{net_oi|long_oi|short_oi|net_deal}
     stock_institutional    stock id        foreign_net + the raw buy/sell columns
     market_institutional   —               foreign, investment_trust, dealer, total (元)
-    margin                 —               margin_balance(_prev), margin_balance_value, short_balance(_prev)
+    margin                 —               WHOLE MARKET: margin_balance(_prev), margin_balance_value, short_balance(_prev)
+    stock_margin           stock id        one stock's 融資融券 (lots): margin_/short_{buy|sell|cash_repay|balance|prev_balance|limit}, offset_loan_short
     pcr                    —               pcr
     carrying_cost          'foreign' / 'investment_trust' / 'dealer'   net_open_interest(_change), cost, mark_price, txf_close, {unrealized|realized|total}_pnl, cycle_start
     per                    stock id        dividend_yield, PER, PBR
@@ -6157,3 +10260,121 @@ def join_tw_flow(df, kind, interval, start, end, headers, id=None, prefix=None):
     aligned = align_feed(df, flow, source, interval, bar_tz=bar_tz)
     pre = default_prefix if prefix is None else prefix
     return df.loc[aligned.index].join(aligned.add_prefix(pre))
+
+
+# ── Which fetchers return a market's PRICES ───────────────────────────────────
+# lib.runner picks a Type C's buy-and-hold benchmark from the markets its price fetchers
+# cover (all crypto → BTC, all US → SPY); a signal feed (funding rate, institutional flows,
+# a symbol list) says nothing about the universe. Every fetch_* in this module is in exactly
+# one of the two — tests/check_price_fetchers.py fails on a new one left out.
+_PRICE_FETCHERS = {
+    'fetch_kline': 'crypto', 'fetch_kline_batch': 'crypto', 'fetch_bingx_kline': 'crypto',
+    'fetch_okx_kline': 'crypto', 'fetch_bitunix_kline': 'crypto', 'fetch_hyperliquid_kline': 'crypto',
+    'fetch_binance_ticker_24h': 'crypto',
+    'fetch_twstock_price': 'tw', 'fetch_twstock_price_adj': 'tw',
+    'fetch_twstock_price_batch': 'tw', 'fetch_twstock_price_adj_batch': 'tw', 'fetch_twstock_wide': 'tw',
+    'fetch_twstock_ohlcv': 'tw', 'fetch_twstock_quote': 'tw', 'fetch_twstock_quote_batch': 'tw',
+    'fetch_twstock_quote_all': 'tw',
+    'fetch_twse_day_all_public': 'tw', 'fetch_twmarket_index': 'tw',
+    'fetch_twmarket_index_public': 'tw',
+    'fetch_twfutures_ohlcv': 'twfutures', 'fetch_twfutures_ohlcv_batch': 'twfutures',
+    'fetch_stock_futures_batch_daily': 'twfutures', 'fetch_txf_daily_public': 'twfutures',
+    'fetch_usstock_price': 'us',
+    'fetch_forex_price': 'forex',
+    'fetch_db_kline': 'cme',
+}
+_NON_PRICE_FETCHERS = frozenset({
+    'fetch_capital_shortage', 'fetch_cme_cot', 'fetch_cvd_coin', 'fetch_cvd_spot_perp',
+    'fetch_cvd_table', 'fetch_economic_calendar', 'fetch_fear_greed', 'fetch_funding_rate',
+    'fetch_holder_concentration', 'fetch_liquidation', 'fetch_liquidation_coin',
+    'fetch_liquidation_exchanges', 'fetch_liquidation_map', 'fetch_long_short_ratio_coin',
+    'fetch_long_short_ratio_table', 'fetch_market_direction', 'fetch_market_sentiment',
+    'fetch_news', 'fetch_open_interest_coin', 'fetch_open_interest_history',
+    'fetch_open_interest_table', 'fetch_squeeze_momentum', 'fetch_supertrend',
+    'fetch_stock_futures_ohlcv_symbols',
+    'fetch_taker_intensity', 'fetch_top_trader_exposure', 'fetch_unusual_movement',
+    'fetch_whale_hunter',
+    'fetch_userdata',   # the user's own data (資料頁): signal side only, never a trading price
+    'fetch_tw_announcements_public', 'fetch_tw_breadth_public', 'fetch_tw_sector_breadth',
+    'fetch_twfutures_bid_ask_vol', 'fetch_twfutures_carrying_cost', 'fetch_twfutures_touchance_chips',
+    'fetch_twfutures_institutional', 'fetch_twfutures_institutional_public',
+    'fetch_twfutures_pcr', 'fetch_twmarket_dividend_points', 'fetch_twmarket_institutional',
+    'fetch_twmarket_institutional_public', 'fetch_twmarket_margin',
+    'fetch_twmarket_margin_public', 'fetch_twmarket_turnover', 'fetch_twmarket_turnover_public',
+    'fetch_twstock_alerts', 'fetch_twstock_all_broker_net', 'fetch_twstock_balance_sheet',
+    'fetch_twstock_balance_sheet_batch', 'fetch_twstock_branch_daily_net',
+    'fetch_twstock_broker_net', 'fetch_twstock_broker_search', 'fetch_twstock_cashflow',
+    'fetch_twstock_dividend', 'fetch_twstock_dividend_batch',
+    'fetch_twstock_financials', 'fetch_twstock_financials_batch',
+    'fetch_twstock_foreign_shareholding_batch', 'fetch_twstock_holidays', 'fetch_twstock_info',
+    'fetch_twstock_institutional', 'fetch_twstock_institutional_batch', 'fetch_twstock_list',
+    'fetch_twstock_margin',
+    'fetch_twstock_market_value_all', 'fetch_twstock_monthly_revenue',
+    'fetch_twstock_monthly_revenue_batch', 'fetch_twstock_ohlcv_symbols', 'fetch_twstock_per',
+    'fetch_twstock_per_batch', 'fetch_twstock_ratios', 'fetch_twstock_ratios_batch',
+    'fetch_twstock_shareholding', 'fetch_twstock_shareholding_batch',
+    'fetch_twstock_trader_flows',
+    # fetch_twfutures_daily is per contract month with no roll: not a series to trade on
+    'fetch_stock_futures_liquidity_ranking', 'fetch_stock_futures_list', 'fetch_twfutures_daily',
+    'fetch_twfutures_large_traders', 'fetch_twfutures_retail_long_short_ratio',
+    'fetch_twfutures_retail_long_short_ratio_history',
+    'fetch_twoption_institutional', 'fetch_twoption_large_traders', 'fetch_twstock_gov_bank',
+    'fetch_twstock_lending', 'fetch_twstock_market_value', 'fetch_twstock_news',
+    'fetch_twstock_screener', 'fetch_twstock_sector_constituents', 'fetch_twstock_sector_overview',
+    'fetch_twstock_sector_up_share',
+    'fetch_twmarket_margin_maintenance', 'fetch_twstock_chip_breadth',
+    'fetch_twstock_chip_breadth_constituents', 'fetch_twstock_theme_constituents',
+    'fetch_twstock_theme_index', 'fetch_twstock_theme_overview',
+})
+
+
+def _price_fetcher_scan(src, ticker_fetcher="fetch_usstock_price"):
+    """(the _PRICE_FETCHERS names strategy source `src` uses as code, the tickers its
+    `ticker_fetcher` calls pass) — read with `ast`, so a comment, a docstring or a string
+    that mentions a fetcher does not count (a name inside an f-string's {…} does). An import
+    alias counts as the fetcher it names. A ticker is the first argument (or symbol=) when it
+    is a string literal or a module-level name whose LAST assignment is one (plain, annotated,
+    tuple-unpacked); anything else (a loop variable over UNIVERSE, a function parameter) is
+    None in the set. Raises SyntaxError / ValueError on a file that does not parse. Known blind
+    spot: fetches inside a helper module it imports."""
+    import ast
+    tree = ast.parse(src)
+
+    def text(node):
+        return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+    consts = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            pairs = [(t, node.value) for t in node.targets]
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            pairs = [(node.target, node.value)]
+        else:
+            continue
+        for t, v in pairs:
+            if isinstance(t, ast.Tuple) and isinstance(v, ast.Tuple) and len(t.elts) == len(v.elts):
+                pairs += list(zip(t.elts, v.elts))
+            elif isinstance(t, ast.Name):
+                consts[t.id] = text(v)
+            elif isinstance(t, ast.Tuple):   # unpacked from something computed
+                consts.update((e.id, None) for e in t.elts if isinstance(e, ast.Name))
+    alias = {a.asname or a.name: a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
+             for a in n.names}
+
+    def name_of(node):
+        n = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else None
+        return alias.get(n, n)
+
+    names, tickers = set(), set()
+    for node in ast.walk(tree):
+        n = name_of(node) if isinstance(node, (ast.Name, ast.Attribute)) else None
+        if isinstance(node, ast.ImportFrom):
+            names.update(a.name for a in node.names if a.name in _PRICE_FETCHERS)
+        elif n in _PRICE_FETCHERS:
+            names.add(n)
+        if isinstance(node, ast.Call) and name_of(node.func) == ticker_fetcher:
+            arg = node.args[0] if node.args else next(
+                (k.value for k in node.keywords if k.arg in ("symbol", "pair")), None)
+            tickers.add(text(arg) if isinstance(arg, ast.Constant)
+                        else consts.get(arg.id) if isinstance(arg, ast.Name) else None)
+    return names, tickers

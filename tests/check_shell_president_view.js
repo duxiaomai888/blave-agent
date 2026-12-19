@@ -11,7 +11,8 @@ if (a < 0 || b < 0) { console.log("FAIL  president.js 找不到純邏輯段的�
 const head = src.slice(0, src.indexOf("let PRES = presBlank();"));   // 常數 + presBlank
 const ctx = {}; vm.createContext(ctx);
 vm.runInContext(head + "\n" + src.slice(a, b) + "\nthis.presView = presView; this.presRunning = presRunning; this.presBlank = presBlank; this.presDaysLeft = presDaysLeft;"
-  + " this.presFirstRows = presFirstRows; this.PRES_PROBE_VIEW = PRES_PROBE_VIEW; this.presMsgPlace = presMsgPlace; this.PRES_ROW_STEPS = PRES_ROW_STEPS; this.PRES_FRAME_ERR = PRES_FRAME_ERR;", ctx);
+  + " this.presFirstRows = presFirstRows; this.PRES_PROBE_VIEW = PRES_PROBE_VIEW; this.presMsgPlace = presMsgPlace; this.PRES_ROW_STEPS = PRES_ROW_STEPS; this.PRES_FRAME_ERR = PRES_FRAME_ERR;"
+  + " this.presEqView = typeof presEqView === \"function\" ? presEqView : null; this.PRES_EQ_WAIT_MS = typeof PRES_EQ_WAIT_MS === \"number\" ? PRES_EQ_WAIT_MS : null;", ctx);
 const { presView, presRunning, presDaysLeft, presFirstRows, presMsgPlace } = ctx;
 
 const NOW = 1790000000 * 1000, S = NOW / 1000;
@@ -66,6 +67,11 @@ ok("下單程式失敗 → d-finish-fail;它自己登入失敗停了(LOGIN_FAILE
   && view(pc({ env: "live", cert: CERT_OK, probe: { status: "ok", state: "ok", env: "live", at: S - 9 }, worker: { status: "failed", error: "LOGIN_FAILED:PASSWORD", at: S - 3 } })) === "d-PASSWORD"
   && view(pc({ env: "live", cert: CERT_OK, probe: { status: "ok", state: "ok", env: "live", at: S - 9 }, worker: { status: "failed", error: "LOGIN_FAILED:TIMEOUT", at: S - 3 } })) === "d-TIMEOUT"
   && view(pc({ env: "live", cert: CERT_OK, probe: { status: "ok", state: "ok", env: "live", at: S - 9 }, worker: { status: "failed", error: "LOGIN_FAILED:WEIRD", at: S - 3 } })) === "d-UNKNOWN");
+ok("worker 還在讀、只有 STOP 檔(回報 login_stop):那一類的畫面(「確認登入」在裡面);比它新的確認登入過了 → d-done",
+  view(pc({ env: "live", cert: CERT_OK, probe: { status: "ok", state: "ok", env: "live", at: S - 9 }, worker: { status: "ok", ok_at: S - 20, at: S - 20 }, login_stop: { kind: "TIMEOUT", at: S - 3 } })) === "d-TIMEOUT"
+  && view(pc({ env: "live", cert: CERT_OK, probe: { status: "ok", state: "ok", env: "live", at: S - 9 }, worker: { status: "ok", ok_at: S - 20, at: S - 20 }, login_stop: { kind: "WEIRD", at: S - 3 } })) === "d-UNKNOWN"
+  && view(pc({ env: "live", cert: CERT_OK, probe: { status: "ok", state: "ok", env: "live", at: S - 1 }, worker: { status: "ok", ok_at: S - 20, at: S - 20 }, login_stop: { kind: "TIMEOUT", at: S - 3 } })) === "d-done"
+  && view(pc({ env: "live", cert: CERT_OK, probe: { status: "ok", state: "ok", env: "live", at: S - 9 }, worker: { status: "ok", ok_at: S - 20, at: S - 20 } })) === "d-done");
 ok("用戶按了「確認登入」而且過了(probe 比那次失敗新)→ 往下啟動", view(pc({ env: "live", cert: CERT_OK, probe: { status: "ok", state: "ok", env: "live", at: S - 1 }, worker: { status: "failed", error: "LOGIN_FAILED:PASSWORD", at: S - 3 } })) === "d-finish");
 ok("第一次真錢的口數列:有金額的策略、排序、四捨五入", JSON.stringify(presFirstRows({ b: 2, a: 1.4, z: 0, x: "3" })) === JSON.stringify([{ name: "a", lots: 1 }, { name: "b", lots: 2 }]));
 
@@ -91,7 +97,7 @@ ok("C-1 BAD_PW / NO_CA_PW(cert)→ 欄位下;BAD_PW(creds)→ slot;LIB_OUTDATED 
 { const cb = src.slice(src.indexOf("function presCertBody("), src.indexOf("function presPwBody("));
   ok("C-1 憑證列:剛沒送出去的錯(PRES.msg)先於狀態檔的 cert.error;密碼類三個碼都掛欄位下", /const code = fresh \|\| \(view === "d-cert-err" \? cert\.error : null\), pwErr = PRES_PFX_ERR\[code\] === "pres\.pfx\.errPw"/.test(cb)
     && /const fileErr = presRowErr\("cert"\) \|\| \(code && !pwErr/.test(cb) && /err: pwErr \? t\("pres\.pfx\.errPw"\) : null/.test(cb));
-  ok("C-2 只有過期憑證那條死路:列裡多一顆「開啟憑證e總管」", /if \(expired\) acts\.push\(capBtn\("btn-quiet", t\("pres\.tcem\.open"\), presOpenTcem, "pres-tcem-renew"/.test(cb));
+  ok("C-2 只有過期憑證那條死路:列裡多一顆「開啟憑證e總管」", /if \(expired\) \{ const rn = capBtn\("btn-quiet", t\("pres\.tcem\.open"\), \(\) => presOpenTcem\("renew"\), "pres-tcem-renew"/.test(cb) && /acts\.push\(rn\); \}/.test(cb));
   const rows = src.slice(src.indexOf("function presRows("), src.indexOf("function presDoneBody("));
   ok("C-1 測試單列:剛沒送出去的錯先於上一次的被拒", /rowErr\("test_order"\) \? capErr\(rowErr\("test_order"\)\) : view === "d-t-order-fail" \? capErr\(t\("pres\.t\.orderFail"\)\) : null/.test(rows));
   const tcem = src.slice(src.indexOf("async function presOpenTcem("), src.indexOf("// 主行程回的錯 + 發生在哪一步"));
@@ -129,7 +135,7 @@ ok("C-1 BAD_PW / NO_CA_PW(cert)→ 欄位下;BAD_PW(creds)→ slot;LIB_OUTDATED 
     capActs: (...xs) => ({ acts: xs }), capFrag: (...xs) => ({ frag: xs }), capDo: (x) => ({ do: x }), capErr: (x) => ({ err: x }), capDate: () => "",
     presDown: () => false, presRowErr: () => null, presBadRow: (name, text, retry, id) => ({ kind: "bad", name, btn: id }),
     presProbeBody: () => ({ body: "probe" }), presPwBody: () => ({ body: "pw" }), presTestHostBody: () => ({ body: "thost" }), presCertBody: () => ({ body: "cert" }), presTestReportBody: () => ({ body: "treport" }),
-    presStep: () => {}, presHost: () => {}, Date };
+    presStep: () => {}, presHost: () => {}, Date, presShown: () => false, presPend: () => null };   // 鈕內等待:沒在途(在途那幾態在 check_shell_broker_wait.js)
   const rctx = Object.assign({}, dom); vm.createContext(rctx);
   vm.runInContext(head + "\nlet PRES = presBlank();\n" + src.slice(a, b) + "\n" + rows + "\nthis.presRows = presRows;", rctx);
   const rowsOf = (c, v) => JSON.stringify(rctx.presRows(v || view(pc(c)), pc(c)));
@@ -148,6 +154,23 @@ ok("C-1 BAD_PW / NO_CA_PW(cert)→ 欄位下;BAD_PW(creds)→ slot;LIB_OUTDATED 
   ok("憑證 ok、測試單未 ok → 有 pres-skip-test;測試單 ok 後沒有", rowsOf({ env: "test", cert: CERT_OK }).indexOf('"btn":"pres-skip-test"') >= 0
     && rowsOf({ env: "test", cert: CERT_OK, probe: { status: "ok", state: "ok", env: "test", at: S - 3 } }).indexOf('"btn":"pres-skip-test"') >= 0
     && rowsOf({ env: "test", cert: CERT_OK, probe: { status: "ok", state: "ok", env: "test", at: S - 9 }, test_order: { status: "ok", state: "accepted", at: S - 3 } }).indexOf("pres-skip-test") < 0); }
+// 0.1.62(設計 sinopac-equity-loader §2.2):完成頁權益格在第一次讀帳前是圓環,不是靜態「—」(「—」讀成缺值);同永豐 spEqView
+{ const ev = ctx.presEqView, okAt = S - 10, J = JSON.stringify, w = pc({ worker: { status: "ok", at: okAt, ok_at: okAt } });
+  const acct = (readAt, e) => ({ account: { read_at: readAt, venues: e ? { president: e } : {} } });
+  const run = (r, c, now) => (ev ? J(ev(r, c, now === undefined ? NOW : now)) : "no presEqView");
+  ok("統一完成頁:讀帳早於下單程式 ok／還沒有這一家／報告沒有 account → 等待中", run(acct(okAt - 4, { ok: false }), w) === J({ wait: true }) && run(acct(okAt + 1), w) === J({ wait: true }) && run({}, w) === J({ wait: true }));
+  ok("統一完成頁:讀到數字就畫(不看時間窗與下單程式狀態);讀到了但沒權益、等超過 PRES_EQ_WAIT_MS、下單程式沒 ok 過 → 「—」",
+    run(acct(okAt + 5, { ok: true, equity: 1234 }), w) === J({ v: 1234 }) && run(acct(okAt + 5, { ok: true, equity: 1 }), null, okAt * 1000 + 999999) === J({ v: 1 })
+    && run(acct(okAt + 5, { ok: false }), w) === J({}) && run(acct(okAt - 4), w, okAt * 1000 + ctx.PRES_EQ_WAIT_MS) === J({}) && run(acct(okAt - 4), w, okAt * 1000 + ctx.PRES_EQ_WAIT_MS - 1) === J({ wait: true })
+    && run(acct(0), pc()) === J({}) && run(acct(0), pc({ worker: { status: "ok", at: okAt } })) === J({}));
+  const trade = fs.readFileSync(path.join(__dirname, "..", "shell", "renderer", "trade.js"), "utf8"), pcss = fs.readFileSync(path.join(__dirname, "..", "shell", "renderer", "president.css"), "utf8");
+  const doneB = src.slice(src.indexOf("function presDoneBody("), src.indexOf("\n}\n", src.indexOf("function presDoneBody(")));
+  ok("PRES_EQ_WAIT_MS = trade.js TR_PRES_BOOT_MS", ctx.PRES_EQ_WAIT_MS !== null && new RegExp("const TR_PRES_BOOT_MS = " + ctx.PRES_EQ_WAIT_MS + ";").test(trade));
+  ok("完成頁權益格走 presEqView;等待時是 aria-hidden 的 .spin16 + .sr-only 念 cap.s.readRun(不帶券商名,不用 sp.posPending);aria-busy 與簽章帶這一態;與永豐共用 .pres-eq-spin",
+    /const eq = presEqView\(r, pc, Date\.now\(\)\);/.test(doneB) && /eq\.wait \? presEqWait\(\) : trEl\("div", "v mono", eq\.v !== undefined/.test(doneB)
+    && /function presEqWait\(\) \{ const v = trEl\("div", "v"\), b = trEl\("span", "spin16 pres-eq-spin"\); b\.setAttribute\("aria-hidden", "true"\); v\.append\(b, trEl\("span", "sr-only", t\("cap\.s\.readRun"\)\)\); return v; \}/.test(src)
+    && !/sp\.posPending/.test(src) && /presShown\(\) \|\| eqWait \|\|/.test(src) && /presReport\(\)\.account, eqWait\]\);/.test(src)
+    && /\.pres-big \.pres-eq-spin \{ width: 20px; height: 20px; color: var\(--ink-3\); vertical-align: middle; \}/.test(pcss)); }
 // 稽核 integ-0118 B-1:設定 › 帳戶 的「開通中＋繼續」看 worker.ok_at(開通過又停掉的不算開通中),同 trade.js trPresWip
 ok("presWip:worker ok 過(ok_at)就不是開通中", /function presWip\(r\) \{[^\n]*c\.worker\.status === "ok" \|\| c\.worker\.ok_at/.test(src));
 // 字串:president.js / trade.js 用到的 pres.* 兩語都有
@@ -162,21 +185,50 @@ const miss = [...used].filter((k) => !(k in sctx.S.zh) || !(k in sctx.S.en));
 ok(`用到的 pres.* ${used.size} 個,中英都有`, used.size > 100 && miss.length === 0, miss);
 const zhHalf = [...used].filter((k) => k in sctx.S.zh && /[,;?!]|(?<!\d):(?!\d)/.test(sctx.S.zh[k]));
 ok("中文字串用全形標點", zhHalf.length === 0, zhHalf);
+// 0.1.23(Wei 10-13 乾淨機模擬裁定):找不到憑證先問「申請新憑證／已經有憑證」,兩顆並列同一頁、選了才展開;已經有 = 在申請的那台匯出 .pfx → 這台選檔 → 直接帳密頁,
+// 不叫他在這台登入憑證e總管(換電腦登入回 54101)
+{ const prep = src.slice(src.indexOf("function presPrepBody("), src.indexOf("function presFormBody(")), have = prep.slice(prep.indexOf("} else {"));
+  ok("d-prep-none:兩顆並列(aria-pressed)、沒選不展開;申請新憑證 = 原本兩步(key 不動);已經有憑證 = 匯出兩步 + 路徑,那一條沒有憑證e總管",
+    /\[\["new", "pres\.none\.new"\], \["have", "pres\.none\.have"\]\]\.forEach/.test(prep) && /b\.setAttribute\("aria-pressed", PRES\.choice === c \? "true" : "false"\)/.test(prep) && /if \(!PRES\.choice\) return f;/.test(prep)
+    && /li\("pres\.none\.s1", sub\("pres\.none\.s1sub", "tel", PRES_HOTLINE\)\); li\("pres\.none\.s2", sub\("pres\.none\.s2sub"\)\);/.test(prep)
+    && /li\("pres\.none\.h1", null\); li\("pres\.none\.h2", sub\("pres\.none\.h2sub", "path", presPfxPath\(\)\)\);/.test(have) && !/tcem|Tcem/i.test(have.replace(/\/\/.*$/gm, "")));
+  // 設計稽核 0.1.23:.sub 維持 sans,只有 {path}／{tel} 那段包 .pres-mono;.pres-seg 補 44 熱區(0.1.28 起走共用 segment 配方,格 28＋軌 = 32 同 .btn-out)與 aria-label;連接框上緣固定只往下長
+  const pcss = fs.readFileSync(path.join(__dirname, "..", "shell", "renderer", "president.css"), "utf8");
+  ok("mono 只包路徑與電話(.sub 本身不掛 .pres-mono);.pres-seg 熱區＋aria-label;.scrim:has(.cx-modal) 不置中",
+    !/"sub" \+ \(mono/.test(prep) && /t\(k, \{ \[name\]: "\\u0000" \}\)\.split\("\\u0000"\)/.test(prep) && /trEl\("span", "pres-mono", val\)/.test(prep)
+    && /seg\.setAttribute\("aria-label", t\("pres\.none\.lead"\)\)/.test(prep)
+    && /\.pres-seg button \{ height: 28px;/.test(pcss) && /:is\([^)]*\.pres-seg[^)]*\) > button::before \{[^}]*top: min\(0px, calc\(\(100% - 44px\) \/ 2\)\)/.test(fs.readFileSync(path.join(__dirname, "..", "shell", "renderer", "app.css"), "utf8"))
+    && /\.scrim:has\(\.cx-modal\) \{ align-items: flex-start; padding-top: max\(var\(--space-48\), 12vh\); \}/.test(fs.readFileSync(path.join(__dirname, "..", "shell", "renderer", "app.css"), "utf8")));
+  ok("主鈕跟著選的路(new → 開啟憑證e總管、have → 選擇憑證檔案、沒選沒有主鈕);presPick 在 prep 選到檔直接進 form、停輪詢;選到不是 .pfx 畫在清單下",
+    /view === "d-prep-none" \? \(PRES\.choice === "new" \? t\("pres\.tcem\.open"\) : PRES\.choice === "have" \? t\("pres\.none\.pick"\) : null\)/.test(src)
+    && /if \(v === "d-prep-none"\) return PRES\.choice === "have" \? presPick\(\) : PRES\.choice === "new" \? presOpenTcem\("go"\) : undefined;/.test(src)
+    && /if \(PRES\.phase === "prep"\) \{ PRES\.waitTcem = false; PRES\.phase = "form"; presWatch\(false\); \}/.test(src)
+    && /PRES\.msg\.code === "PFX_INVALID"\) f\.appendChild\(capErr\(t\("pres\.none\.badFile"\)\)\)/.test(have) && /PRES\.tcemMsg, PRES\.choice,/.test(src));
+  ok("埋點:按「已經有憑證」記 pres_have_cert(每開一次框一次);帳密頁:選檔過來的講「已選好憑證檔」、存過帳密(改帳號回來)不講",
+    /have: "pres_have_cert"/.test(src) && /if \(c === "have"\) presTrack\("have"\);/.test(src)
+    && /PRES\.source === "picked" \? \(PRES\.info && PRES\.info\.saved \? null : t\("pres\.form\.picked"\)\)/.test(src));
+  ok("字串:兩顆鈕與主鈕逐字;匯出那兩步不叫人登入;路徑不進 .po(zh 表不准半形冒號)、三個角括號字照語言;選錯檔那句不叫人按「選別的檔案」",
+    sctx.S.zh["pres.none.new"] === "申請新憑證" && sctx.S.zh["pres.none.have"] === "已經有憑證" && sctx.S.zh["pres.none.pick"] === "選擇憑證檔案" && sctx.S.zh["pres.none.lead"] === "這台電腦還沒有統一憑證。"
+    && /憑證匯出（備份）/.test(sctx.S.zh["pres.none.h1"]) && !/登入|log in/i.test(sctx.S.zh["pres.none.h1"] + sctx.S.zh["pres.none.h2"] + sctx.S.en["pres.none.h1"] + sctx.S.en["pres.none.h2"])
+    && !/C:/.test(sctx.S.zh["pres.none.h2sub"] + sctx.S.en["pres.none.h2sub"]) && /\{path\}/.test(sctx.S.zh["pres.none.h2sub"]) && src.indexOf('"C:\\\\Users\\\\<" + t("pres.none.pName") + ">\\\\PSCCA\\\\PSC_<" + t("pres.none.pId") + ">_<" + t("pres.none.pExp") + ">.pfx"') >= 0
+    && !/選別的檔案/.test(sctx.S.zh["pres.none.badFile"]) && sctx.S.zh["tr.presBooting"] === "下單程式啟動中…" && /starting/i.test(sctx.S.en["tr.presBooting"])); }
 // Wei 10-07:不講「算／不算登入次數」「連錯三次」——用戶不需要數
 const presKeys = Object.keys(sctx.S.zh).filter((k) => k.indexOf("pres.") === 0);
 const countZh = presKeys.filter((k) => /次數|三次|登入次/.test(sctx.S.zh[k])), countEn = presKeys.filter((k) => /attempt|three wrong|count as/i.test(sctx.S.en[k] || ""));
 ok("pres.* 兩語都沒有登入次數那類句子", countZh.length === 0 && countEn.length === 0, countZh.concat(countEn));
 ok("「這一步沒有開始。再試一次。」", sctx.S.zh["pres.err.generic"] === "這一步沒有開始。再試一次。");
 // 完成頁(設計師裁定,Wei 嫌字多):兩句說明逐字;夜盤 / 電腦不睡 / 同月份那幾句搬去啟動框(check_shell_start_box.js),完成頁不再有
-ok("完成頁兩句說明逐字;沒有夜盤、不睡、同月份;完成頁只有 n1 / n2 兩句", sctx.S.zh["pres.done.n1"] === "結束 Blave 或關機就不再下單；部位留在統一，不會自動平倉。" && sctx.S.zh["pres.done.n2"] === "Blave 只管自己下的單，不碰你手動下的。"
-  && sctx.S.en["pres.done.n1"] === "Quit Blave or shut down and orders stop; positions stay at President and aren’t closed." && sctx.S.en["pres.done.n2"] === "Blave manages only its own orders and never touches trades you place by hand."
+ok("n1／n2 逐字;沒有夜盤、不睡、同月份;完成頁只剩 n1,n2 搬到第一次真錢框最後一行", sctx.S.zh["pres.done.n1"] === "結束 Blave 或關機就不再下單。部位留在統一，不會自動平倉。" && sctx.S.zh["pres.done.n2"] === "Blave 只管自己下的部位，不動你在統一 app 手動下的單。"
+  && sctx.S.en["pres.done.n1"] === "Quit Blave or shut down and orders stop; positions stay at President and aren’t closed." && sctx.S.en["pres.done.n2"] === "Blave manages only its own positions, not trades you place in the President app."
   && Object.keys(sctx.S.zh).filter((k) => k.indexOf("pres.done.") === 0).every((k) => !/夜盤|不睡|月份|night|awake|month/i.test(sctx.S.zh[k] + sctx.S.en[k]))
-  && /\["pres\.done\.n1", "pres\.done\.n2"\]\.forEach/.test(src) && !/pres\.done\.n3/.test(src));
+  && /note\.appendChild\(presP\("", t\("pres\.done\.n1"\)\)\);/.test(src) && !/pres\.done\.n3/.test(src)
+  // 備案 B(post-connect-flow 第 2 列):n2 從完成頁搬到第一次真錢確認框的最後一行
+  && /lines\.push\(t\("pres\.first\.margin"\)\);\n  lines\.push\(t\("pres\.done\.n2"\)\);/.test(src) && !/\["pres\.done\.n1", "pres\.done\.n2"\]/.test(src));
 ok("stopNote 沒有數字", !/\d/.test(sctx.S.zh["pres.err.stopNote"]) && !/\d/.test(sctx.S.en["pres.err.stopNote"]));
 // 設計稽核 desktop-10-08(電腦版統一畫面)#2 / #8 / #10
 ok("#2 第一次真錢框:權益數「12,147,198 TWD」(trTwd 整數 + 幣別後綴),不用 NT$;保證金那句不再講「統一沒有給用戶的模擬環境」",
-  !/"NT\$/.test(src) && /t\("pres\.first\.equity", \{ v: trTwd\(a\.equity\) \+ " " \+ TR_TXF_CCY \}\)/.test(src) && /trEl\("div", "v mono", typeof a\.equity === "number" \? trTwd\(a\.equity\) \+ " " \+ TR_TXF_CCY : "—"\)/.test(src)
-  && sctx.S.zh["pres.first.margin"] === "每口保證金以統一公告為準；保證金不足時統一會拒單。這幾口是真錢。" && !/模擬環境|simulated/i.test(sctx.S.zh["pres.first.margin"] + sctx.S.en["pres.first.margin"]));
+  !/"NT\$/.test(src) && /t\("pres\.first\.equity", \{ v: trTwd\(a\.equity\) \+ " " \+ TR_TXF_CCY \}\)/.test(src) && /trEl\("div", "v mono", eq\.v !== undefined \? trTwd\(eq\.v\) \+ " " \+ TR_TXF_CCY : "—"\)/.test(src)
+  && sctx.S.zh["pres.first.margin"] === "每口保證金以統一公告為準，保證金不足時統一會拒單。這幾口是真錢。" && !/模擬環境|simulated/i.test(sctx.S.zh["pres.first.margin"] + sctx.S.en["pres.first.margin"]));
 { const body = src.slice(src.indexOf("function presProbeBody("), src.indexOf("function presTestHostBody("));
   ok("#8 失敗畫面的輔助句照類別:PASSWORD / UNKNOWN → 被鎖找營業員;TIMEOUT → 恢復後再試;憑證 / 維護 / 沒帳密 → 沒有輔助句",
     /const hintKey = view === "d-PASSWORD" \|\| view === "d-UNKNOWN" \? "pres\.err\.stopNote" : view === "d-TIMEOUT" \? "pres\.err\.retryNote" : null;/.test(body)
@@ -186,12 +238,12 @@ ok("#2 第一次真錢框:權益數「12,147,198 TWD」(trTwd 整數 + 幣別後
 { const cap = fs.readFileSync(path.join(__dirname, "..", "shell", "renderer", "capital.js"), "utf8"), css = fs.readFileSync(path.join(__dirname, "..", "shell", "renderer", "capital.css"), "utf8");
   ok("#10 憑證列右側「到期 2027/04/29」:漢字 sans、日期 .mono(同資產分頁「更新 + 時間」);capRow 收節點;CSS 有 .cap-r .mono", /certDone = exp \? trEl\("span", "", t\("pres\.s\.certExp"\) \+ " "\) : "";\n\s*if \(exp\) certDone\.appendChild\(trEl\("span", "mono", exp\)\);/.test(src)
     && sctx.S.zh["pres.s.certExp"] === "到期" && sctx.S.en["pres.s.certExp"] === "Expires" && !/\{date\}/.test(sctx.S.zh["pres.s.certExp"])
-    && /if \(right && typeof right === "object"\) r\.appendChild\(right\); else r\.textContent = right \|\| "";/.test(cap) && /\.cap-r \.mono \{ font-family: "Roboto Mono"/.test(css)); }
+    && /if \(right && typeof right === "object"\) r\.appendChild\(right\); else r\.textContent = right \|\| "";/.test(cap) && /\.cap-r \.mono \{ font-family: var\(--font-mono\)/.test(css)); }
 // 0.1.18 設計師裁定 A:自動下單頁的統一在倉橫幅整塊拿掉(元素 / 畫法 / CSS / 兩個 key),口數改接在 trade.js 狀態句尾(tr.presAwake,check_shell_trade.js 驗句子)
 { const html = fs.readFileSync(path.join(__dirname, "..", "shell", "renderer", "index.html"), "utf8"), css = fs.readFileSync(path.join(__dirname, "..", "shell", "renderer", "president.css"), "utf8");
   const tr = fs.readFileSync(path.join(__dirname, "..", "shell", "renderer", "trade.js"), "utf8");
   ok("A 橫幅退場:#pres-banner 元素不存在、presBannerPaint 不存在(定義與呼叫點)、.pres-banner CSS 不存在、pres.held.lead / sub 兩語都沒有;presHeldLots 留著給 trade.js 用",
     !/id="pres-banner"|pres-banners/.test(html) && !/presBannerPaint/.test(src + tr) && !/\.pres-banner/.test(css)
     && ["pres.held.lead", "pres.held.sub"].every((k) => !(k in sctx.S.zh) && !(k in sctx.S.en)) && /^function presHeldLots\(report\)/m.test(src) && /presHeldLots\(r\)/.test(tr)
-    && sctx.S.zh["tr.presAwake"] === "統一有 {n} 口在倉，電腦保持清醒" && /stays awake/.test(sctx.S.en["tr.presAwake"])); }
+    && sctx.S.zh["tr.presAwake"] === "統一有 {n} 口在倉" && sctx.S.en["tr.presAwake"] === "{n} lot(s) open at President"); }
 console.log(red ? `\n${red} 紅` : "\n全綠"); process.exit(red ? 1 : 0);

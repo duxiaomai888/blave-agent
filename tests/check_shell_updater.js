@@ -1,7 +1,7 @@
 // shell/updater.js:永遠不自己重啟、下單執行中不安裝、沒有更新來源就整個關掉。
 // 跑法:node tests/check_shell_updater.js
-const fs = require("fs"), path = require("path"), { EventEmitter } = require("events");
-const { createUpdater, planRestart, shouldAskMove } = require("../shell/updater.js");
+const fs = require("fs"), os = require("os"), path = require("path"), { EventEmitter } = require("events");
+const { createUpdater, planRestart, movePlan, moveNeedsAuth, moveAuthReason } = require("../shell/updater.js");
 let red = 0; const t = (n, ok) => { console.log((ok ? "PASS  " : "FAIL  ") + n); if (!ok) red++; };
 const tick = () => new Promise((r) => setTimeout(r, 5));
 function fakeAU() { const au = new EventEmitter(); au.calls = []; au.setFeedURL = (o) => au.calls.push(["feed", o]); au.checkForUpdates = () => { au.calls.push(["check"]); return Promise.resolve(); }; au.quitAndInstall = (...a) => au.calls.push(["install", ...a]); return au; }
@@ -73,24 +73,60 @@ function fakeAU() { const au = new EventEmitter(); au.calls = []; au.setFeedURL 
       const want = phase !== "ready" && phase !== "blocked" ? "not_ready" : turn ? "busy" : asking ? "asking" : trading ? "confirm" : "install";
       const got = planRestart({ phase, turn, asking, trading }); if (got !== want) bad.push([phase, turn, asking, trading, got, want].join()); }
     t("planRestart 全矩陣 8×2×2×2:沒下載好 → not_ready;回合在跑 → busy;已有框 → asking;下單中 → confirm;其餘 → install", bad.length === 0); if (bad.length) console.log(bad.slice(0, 5)); }
-  // 0.1.10 §4:shouldAskMove 全矩陣,六個條件同時成立才問
+  // 0.1.10 §4:搬移那一問(movePlan)。自動、沒有回合與平倉時,跟舊的 shouldAskMove 八條件逐組相同(ask = 舊的 true)
   { let hits = 0, bad = 0;
-    for (const platform of ["darwin", "win32"]) for (const packaged of [true, false]) for (const inApps of [true, false]) for (const declined of [true, false]) for (const trading of [true, false]) for (const askedThisRun of [true, false]) {
-      const got = shouldAskMove({ platform, packaged, inApps, declined, trading, askedThisRun }), want = platform === "darwin" && packaged && !inApps && !declined && !trading && !askedThisRun;
-      if (got) hits++; if (got !== want) bad++; }
-    t("shouldAskMove 全矩陣 64 組:只有 darwin、打包版、不在 Applications、沒拒絕過、沒在下單、這次還沒問過,那一組回 true", bad === 0 && hits === 1); }
+    for (const platform of ["darwin", "win32"]) for (const packaged of [true, false]) for (const inApps of [true, false]) for (const declined of [true, false]) for (const trading of [true, false]) for (const askedThisRun of [true, false]) for (const installing of [true, false]) for (const needsAuth of [true, false]) {
+      const base = platform === "darwin" && packaged && !inApps && !declined && !trading && !askedThisRun;
+      const got = movePlan({ platform, packaged, inApps, declined, trading, askedThisRun, engine: installing, turn: false, needsAuth });
+      const want = base ? (installing ? "defer" : needsAuth ? "auth" : "ask") : "skip";
+      if (got === "ask") hits++; if (got !== want) bad++; }
+    t("movePlan 自動全矩陣 256 組:只有 darwin、打包版、不在 Applications、沒拒絕過、沒在下單、這次還沒問過、引擎沒在裝、搬移不必授權,那一組問;只差要授權 → 提示;引擎在裝 → 等裝完同一輪補問", bad === 0 && hits === 1); }
+  { const p = (o) => movePlan({ platform: "darwin", packaged: true, inApps: false, declined: false, askedThisRun: false, trading: false, closing: false, held: false, job: false, engine: false, turn: false, needsAuth: false, ...o });
+    const M = { manual: true };
+    t("不是 macOS 打包版、已在 Applications → 自動、manual 都 skip", [{}, M].every((x) => p({ ...x, platform: "win32" }) === "skip" && p({ ...x, packaged: false }) === "skip" && p({ ...x, inApps: true }) === "skip"));
+    t("按過「不要移」、這一輪問過 → 自動不問;只有用戶自己按才問(Wei 12-01)", p({ declined: true }) === "skip" && p({ askedThisRun: true }) === "skip" && p({ ...M, declined: true, askedThisRun: true }) === "ask");
+    t("下單中 → 自動 skip(不跳框);manual 講", p({ trading: true }) === "skip" && p({ ...M, trading: true }) === "trading");
+    t("全部平倉中 → 自動等(defer);manual 講;都不搬", p({ closing: true }) === "defer" && p({ ...M, closing: true }) === "closing");
+    t("統一／群益有部位 → 自動 skip、manual 講,不替用戶跳過「這幾口不會平倉」那一問", p({ held: true }) === "skip" && p({ ...M, held: true }) === "held");
+    t("回測這類長工作在跑 → 自動等(defer);manual 講", p({ job: true }) === "defer" && p({ ...M, job: true }) === "job");
+    t("引擎在裝、回合在跑 → 自動等;manual 分別講", p({ engine: true }) === "defer" && p({ turn: true }) === "defer" && p({ ...M, engine: true }) === "engine" && p({ ...M, turn: true }) === "turn");
+    t("要系統授權 → 只給提示", p({ needsAuth: true }) === "auth" && p({ ...M, needsAuth: true }) === "auth" && p({ needsAuth: true, engine: true }) === "defer");
+    t("真錢的關卡排在最前面:下單中 > 平倉中 > 部位 > 長工作 > 引擎 > 回合 > 授權", ["trading", "closing", "held", "job", "engine", "turn"].every((k, n, a) => p({ ...M, needsAuth: true, ...Object.fromEntries(a.slice(n).map((x) => [x, true])) }) === k));
+    t("任何一道關卡成立都不會是 ask(manual 與自動)", ["trading", "closing", "held", "job", "engine", "turn", "needsAuth"].every((k) => p({ [k]: true }) !== "ask" && p({ ...M, [k]: true }) !== "ask")); }
+  // moveNeedsAuth:照 Electron 的 needAuthorization,用真的目錄權限驗(root 什麼都寫得進去,那時跳過權限那幾案)
+  { const apps = fs.mkdtempSync(path.join(os.tmpdir(), "blave-apps-")), exe = "/Volumes/Blave/Blave.app/Contents/MacOS/Blave", dst = path.join(apps, "Blave.app");
+    const root = typeof process.getuid === "function" && process.getuid() === 0;
+    t("moveNeedsAuth:目的資料夾可寫、裡面沒有同名 app → 不必授權", moveNeedsAuth(exe, apps) === false);
+    fs.mkdirSync(path.join(apps, "Other.app")); fs.chmodSync(path.join(apps, "Other.app"), 0o555);
+    t("moveNeedsAuth:別的名字的 app 不可寫不算(只看同名 bundle)", moveNeedsAuth(exe, apps) === false);
+    fs.mkdirSync(dst);
+    t("moveNeedsAuth:已有同名 app、可寫 → 不必授權", moveNeedsAuth(exe, apps) === false);
+    fs.chmodSync(dst, 0o555);
+    t("moveNeedsAuth:已有同名 app、不可寫 → 要授權", root || moveNeedsAuth(exe, apps) === true);
+    t("moveAuthReason:已有同名 app、不可寫 → \"exists\"(提示改開那一份)", root || moveAuthReason(exe, apps) === "exists");
+    fs.chmodSync(apps, 0o555);
+    t("moveAuthReason:資料夾也不可寫時仍回 \"exists\"(已裝過的人該去開那份,不是再拖一次)", root || moveAuthReason(exe, apps) === "exists");
+    fs.chmodSync(apps, 0o755);
+    t("moveNeedsAuth:bundle 改過名就看改過的那個名字(Electron 用 bundlePath 的最後一段)", moveNeedsAuth("/x/Blave 2.app/Contents/MacOS/Blave", apps) === false);
+    fs.chmodSync(dst, 0o755); fs.chmodSync(apps, 0o555);
+    t("moveNeedsAuth:目的資料夾不可寫 → 要授權", root || moveNeedsAuth(exe, apps) === true);
+    t("moveAuthReason:目的資料夾不可寫、同名 app 可寫 → \"apps\"(提示拖進去)", root || moveAuthReason(exe, apps) === "apps");
+    fs.chmodSync(apps, 0o755);
+    t("moveNeedsAuth:目的資料夾不存在、路徑不是字串 → 當成要授權(判不出來不冒險)", moveNeedsAuth(exe, path.join(apps, "nope")) === true && moveNeedsAuth(undefined, apps) === true);
+    t("moveAuthReason:不必授權回 null、判不出來回 \"apps\"", moveAuthReason(exe, apps) === null && moveAuthReason(undefined, apps) === "apps");
+    fs.chmodSync(path.join(apps, "Other.app"), 0o755); fs.rmSync(apps, { recursive: true, force: true }); }
 
   const src = fs.readFileSync(path.join(__dirname, "..", "shell", "updater.js"), "utf8");
   t("整個檔只有 install() 一處會叫 quitAndInstall(永遠不自己重啟)", (src.match(/quitAndInstall\(/g) || []).length === 1);
   const mainSrc = fs.readFileSync(path.join(__dirname, "..", "shell", "main.js"), "utf8");
   t("main.js:原生 Squirrel 那顆只在 darwin 注入(win32 是 null)", /nativeUpdater: feedUrl && process\.platform === "darwin" \? require\("electron"\)\.autoUpdater : null/.test(fs.readFileSync(path.join(__dirname, "..", "shell", "main.js"), "utf8")));
-  t("main.js:isTrading 走保守判定 tradeMaybeLive;開發版沒有更新來源;安裝 IPC 只收自家頁面", /isTrading: \(\) => !!tradeMaybeLive\(\)/.test(mainSrc) && /const feedUrl = app\.isPackaged \?/.test(mainSrc) && /"update-install", \(e\) => \(!fromOurPage\(e\) \? \{ ok: false, error: "NOT_ALLOWED" \} : restartToUpdate\(\)\)\);/.test(mainSrc));
+  t("main.js:isTrading 走保守判定 tradeMaybeLive;開發版沒有更新來源;安裝 IPC 只收自家頁面", /isTrading: \(\) => !!tradeMaybeLive\(\)/.test(mainSrc) && /const feedUrl = app\.isPackaged \?/.test(mainSrc) && /"update-install", \(e, opts\) => \(!fromOurPage\(e\) \? \{ ok: false, error: "NOT_ALLOWED" \} : restartToUpdate\(\{ confirmed: !!\(opts && opts\.confirmed === true\) \}\)\)\);/.test(mainSrc));
   t("tmLabels 預設物件就有回合中結束那兩句(畫面還沒交字前按結束也不會是空的)", (() => { const i = mainSrc.indexOf("let tmLabels = {"), j = mainSrc.indexOf("};", i); const d = mainSrc.slice(i, j);
     return /quitTurnTitle: "/.test(d) && /quitTurnBody: "/.test(d); })() && !/tmLabels\.quitTurnTitle \|\|/.test(mainSrc));
   t("關視窗:本機 agent 回合在跑時也只藏起來(同下單中);「背景照常下單」那則只在真的在下單時講",
-    /const trading = tradeMaybeLive\(\), turn = !!\(activeTurn \|\| turnStarting\);\s*if \(quitting \|\| quitConfirmed \|\| \(!trading && !turn\)\) return;\s*e\.preventDefault\(\); win\.hide\(\);/.test(mainSrc) && /if \(trading && !hiddenSaid/.test(mainSrc));
-  t("回合收尾時視窗可能已關:送 turn-end 前先看 isDestroyed", /if \(!win\.isDestroyed\(\)\) win\.webContents\.send\("turn-end"/.test(mainSrc));
-  t("結束 Blave:本機 agent 回合還在跑時先問一次(同自動下單那一道),確認過才結束", /if \(!quitting && !quitConfirmed && \(activeTurn \|\| turnStarting\)\) \{\s*e\.preventDefault\(\);/.test(mainSrc) && /message: tmLabels\.quitTurnTitle/.test(mainSrc));
+    /const trading = tradeMaybeLive\(\), turn = anyTurn\(\), phone = [^\n]*;\s*if \(quitting \|\| quitConfirmed \|\| restarting === "installing" \|\| \(!trading && !turn && !phone\)\) \{[\s\S]{0,600}?\n      return;\n    \}\n    e\.preventDefault\(\); win\.hide\(\);/.test(mainSrc) && /if \(trading && !hiddenSaid/.test(mainSrc));
+  t("回合收尾時視窗可能已關:回合事件(含 turn-end)只送還沒銷毀的主視窗、送失敗不拋", /function turnWin\(\) \{ return BrowserWindow\.getAllWindows\(\)\.find\(\(w\) => !w\.isDestroyed\(\) && isOurPageUrl/.test(mainSrc) && /try \{ w\.webContents\.send\(ch, \{ \.\.\.\(payload \|\| \{\}\), sid \}\); return true; \} catch/.test(mainSrc) && /sendTurn\(rec\.sid, "turn-end", end\);/.test(mainSrc));
+  t("結束 Blave:本機 agent 回合還在跑時先問一次(同自動下單那一道),確認過才結束", /if \(!quitting && !quitConfirmed && anyTurnOrQueued\(\)\) \{\s*e\.preventDefault\(\);/.test(mainSrc) && /message: nLive < 1 && turnQueue\.length && tmLabels\.quitQueuedTitle \? tmLabels\.quitQueuedTitle : tmLabels\.quitTurnTitle/.test(mainSrc));
   const cfg = fs.readFileSync(path.join(__dirname, "..", "shell", "electron-builder.config.js"), "utf8");
   t("打包:updater.js 在 files、release 沒設更新來源會 throw、來源必須 https、有來源才出 zip", /"updater\.js"/.test(cfg) && /release 要設 BLAVE_UPDATE_URL/.test(cfg) && /\^https:/.test(cfg) && /target: "zip"/.test(cfg));
   t("release 指令不再把目標寫死成 dmg(不然 zip 不會出)", !/--mac dmg --publish never/.test(fs.readFileSync(path.join(__dirname, "..", "shell", "package.json"), "utf8").split('"release"')[1]));
@@ -107,7 +143,7 @@ function fakeAU() { const au = new EventEmitter(); au.calls = []; au.setFeedURL 
   t("常駐程式的 env 帶 PY_ENV(不把 __pycache__ 寫進 .app)", /BLAVE_AGENT_STATE: path\.join\(BASE, "state"\),\s*\.\.\.PY_ENV/.test(mainSrc));
   t("防回滾:Squirrel 層比版號", /ElectronSquirrelPreventDowngrades: true/.test(cfg));
   t("package.json 版號是嚴格 A.B.C(Squirrel 防降版要求)", /^[0-9]+\.[0-9]+\.[0-9]+$/.test(require("../shell/package.json").version));
-  t("選單列:新版在等的時候選單多一行(圖示旁不加小點、0.1.10 起可按),而且會觸發重畫(進 trayKey)", /m\.update \? \[\{ label: m\.update\.restarting \? tmLabels\.restarting : tmLabels\.updateReady \+ \(m\.update\.ask && !m\.update\.busy \? "…" : ""\), enabled: !m\.update\.busy, click: /.test(mainSrc) && !/\.setTitle\(/.test(mainSrc) && !/cloudUpdateWaiting/.test(mainSrc) && /update: updateWaiting\(\) \|\| restarting \? \{ ask: !!maybe, busy: !!\(activeTurn \|\| turnStarting \|\| restarting\), restarting: !!restarting \} : null/.test(mainSrc) && /const key = JSON\.stringify\(\[show, m, [^\n]*m\.update \? tmLabels\.updateReady : "", m\.update && m\.update\.restarting \? tmLabels\.restarting : ""\]\);/.test(mainSrc));
+  t("選單列:新版在等的時候選單多一行(圖示旁不加小點、0.1.10 起可按),而且會觸發重畫(進 trayKey)", /m\.update \? \[\{ label: m\.update\.restarting \? tmLabels\.restarting : tmLabels\.updateReady \+ \(m\.update\.ask && !m\.update\.busy \? "…" : ""\), enabled: !m\.update\.busy, click: /.test(mainSrc) && !/\.setTitle\(/.test(mainSrc) && !/cloudUpdateWaiting/.test(mainSrc) && /update: updateWaiting\(\) \|\| restarting \? \{ ask: !!maybe, busy: !!\(anyTurn\(\) \|\| restarting\), restarting: !!restarting \} : null/.test(mainSrc) && /const key = JSON\.stringify\(\[show, m, [^\n]*m\.update \? tmLabels\.updateReady : "", m\.update && m\.update\.restarting \? tmLabels\.restarting : ""\]\);/.test(mainSrc));
   // 覆寫前備份被改過的官方檔:把 main.js 那一段切出來,對臨時目錄真的跑一次
   // 0.1.11 Windows 真機:0.1.6 → 0.1.10 說「你改過的 38 個」,其實一個都沒改——比的是新隨包,不是舊官方版
   {

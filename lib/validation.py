@@ -15,6 +15,16 @@ import tempfile
 import numpy as np
 import pandas as pd
 try:
+    from lib.winreplace import atomic_replace
+except ImportError:  # half-updated workspace (lib/winreplace.py not landed): plain replace
+    atomic_replace = os.replace
+try:
+    from lib.winreplace import load_json
+except ImportError:  # half-updated workspace (lib/winreplace.py without load_json): no read retry
+    def load_json(path, **open_kw):
+        with open(path, **open_kw) as f:
+            return json.load(f)
+try:
     from lib.progress import Progress
 except ImportError:  # half-updated workspace (lib/progress.py not copied yet) — fail open, no progress lines
     class Progress:
@@ -28,7 +38,7 @@ def mcpt(
     close,
     position,
     n=2000,
-    fee=0.0005,
+    fee=None,
     target_vol=0.30,
     max_lev=2.0,
     vol_window=720,
@@ -59,7 +69,7 @@ def mcpt(
     close            : 1D array of close prices
     position         : 1D array of position fractions (0.0=flat, 1.0=full long)
     n                : number of permutations (default 2000)
-    fee              : one-way fee rate (default 0.0005)
+    fee              : one-way fee rate — required: fee=lib.costs.fee_of(s)
     target_vol       : vol-targeting annualized target vol (default 0.30)
     max_lev          : vol-targeting cap (default 2.0)
     vol_window       : rolling window for realized vol (default 720 bars)
@@ -80,6 +90,9 @@ def mcpt(
     p_value : float  — fraction of permuted Sharpes >= actual
     dist    : array  — full permuted Sharpe distribution (length n)
     """
+    if fee is None:
+        raise ValueError("fee is required: pass fee=lib.costs.fee_of(s) — the strategy's FEE, "
+                         "else its market default (references/trading-costs.md)")
     close    = np.asarray(close, dtype=float)
     position = np.asarray(position, dtype=float)
 
@@ -95,21 +108,69 @@ def mcpt(
     sized    = position * vol_scalar
     fee_cost = np.abs(np.diff(sized, prepend=0)) * fee
 
-    def _sharpe(ret):
-        sr = sized * ret - fee_cost
-        r  = sr[~np.isnan(sr)]
-        return (r.mean() / r.std()) * np.sqrt(periods_per_year) if r.std() > 0 else np.nan
-
-    actual  = _sharpe(fwd_ret)
     permute = np.random.permutation if rng is None else rng.permutation
-    dist    = np.empty(n)
     # stdout ETA lines only past the runner's 30 s automatic-MCPT budget (manual big n)
     progress = Progress('mcpt', n, 'permutations', min_seconds=30)
-    for k in range(n):
-        dist[k] = _sharpe(permute(fwd_ret))
-        progress.tick()
+    # Permuting moves a NaN to another bar and changes which bars count, so the sums the
+    # fast path precomputes would be wrong: any non-finite input takes the plain loop.
+    if np.isfinite(sized).all() and np.isfinite(fwd_ret).all():
+        actual, dist = _mcpt_dot(sized, fee_cost, fwd_ret, n, permute, periods_per_year, progress)
+    else:
+        actual, dist = _mcpt_loop(sized, fee_cost, fwd_ret, n, permute, periods_per_year, progress)
     p_value = float((dist >= actual).mean())
     return actual, p_value, dist
+
+
+def _perm_sharpe(sized, fee_cost, ret, periods_per_year):
+    sr = sized * ret - fee_cost
+    r  = sr[~np.isnan(sr)]
+    return (r.mean() / r.std()) * np.sqrt(periods_per_year) if r.std() > 0 else np.nan
+
+
+def _mcpt_loop(sized, fee_cost, fwd_ret, n, permute, periods_per_year, progress):
+    actual = _perm_sharpe(sized, fee_cost, fwd_ret, periods_per_year)
+    dist   = np.empty(n)
+    for k in range(n):
+        dist[k] = _perm_sharpe(sized, fee_cost, permute(fwd_ret), periods_per_year)
+        progress.tick()
+    return actual, dist
+
+
+# A fast-path Sharpe within this relative distance of `actual` is recomputed with
+# _perm_sharpe on the same permutation: the p-value is a hard >= cut that must not move,
+# and this keeps it pinned even if a numpy build ever rounds the two paths differently.
+_DOT_TIE_TOL = 1e-9
+
+
+def _mcpt_dot(sized, fee_cost, fwd_ret, n, permute, periods_per_year, progress):
+    """Same Sharpes as _mcpt_loop for all-finite inputs: the same ufunc steps numpy's
+    mean()/std() take, into one reused buffer, without the NaN mask, its copy and the
+    second std(). Same permute() calls in the same order, so the RNG stream — and the
+    p-value — is unchanged.
+
+    No matmul / dot here on purpose: OpenBLAS multi-threads a long 1-D dot, and on a
+    2-vCPU box those threads fight this Python loop for the cores (MCPT slower than the
+    plain loop, +30-40% CPU). Plain ufuncs and pairwise sums stay on this thread."""
+    N      = len(fwd_ret)
+    ann    = np.sqrt(periods_per_year)
+    actual = _perm_sharpe(sized, fee_cost, fwd_ret, periods_per_year)
+    tie    = _DOT_TIE_TOL * max(1.0, abs(actual)) if np.isfinite(actual) else -1.0
+    x      = np.empty(N)
+    dist   = np.empty(n)
+    for k in range(n):
+        r = permute(fwd_ret)
+        np.multiply(sized, r, out=x)
+        np.subtract(x, fee_cost, out=x)
+        mean = x.sum() / N
+        np.subtract(x, mean, out=x)
+        np.multiply(x, x, out=x)
+        std  = np.sqrt(x.sum() / N)
+        sh   = (mean / std) * ann if std > 0 else np.nan
+        if not np.isfinite(sh) or abs(sh - actual) <= tie:
+            sh = _perm_sharpe(sized, fee_cost, r, periods_per_year)
+        dist[k] = sh
+        progress.tick()
+    return actual, dist
 
 
 # Keys mcpt_stats_fields writes into stats.json — the api ingests them and the web shows
@@ -265,15 +326,14 @@ def write_mcpt_to_stats(strategy_name, p_value, n, dist=None, actual=None):
             raise ValueError(f"write_mcpt_to_stats: n={n} but len(dist)={fields[MCPT_N_KEY]}")
     else:
         fields = {MCPT_P_KEY: round(p_value, 4), MCPT_N_KEY: n}
-    with open(path, encoding='utf-8') as f:
-        stats = json.load(f)
+    stats = load_json(path, encoding='utf-8')
     stats.pop(MCPT_DIST_KEY, None)  # never leave a Distribution that belongs to another run
     stats.update(fields)
     tmp = path + '.tmp'
     try:
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(stats, f, indent=2)
-        os.replace(tmp, path)
+        atomic_replace(tmp, path)
     except Exception:
         try:
             os.remove(tmp)

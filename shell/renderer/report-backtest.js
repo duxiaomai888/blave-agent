@@ -30,7 +30,13 @@
     const dates = Array.isArray(stats && stats.daily_dates) ? stats.daily_dates : [];
     const rets = Array.isArray(stats && stats.daily_returns) ? stats.daily_returns : [];
     const n = Math.min(dates.length, rets.length);
-    const out = { dates: [], equity: [], drawdown: [] };
+    const out = { dates: [], equity: [], drawdown: [], band: null, bh: null };
+    // 帶與買進持有基準線跟權益走同一組索引:跳過的日期它們也跳過,第 i 點才會是同一天
+    const raw = readBand(stats);
+    const band = raw ? { p5: [], p50: [], p95: [] } : null;
+    const rawBh = readBh(stats);
+    const bh = rawBh ? [] : null;
+    out.bhSym = rawBh ? bhSym(stats) : null;
     let cum = 1;
     let peak = 1;
     for (let i = 0; i < n; i++) {
@@ -40,7 +46,11 @@
       out.dates.push(dates[i]);
       out.equity.push(100 * cum);
       out.drawdown.push(100 * (cum / peak - 1));
+      if (band) { band.p5.push(raw.p5[i]); band.p50.push(raw.p50[i]); band.p95.push(raw.p95[i]); }
+      if (bh) bh.push(rawBh[i]);
     }
+    out.band = band;
+    out.bh = bh;
     return out;
   }
 
@@ -116,19 +126,22 @@
   }
 
   /* 年化報酬:Type C 的 stats 自帶 `Ann. Return [%]` 就用它;Type A 沒有,
-   * 由總報酬與回測天數推——(1 + 總報酬)^(365/天數) − 1。天數先取 start/end 的差,
-   * 算不出來退回 daily_dates 的筆數。總報酬 ≤ −100% 時底數不為正,回 null。 */
+   * 由總報酬與回測天數推——(1 + 總報酬)^(365.25/天數) − 1,同 lib compute_stats(成交測試「現行」那列)。
+   * 起點取 daily_dates 第一天(資料真正開始那天):Type A 的 start 是設定的 START,標的晚上市時早於第一根 K,
+   * 拿它算會把沒資料的日子也攤進去、年化偏低(QA 0158 P2-2)。沒有 daily_dates 才用 start;
+   * 算不出天數退回 daily_dates 的筆數。總報酬 ≤ −100% 時底數不為正,回 null。 */
   function annualReturn(stats) {
     const given = stats["Ann. Return [%]"];
     if (isNum(given)) return given;
     const tr = stats["Total Return [%]"];
     if (!isNum(tr)) return null;
-    const s = parseDay(stats.start), e = parseDay(stats.end);
+    const d0 = Array.isArray(stats.daily_dates) && stats.daily_dates.length ? parseDay(stats.daily_dates[0]) : null;
+    const s = d0 !== null ? d0 : parseDay(stats.start), e = parseDay(stats.end);
     let days = s !== null && e !== null ? Math.round((e - s) / 86400000) : null;
     if (!(days > 0)) days = Array.isArray(stats.daily_dates) ? stats.daily_dates.length : 0;
     const base = 1 + tr / 100;
     if (!(days > 0) || !(base > 0)) return null;
-    const ann = (Math.pow(base, 365 / days) - 1) * 100;
+    const ann = (Math.pow(base, 365.25 / days) - 1) * 100;
     return isFinite(ann) ? ann : null;
   }
 
@@ -162,6 +175,46 @@
     return { edges: edges, counts: counts, actual: d.actual };
   }
 
+  /* Type C 的隨機投組範圍帶:五條都要是跟 daily_dates 等長的正數陣列,任一條不合整組不要——
+   * 半套的帶會畫出一段斷掉的灰。值是權益倍數(1.0 起),×100 對齊 buildSeries 的 100 起算。
+   * 回傳的仍以 daily_dates 為索引;對到圖上的哪一天由 buildSeries 決定。 */
+  const BAND_KEYS = ["p5", "p25", "p50", "p75", "p95"];
+  function readBand(stats) {
+    if (hasBh(stats)) return null; // 台股／加密／美股 Type C 改比買進持有,有這個鍵就不讀隨機帶
+    const b = stats && stats.benchmark_band;
+    const dates = stats && stats.daily_dates;
+    if (!b || typeof b !== "object" || !Array.isArray(dates)) return null;
+    const out = {};
+    for (let k = 0; k < BAND_KEYS.length; k++) {
+      const a = b[BAND_KEYS[k]];
+      if (!Array.isArray(a) || a.length !== dates.length) return null;
+      for (let i = 0; i < a.length; i++) if (!isNum(a[i]) || a[i] <= 0) return null;
+      out[BAND_KEYS[k]] = a.map(function (v) { return v * 100; });
+    }
+    return out;
+  }
+
+  /* 台股／加密／美股 Type C 的基準是單一標的買進持有(0050、BTCUSDT、SPY):只看鍵在不在——
+   * 值是 null(抓不到基準)也是新版,不能退回隨機投組那套。series 同 readBand 的契約(倍數、
+   * 與 daily_dates 等長、全為正),不合就不畫線,統計列的數字照出。 */
+  function hasBh(stats) {
+    return !!stats && typeof stats === "object" && "benchmark_bh" in stats;
+  }
+  // 畫面上的代號:BTCUSDT 寫 BTC;null(抓不到,不知道是哪一檔)回 null
+  function bhSym(stats) {
+    const b = hasBh(stats) ? stats.benchmark_bh : null;
+    const s = b && typeof b === "object" && typeof b.symbol === "string" ? b.symbol.trim() : "";
+    return s ? s.replace(/USDT$/, "") : null;
+  }
+  function readBh(stats) {
+    const b = hasBh(stats) ? stats.benchmark_bh : null;
+    const dates = stats && stats.daily_dates;
+    if (!b || typeof b !== "object" || !Array.isArray(b.series) || !Array.isArray(dates)) return null;
+    if (b.series.length !== dates.length) return null;
+    for (let i = 0; i < b.series.length; i++) if (!isNum(b.series[i]) || b.series[i] <= 0) return null;
+    return b.series.map(function (v) { return v * 100; });
+  }
+
   // 軸刻度:1/2/5 × 10^k 的步距,目標 ~target 格
   function niceStep(span, target) {
     if (!(span > 0)) return 1;
@@ -187,6 +240,16 @@
     return (v < 0 && Number(s) !== 0 ? MINUS : "") + s;
   }
 
+  // 譯文裡不翻的代號包 .mono,其餘留 sans
+  function monoToken(text, tok) {
+    const frag = document.createDocumentFragment();
+    text.split(tok).forEach(function (part, i) {
+      if (i) frag.appendChild(el("span", "mono", tok));
+      if (part) frag.appendChild(document.createTextNode(part));
+    });
+    return frag;
+  }
+
   function el(tag, cls, text) {
     const e = document.createElement(tag);
     if (cls) e.className = cls;
@@ -209,18 +272,30 @@
   // ---------------------------------------------------------------- 1. meta
 
   function buildMeta(stats) {
-    // 數值片段進 .mono;「手續費」這種要翻譯的字留在 sans——漢字不進 mono(canon › Type)
+    // 數值片段進 .mono;「交易成本」這種要翻譯的字留在 sans——漢字不進 mono(canon › Type)
     const parts = [];
     const mono = (text, cls) => el("span", "mono" + (cls ? " " + cls : ""), text);
-    if (typeof stats.symbol === "string" && stats.symbol) parts.push([mono(stats.symbol, "bt-sym")]);
+    if (typeof stats.symbol === "string" && stats.symbol) {
+      const symEl = mono(stats.symbol, "bt-sym");
+      if (typeof trTwMetaFill === "function") trTwMetaFill(symEl, stats.symbol);   // 電腦版:台股寫名字;分享頁與 PDF 沒有名字表,留代號
+      parts.push([symEl]);
+    }
     if (typeof stats.interval === "string" && stats.interval) parts.push([mono(stats.interval)]);
     const start = typeof stats.start === "string" && stats.start ? stats.start : null;
     const end = typeof stats.end === "string" && stats.end ? stats.end : null;
     if (start || end) parts.push([mono((start || DASH) + " \u2192 " + (end || DASH))]);
     // 費率:讀 fee [%];舊的投資組合(Type C)stats.json 只有小數的 fee(runner 後來才補 fee [%],舊檔不會重跑)——
-    // 讀不到就畫「手續費 —」,旁邊又寫著總手續費,兩個數字互相打臉(設計稽核 005 第 1 條)
+    // 讀不到就畫「交易成本 —」,旁邊又寫著總交易成本,兩個數字互相打臉(設計稽核 005 第 1 條)
     const fee = fmtFixed(isNum(stats["fee [%]"]) ? stats["fee [%]"] : isNum(stats.fee) ? stats.fee * 100 : null);
-    if (fee !== null) parts.push([el("span", "", t("bt.fee")), mono(fee + "%")]);
+    let feeTip = null, feeLab = null;
+    if (fee !== null) {
+      // 用戶看到「0.01%」會以為只是券商手續費:標籤掛說明,講這個比例含手續費、稅、滑價、每邊扣一次(lib/costs.py)
+      const id = "bt-tip-" + ++tipSeq, lab = el("button", "mp-tip", t("bt.fee")), bubble = el("span", "tip", t("bt.tip.fee", { fee: fee }));
+      lab.type = "button"; lab.setAttribute("aria-describedby", id);
+      bubble.id = id; bubble.setAttribute("role", "tooltip");
+      parts.push([lab, bubble, mono(fee + "%")]);
+      feeTip = bubble; feeLab = lab;
+    }
     if (!parts.length) return null;
     // 每個直接子節點都是一組(.mgrp):標籤跟值綁在一起,折行只在組與組之間;組間的「·」由 CSS 畫(report-backtest.css),
     // 折到行首時被裁掉,行尾不留孤點(同 web IOS1)——不要再插獨立的分隔節點
@@ -230,6 +305,18 @@
       nodes.forEach(function (nd) { group.appendChild(nd); });
       meta.appendChild(group);
     });
+    // 泡泡的定位基準是 .bt-meta 本身(report-backtest.css:那一組不定位),預設貼容器左緣,永遠在 overflow-x: clip 的範圍內。
+    // 要出現的那一刻(滑過／focus)才挪到標籤上方,左右夾在容器裡;不靠排版時機
+    if (feeTip) {
+      const place = function () {
+        const m = meta.getBoundingClientRect(), b = feeLab.getBoundingClientRect();
+        if (!m.width) return;
+        feeTip.style.left = Math.max(0, Math.min(b.left - m.left, m.width - Math.min(260, m.width))) + "px";
+        feeTip.style.bottom = (m.bottom - b.top + 6) + "px";
+      };
+      feeLab.addEventListener("mouseenter", place);
+      feeLab.addEventListener("focus", place);
+    }
     return meta;
   }
 
@@ -252,9 +339,21 @@
      * 「策略也賺了這麼多」。Type C 沒有單一標的可比,改用隨機投組的百分位。 */
     const br = stats["Benchmark Return [%]"];
     const rank = stats["benchmark_strategy_ret_pct"];
-    const bench = !isNum(br) && isNum(rank)
-      ? { text: t("bt.benchmarkRank", { n: String(Math.round(rank)) }), tone: "", prose: true }
-      : plain(fmtSignedPct(br));
+    const bhRet = hasBh(stats) && stats.benchmark_bh && typeof stats.benchmark_bh === "object" ? stats.benchmark_bh.ret_pct : null;
+    const sym = bhSym(stats);
+    // 「含配息」只對還原價(adjusted)成立;BTC 是未調整的永續價格,另一句
+    const bhTip = !isNum(bhRet) || !sym ? "bt.tip.benchmarkBhNa"
+      : stats.benchmark_bh.adjusted === false ? "bt.tip.benchmarkBhRaw" : "bt.tip.benchmarkBhAdj";
+    // as_of:這次刷新抓不到基準價格、沿用上次的數字(lib/runner._previous_bh),報酬只算到那天
+    const asOf = bhTip !== "bt.tip.benchmarkBhNa" && /^\d{4}-\d{2}-\d{2}$/.test(String(stats.benchmark_bh.as_of)) ? stats.benchmark_bh.as_of : "";
+    const sep = typeof LANG === "string" && LANG === "zh" ? "" : " ";
+    const bhTipText = t(bhTip, { sym: sym || "" }) + (asOf ? sep + t("bt.tip.benchmarkBhAsOf", { date: asOf }) : "");
+    const bench = hasBh(stats) ? Object.assign(plain(fmtSignedPct(bhRet)), { tip: bhTipText })
+      : !isNum(br) && isNum(rank)
+        ? tip({ text: t("bt.benchmarkRank", { n: String(Math.round(rank)) }), tone: "", prose: true }, "bt.tip.benchmarkRank")
+        : tip(plain(fmtSignedPct(br)), "bt.tip.benchmark");
+    // 投組的 meta 列沒有單一標的,比較對象直接寫在標籤上;代號包 .mono(canon › Type)
+    const benchLabel = sym ? monoToken(t("bt.benchmarkBh", { sym: sym }), sym) : t("bt.benchmark");
 
     const fees = fmtFixed(stats["Total Fees Paid [%]"]);
     const n = stats["Trades"];
@@ -262,7 +361,7 @@
       [t("bt.grpReturns"), [
         [t("bt.totalReturn"), tip(Object.assign(signed(stats["Total Return [%]"]), { hero: true }), "bt.tip.totalReturn")],
         [t("bt.annReturn"), tip(signed(annualReturn(stats)), "bt.tip.annReturn")],
-        [t("bt.benchmark"), tip(bench, bench.prose ? "bt.tip.benchmarkRank" : "bt.tip.benchmark")],
+        [benchLabel, bench],
         [t("bt.annVol"), tip(plain(pct1(annualVol(rets))), "bt.tip.annVol")],
       ]],
       [t("bt.grpRisk"), [
@@ -284,13 +383,15 @@
      * 沒過門檻不上紅:紅只留給虧損,「分不出實力或運氣」不是虧。 */
     const mcpt = readMcpt(stats);
     if (mcpt) {
-      const sig = mcpt.p < 0.05;
+      const VER = window.blaveVersions, sig = mcpt.p < VER.MCPT_ALPHA;
+      // 白話講次數不講百分比:同一句裡的門檻是小數,p 換成 % 讀者對不起來。次數算不準(缺 n、n > 10,000)就不講次數
+      const k = VER.mcptBeat(mcpt.p, mcpt.n);
       groups[1][1].push([t("bt.mcpt"), {
-        text: mcpt.p.toFixed(3),
+        text: VER.fmt("mcpt_p", mcpt.p),
         tone: sig ? "pos" : "",
         sig: sig,
-        tip: mcpt.n === null ? t(sig ? "ver.mcptTipSigNoN" : "ver.mcptTipNsNoN", { pct: (mcpt.p * 100).toFixed(1) + "%" })
-          : t(sig ? "bt.mcptTipSig" : "bt.mcptTipNs", { n: String(mcpt.n), pct: (mcpt.p * 100).toFixed(1) + "%" }),
+        tip: k === null ? t(sig ? "ver.mcptTipSigNoN" : "ver.mcptTipNsNoN")
+          : t(k === 0 ? "bt.mcptTipZero" : sig ? "bt.mcptTipSig" : "bt.mcptTipNs", { n: mcpt.n.toLocaleString("en-US"), k: String(k) }),
       }]);
     }
 
@@ -305,7 +406,8 @@
         if (v.tip) {
           // 觸發點與泡泡直接用 app.css 現成的 .mp-tip / .tip(相鄰兄弟選擇器帶顯示),不另寫一份
           const id = "bt-tip-" + ++tipSeq;
-          const btn = el("button", "mp-tip", r[0]);
+          const btn = el("button", "mp-tip", typeof r[0] === "string" ? r[0] : null);
+          if (typeof r[0] !== "string") btn.appendChild(r[0]);
           btn.type = "button";
           btn.setAttribute("aria-describedby", id);
           const bubble = el("span", "tip", v.tip);
@@ -313,8 +415,10 @@
           bubble.setAttribute("role", "tooltip");
           mk.appendChild(btn);
           mk.appendChild(bubble);
-        } else {
+        } else if (typeof r[0] === "string") {
           mk.textContent = r[0];
+        } else {
+          mk.appendChild(r[0]);
         }
         const cls = v.text === null ? " na" : (v.tone ? " " + v.tone : "") + (v.hero ? " hero" : "") + (v.prose ? " prose" : " mono");
         row.appendChild(mk);
@@ -330,6 +434,9 @@
 
   const EQ_MULTS = [0.1, 0.2, 0.5, 1, 2, 3, 5, 10, 20, 50, 100, 200, 500];
   const DD_STEPS = [0.5, 1, 2, 5, 10, 20, 25, 50];
+  /* 帶在圖上最厚處不到這個像素數就不填色、只畫中位數:2px 策略線加 1.2px 虛線本身就佔掉約 4px,
+   * 再薄看起來是一條粗線不是範圍。用像素不用比例——canvas 高固定,拉寬不會讓判定來回跳。 */
+  const BAND_NARROW_PX = 10;
 
   /* 一張 canvas、上下兩區、共用同一個 xAt:兩張圖各畫各的遲早會在某個寬度差一個像素。 */
   function drawChart(canvas, series) {
@@ -344,14 +451,43 @@
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
-    ctx.font = "10px " + (getComputedStyle(canvas).fontFamily || "sans-serif");
+    ctx.font = "12px " + token("--font-mono");   // 刻度與日期全是數字:canon canvas 字 12px、數字讀 --font-mono
 
     const cLine = token("--color-primary"); // 同雲端版:權益線是這張圖唯一的品牌色
     const cDown = token("--color-red");
     const cGrid = token("--border-hairline");
     const cText = token("--ink-3");
 
-    const padL = 38, padR = 10, padT = 12, padB = 22, gap = 4;
+    const band = series.band;
+    const bh = series.bh;
+    let min = 100, max = 100; // 100 = 損益兩平,永遠留在視野內
+    for (let i = 0; i < n; i++) {
+      if (series.equity[i] < min) min = series.equity[i];
+      if (series.equity[i] > max) max = series.equity[i];
+      // p5 / p95 也要進視野,不然寬帶被裁掉看起來像 bug
+      if (band) { if (band.p5[i] < min) min = band.p5[i]; if (band.p95[i] > max) max = band.p95[i]; }
+      // 買進持有基準是第二條權益曲線,不是水平參考線:被裁掉會像 bug
+      if (bh) { if (bh[i] < min) min = bh[i]; if (bh[i] > max) max = bh[i]; }
+    }
+    if (!(min > 0) || min === max) { min = Math.max(min * 0.9, 1e-6); max = max * 1.1 || 1; }
+    const eqTicks = EQ_MULTS.filter(function (m) { return m * 100 >= min && m * 100 <= max; })
+      .map(function (m) { return { v: m * 100, base: m === 1, text: (m < 1 ? m.toFixed(1) : String(m)) + "×" }; });
+    let minV = 0;
+    for (let i = 0; i < n; i++) if (series.drawdown[i] < minV) minV = series.drawdown[i];
+    if (minV === 0) minV = -1; // 全程沒回撤:留一個真刻度,不要 0/0
+    const ddLo = minV * 1.06;
+    let step = DD_STEPS[DD_STEPS.length - 1];
+    for (let i = 0; i < DD_STEPS.length; i++) {
+      if (-ddLo / DD_STEPS[i] <= 4) { step = DD_STEPS[i]; break; }
+    }
+    const ddTicks = [];
+    for (let v = 0, k = 0; v >= ddLo - 1e-9 && k < 24; v -= step, k++) { // 24:髒資料也不會畫到當機
+      const a = Math.abs(v);
+      ddTicks.push({ v: v, text: v === 0 ? "0%" : MINUS + (a % 1 ? a.toFixed(1) : String(a)) + "%" });
+    }
+    // 左邊界 = 最寬刻度字 + 10,下限 38、上限三分之一寬(同 report-wf.js 量字的做法)
+    const labelW = eqTicks.concat(ddTicks).reduce(function (w, t) { return Math.max(w, ctx.measureText(t.text).width); }, 0);
+    const padL = Math.min(Math.max(38, Math.ceil(labelW) + 10), Math.floor(W / 3)), padR = 10, padT = 12, padB = 22, gap = 4;
     const plotW = W - padL - padR;
     const xAt = (i) => padL + (plotW * i) / (n - 1);
     const availH = H - padT - padB - gap;
@@ -385,22 +521,50 @@
     }
 
     // ---- 權益(對數軸:+100% 與 −50% 在圖上等距,才不會把後段的波動誇大)----
-    let min = 100, max = 100; // 100 = 損益兩平,永遠留在視野內
-    for (let i = 0; i < n; i++) {
-      if (series.equity[i] < min) min = series.equity[i];
-      if (series.equity[i] > max) max = series.equity[i];
-    }
-    if (!(min > 0) || min === max) { min = Math.max(min * 0.9, 1e-6); max = max * 1.1 || 1; }
     let lo = Math.log(min), hi = Math.log(max);
     const pad = (hi - lo) * 0.06 || 0.1;
     lo -= pad; hi += pad;
     const yEq = (v) => eqTop + eqH * (1 - (Math.log(Math.max(v, 1e-6)) - lo) / (hi - lo));
-    EQ_MULTS.forEach(function (m) {
-      const v = m * 100;
-      if (v < min || v > max) return;
-      hline(yEq(v), m === 1);
-      ylabel((m < 1 ? m.toFixed(1) : String(m)) + "×", yEq(v));
+    // 對數軸的相鄰刻度(2× 與 3×)在矮圖上只差幾 px:離已畫的刻度不到一個字高,線與字都不畫(每條格線都標得出值);1× 先排、一定留
+    const eqShown = [];
+    eqTicks.slice().sort(function (a, b) { return (b.base ? 1 : 0) - (a.base ? 1 : 0); }).forEach(function (t) {
+      const y = yEq(t.v);
+      if (eqShown.some(function (y0) { return Math.abs(y - y0) < 12; })) return;
+      eqShown.push(y);
+      hline(y, t.base);
+      ylabel(t.text, y);
     });
+    let narrow = false;
+    if (band) {
+      let thick = 0;
+      for (let i = 0; i < n; i++) thick = Math.max(thick, yEq(band.p5[i]) - yEq(band.p95[i]));
+      narrow = thick < BAND_NARROW_PX;
+      if (!narrow) {
+        ctx.beginPath();
+        for (let i = 0; i < n; i++) ctx.lineTo(xAt(i), yEq(band.p95[i]));
+        for (let i = n - 1; i >= 0; i--) ctx.lineTo(xAt(i), yEq(band.p5[i]));
+        ctx.closePath();
+        ctx.fillStyle = rgbaToken("--chart-band", 0.55);
+        ctx.fill();
+      }
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = token("--color-greyMedium");
+      ctx.lineWidth = 1.2;
+      path(band.p50, yEq);
+      ctx.stroke();
+      ctx.restore();
+    }
+    // 買進持有基準跟隨機中位數同一套「比較基準 = 灰虛線」(兩者不會同圖);策略線照樣最後畫
+    if (bh) {
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = token("--color-greyMedium");
+      ctx.lineWidth = 1.2;
+      path(bh, yEq);
+      ctx.stroke();
+      ctx.restore();
+    }
     ctx.strokeStyle = cLine;
     ctx.lineWidth = 2;
     ctx.lineJoin = "round";
@@ -409,20 +573,11 @@
     ctx.stroke();
 
     // ---- 回撤(線性 %,0 貼上緣往下掛)----
-    let minV = 0;
-    for (let i = 0; i < n; i++) if (series.drawdown[i] < minV) minV = series.drawdown[i];
-    if (minV === 0) minV = -1; // 全程沒回撤:留一個真刻度,不要 0/0
-    const ddLo = minV * 1.06;
     const yDd = (v) => ddTop + ddH * (v / ddLo);
-    let step = DD_STEPS[DD_STEPS.length - 1];
-    for (let i = 0; i < DD_STEPS.length; i++) {
-      if (-ddLo / DD_STEPS[i] <= 4) { step = DD_STEPS[i]; break; }
-    }
-    for (let v = 0, k = 0; v >= ddLo - 1e-9 && k < 24; v -= step, k++) { // 24:髒資料也不會畫到當機
-      hline(yDd(v), v === 0);
-      const a = Math.abs(v);
-      ylabel(v === 0 ? "0%" : MINUS + (a % 1 ? a.toFixed(1) : String(a)) + "%", yDd(v));
-    }
+    ddTicks.forEach(function (t) {
+      hline(yDd(t.v), t.v === 0);
+      ylabel(t.text, yDd(t.v));
+    });
     ctx.beginPath();
     ctx.moveTo(xAt(0), yDd(0));
     for (let i = 0; i < n; i++) ctx.lineTo(xAt(i), yDd(series.drawdown[i]));
@@ -446,21 +601,53 @@
       ctx.textAlign = i === 0 ? "left" : i === n - 1 ? "right" : "center";
       ctx.fillText(series.dates[i].slice(0, 10), xAt(i), H - 6);
     });
+    return { narrow: narrow };
+  }
+
+  // 圖例項帶說明:沿用指標標籤的 .mp-tip / .tip(hover 與鍵盤 focus 都會出)
+  function legendItem(cls, text, tip) {
+    const item = el("span", "bt-legend" + (cls ? " " + cls : ""));
+    if (!tip) { if (typeof text === "string") item.textContent = text; else item.appendChild(text); return item; }
+    const id = "bt-tip-" + ++tipSeq;
+    const btn = el("button", "mp-tip", text);
+    btn.type = "button";
+    btn.setAttribute("aria-describedby", id);
+    const bubble = el("span", "tip", tip);
+    bubble.id = id;
+    bubble.setAttribute("role", "tooltip");
+    item.appendChild(btn);
+    item.appendChild(bubble);
+    return item;
+  }
+
+  /* 收不收合要畫過才知道(看像素厚度),所以隨機那幾項由 redraw 依 drawChart 的結果換;
+   * 沒有帶就永遠是「權益 / 回撤」兩項,跟加帶之前一樣。 */
+  function setLegend(head, band, narrow, bh, sym) {
+    head.textContent = "";
+    head.appendChild(legendItem("", t("bt.equity")));
+    if (band && narrow) {
+      head.appendChild(legendItem("med", t("bt.legendMedian"), t("bt.tip.bandNarrow")));
+    } else if (band) {
+      head.appendChild(legendItem("band", t("bt.legendBand"), t("bt.tip.band")));
+      head.appendChild(legendItem("med", t("bt.legendMedian")));
+    }
+    if (bh && sym) head.appendChild(legendItem("bh", monoToken(t("bt.benchmarkBh", { sym: sym }), sym))); // 說明只放統計列,這裡不掛 tooltip
+    head.appendChild(legendItem("dd", t("bt.drawdown")));
   }
 
   function buildChart(series) {
     const wrap = el("div", "bt-block");
     const head = el("div", "bt-label");
-    head.appendChild(el("span", "bt-legend", t("bt.equity")));
-    head.appendChild(el("span", "bt-legend dd", t("bt.drawdown")));
+    setLegend(head, null, false, series.bh, series.bhSym);
     wrap.appendChild(head);
     const frame = el("div", "bt-frame");
     const canvas = el("canvas", "bt-canvas");
     canvas.setAttribute("role", "img");
-    canvas.setAttribute("aria-label", t("bt.chartAria"));
+    canvas.setAttribute("aria-label", series.bh && series.bhSym ? t("bt.chartAriaBh", { sym: series.bhSym })
+      : t(series.band ? "bt.chartAriaBand" : "bt.chartAria"));
     frame.appendChild(canvas);
     wrap.appendChild(frame);
-    return { node: wrap, canvas: canvas };
+    return { node: wrap, canvas: canvas, head: head, narrow: null };
   }
 
   // ---------------------------------------------------------------- 4. 月報酬熱圖
@@ -469,13 +656,53 @@
    * 共用一個 cap 會把整片月格洗成同一個淡色。 */
   function heatBg(v, cap) {
     const a = cap > 0 ? Math.min(Math.abs(v) / cap, 1) : 0;
-    if (a < 0.06) return token("--surface-muted"); // 接近 0:中性,不硬分紅綠
+    if (a < 0.06) return "var(--surface-muted)"; // 接近 0:中性,不硬分紅綠;留成變數,換主題時格子自己跟著換
     return rgbaToken(v >= 0 ? "--color-green" : "--color-red", +(0.1 + a * 0.45).toFixed(2));
   }
-  // 格子只有 ~40px 寬,印整數;要兩位小數的人看 title
+  // 格子窄,印帶號整數、不帶「%」——單位寫在標題「月報酬（%）」一次(Wei 11-20:省下的字寬留給內距,1280 整年放得下又不貼邊);
+  // 要兩位小數與 % 的人看 title
   function fmtHeat(v) {
     const r = Math.round(Math.abs(v));
-    return (r === 0 ? "" : v > 0 ? "+" : MINUS) + r + "%";
+    return (r === 0 ? "" : v > 0 ? "+" : MINUS) + r;
+  }
+
+  /* 熱圖幾何(0.1.57 驗收 S5／0.1.58 驗收):每一欄照實際量到的最長格字給寬,不估 ch——估寬會在預設 1280 寬也逼出橫捲。
+   * 量法:canvas measureText,字級 12px(canon 表格數值下限)、字體取 body 的;數字一律換成「0」量(格子用 tabular-nums,
+   * 每個數字寬同「0」),各欄用原值、整張表的寬最後才取一次整(各欄各自進位,12 欄最多多算 11px,1280 量到多 1px 就要捲,設計稽核 0158 M5);
+   * 月格與年度格的欄寬含左右內距(HEAT_CELL_PAD),兩位數的月報酬在預設 1280 寬的中欄(內容寬約 510)放得下、字不貼邊;
+   * 次像素的誤差由 CSS 的 overflow: visible 吸收,不截字。月格 400、年度格 700、表頭 500(同 CSS)。
+   * 量不到(沒有 canvas)退回估寬:每字 0.75em。measure(s, weight) 給測試換量法。
+   * 回 { col, yr, head, table }(px):月欄、年度欄、列標欄的內容寬(右內距 4 另加)、整張表的最小寬(含 15 道 2px 格距) */
+  // HEAT_CELL_PAD:月格與年度格左右各留的內距(同 CSS .bt-heat td 的 --space-2),算進欄寬——字永遠不貼色塊邊
+  const HEAT_FONT_PX = 12, HEAT_GAP = 2, HEAT_HEAD_PAD = 4, HEAT_CELL_PAD = 2;
+  function heatGeom(monthLabels, yearLabels, years, measure) {
+    let ctx = null;
+    if (!measure) { try { ctx = document.createElement("canvas").getContext("2d"); } catch (_) { ctx = null; } }
+    const fam = measure ? "" : (getComputedStyle(document.body || document.documentElement).fontFamily) || "sans-serif";
+    const w = function (s, weight) {
+      const z = String(s).replace(/[0-9]/g, "0");
+      if (measure) return measure(z, weight);
+      if (!ctx || typeof ctx.measureText !== "function") return z.length * HEAT_FONT_PX * 0.75;
+      ctx.font = weight + " " + HEAT_FONT_PX + "px " + fam;
+      return ctx.measureText(z).width;
+    };
+    const max = function (list, weight) { return list.reduce(function (m, s) { return Math.max(m, w(s, weight)); }, 0); };
+    const col = Math.max(max(monthLabels, 400), w("00", 500)) + 2 * HEAT_CELL_PAD;
+    const yr = Math.max(max(yearLabels, 700), w(t("bt.year"), 500)) + 2 * HEAT_CELL_PAD;
+    const head = max(years, 500);
+    return { col: col, yr: yr, head: head, table: Math.ceil(head + HEAT_HEAD_PAD + 12 * col + yr + 15 * HEAT_GAP) };
+  }
+
+  /* 表比 frame 寬多少才捲(設計稽核 0158 S7):差 HEAT_SNAP_PX 以內就把表的最小寬降 HEAT_SNAP_PX(heatSnapMin)、收進 frame——12 欄各縮不到 1px,
+   * 只吃掉一點格內距,字不截(overflow visible);不收的話 Windows 常駐捲軸會冒出一條只捲 1–幾 px 的捲軸(en 1024 量到差 1px,
+   * Windows 字寬再寬一點也落在這裡)。超過才真的捲,而且一開始捲到最右,最新月份貼在全年欄左邊。回 "none" | "fit" | "scroll" */
+  const HEAT_SNAP_PX = 8;
+  // 收回時的最小寬:量到的寬減 HEAT_SNAP_PX 的固定像素,不是 100%——中欄之後再拖窄,表仍有下限、照樣出捲軸,
+  // 數字不會擠在一起、12 月也不會鑽到全年欄底下(稽核 0158)
+  function heatSnapMin(tableW) { return Math.max(0, tableW - HEAT_SNAP_PX); }
+  function heatFit(scrollW, clientW) {
+    const d = scrollW - clientW;
+    return !(d > 0) ? "none" : d <= HEAT_SNAP_PX ? "fit" : "scroll";
   }
 
   function buildHeatmap(stats) {
@@ -486,15 +713,19 @@
     let cap = 0, ycap = 0;
     Object.keys(monthly).forEach(function (k) { cap = Math.max(cap, Math.abs(monthly[k])); });
     years.forEach(function (y) { ycap = Math.max(ycap, Math.abs(yearly[y])); });
+    const g = heatGeom(Object.keys(monthly).map(function (k) { return fmtHeat(monthly[k]); }), years.map(function (y) { return fmtHeat(yearly[y]); }), years);
 
     const wrap = el("div", "bt-block");
     wrap.appendChild(el("div", "bt-label", t("bt.monthly")));
     const frame = el("div", "bt-frame bt-heat-frame");
     const table = el("table", "bt-heat");
+    // 欄寬照實際量到的最長格字(heatGeom):不夠寬就 frame 橫捲,一個數字都不截;夠寬(預設 1280 的中欄)整年放得下、不捲
+    table.style.minWidth = g.table + "px";
     const thead = el("thead");
     const hr = el("tr");
     const corner = el("th");
     corner.scope = "col";
+    corner.style.width = g.head + "px";
     hr.appendChild(corner);
     for (let m = 1; m <= 12; m++) {
       const th = el("th", "", (m < 10 ? "0" : "") + m);
@@ -503,6 +734,7 @@
     }
     const yth = el("th", "yr", t("bt.year"));
     yth.scope = "col";
+    yth.style.width = g.yr + "px";
     hr.appendChild(yth);
     thead.appendChild(hr);
     table.appendChild(thead);
@@ -511,7 +743,9 @@
     function heatCell(v, c, cls) {
       const td = el("td", cls || "");
       if (isNum(v)) {
-        td.style.background = heatBg(v, c);
+        const bg = heatBg(v, c);
+        // 年度欄是釘住的:半透明的熱色要疊在不透明的底上,底下捲過去的月份才不會透出來
+        td.style.background = cls === "yr" ? "linear-gradient(" + bg + ", " + bg + "), var(--bg-body)" : bg;
         td.textContent = fmtHeat(v);
         td.title = fmtSignedPct(v);
       }
@@ -528,7 +762,15 @@
     });
     table.appendChild(tbody);
     frame.appendChild(table);
-    wrap.appendChild(frame);
+    // 淡出讓開釘在右邊的年度欄(年度欄寬 + 欄距 + frame 右內距與框線):被蓋住的是年度欄左邊的月份
+    wrap.appendChild(scrollFade(frame, t("bt.monthly"), function () { return g.yr + 2 + 16 + 1; }));
+    // 要橫捲時一開始就捲到最右:最新的月份緊貼在釘住的年度欄左邊,不在它底下(0.1.58 驗收:11 月被年度欄壓住、12 月看不到)。
+    // 年度欄是最後一欄,捲到底時它就在原位,任何月份都不會被它蓋住
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(function () {
+      const how = heatFit(frame.scrollWidth, frame.clientWidth);
+      if (how === "fit") table.style.minWidth = heatSnapMin(g.table) + "px";
+      else if (how === "scroll") frame.scrollLeft = frame.scrollWidth;
+    });
     return wrap;
   }
 
@@ -548,7 +790,8 @@
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
-    ctx.font = "10px " + (getComputedStyle(canvas).fontFamily || "sans-serif");
+    // canon canvas 字 12px:刻度是數字讀 --font-mono;單位、實際值標籤與 Sharpe 是字(zh 有漢字,mono 沒有 CJK)讀 --font-sans,逐個標籤切
+    const fMono = "12px " + token("--font-mono"), fSans = "12px " + token("--font-sans");
 
     const cBar = token("--color-primary"); // 單一分佈 = 一個序列,用主序列色;不用漲跌色
     /* 實際值的線用中性虛線、不用紅:p < 0.05 時線落在右尾是「好結果」,紅會被讀成虧 */
@@ -557,28 +800,33 @@
     const cText = token("--ink-3");
     const cInk = token("--ink-2");
 
-    // 右邊讓出 x 軸單位的寬度:單位跟刻度同一列,不讓的話會壓到最後一個刻度(雲端 xUnitPad)
-    const padL = 38, padT = 30, padB = 22;
-    const padR = 10 + Math.ceil(ctx.measureText(labels.xUnit).width) + 8;
     const n = dist.counts.length;
+    let maxC = 0;
+    for (let i = 0; i < n; i++) if (dist.counts[i] > maxC) maxC = dist.counts[i];
+    const yStep = Math.max(1, niceStep(maxC || 1, 4)); // 次數是整數,步距不小於 1
+    const yMax = Math.max(yStep, Math.ceil(maxC / yStep) * yStep);
+    const yTicks = [];
+    for (let c = 0, k = 0; c <= yMax + 1e-9 && k < 12; c += yStep, k++) yTicks.push(c);
+    // 左邊界 = 最寬次數刻度 + 10,下限 38、上限三分之一寬(同權益圖);右邊讓出 x 軸單位的寬度:單位跟刻度同一列,不讓的話會壓到最後一個刻度(雲端 xUnitPad)
+    ctx.font = fMono;
+    const labelW = yTicks.reduce(function (w, c) { return Math.max(w, ctx.measureText(String(Math.round(c))).width); }, 0);
+    const padL = Math.min(Math.max(38, Math.ceil(labelW) + 10), Math.floor(W / 3)), padT = 34, padB = 22;   // 34:軸頂單位(基線 12)與實際值標籤(基線 padT − 6)隔開約 4px
+    ctx.font = fSans;
+    const padR = 10 + Math.ceil(ctx.measureText(labels.xUnit).width) + 8;
     const lo = Math.min(dist.edges[0], dist.actual);
     const hi = Math.max(dist.edges[n], dist.actual);
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const bottom = padT + plotH;
     const xAt = (v) => padL + ((v - lo) / (hi - lo || 1)) * plotW;
-
-    let maxC = 0;
-    for (let i = 0; i < n; i++) if (dist.counts[i] > maxC) maxC = dist.counts[i];
-    const yStep = Math.max(1, niceStep(maxC || 1, 4)); // 次數是整數,步距不小於 1
-    const yMax = Math.max(yStep, Math.ceil(maxC / yStep) * yStep);
     const yAt = (c) => bottom - (c / yMax) * plotH;
 
     // ---- y 格線 + 次數刻度;單位標在軸頂 ----
     ctx.lineWidth = 1;
     ctx.textBaseline = "middle";
     ctx.textAlign = "right";
-    for (let c = 0, k = 0; c <= yMax + 1e-9 && k < 12; c += yStep, k++) {
+    ctx.font = fMono;
+    yTicks.forEach(function (c) {
       ctx.strokeStyle = cGrid;
       ctx.beginPath();
       ctx.moveTo(padL, yAt(c));
@@ -586,11 +834,12 @@
       ctx.stroke();
       ctx.fillStyle = cText;
       ctx.fillText(String(Math.round(c)), padL - 6, yAt(c));
-    }
+    });
     ctx.textAlign = "left";
     ctx.textBaseline = "alphabetic";
     ctx.fillStyle = cText;
-    ctx.fillText(labels.unit, 0, 10);
+    ctx.font = fSans;
+    ctx.fillText(labels.unit, 0, 12);   // 基線 = 字級:12px 的字頂才不被畫布上緣切掉
 
     // ---- bars ----
     ctx.fillStyle = cBar;
@@ -622,11 +871,13 @@
     const dp = xStep >= 1 ? 0 : xStep >= 0.1 ? 1 : 2;
     ctx.fillStyle = cText;
     ctx.textAlign = "center";
+    ctx.font = fMono;
     for (let v = Math.ceil(lo / xStep) * xStep, k = 0; v <= hi + 1e-9 && k < 24; v += xStep, k++) {
       const r = Math.abs(v) < xStep / 1e6 ? 0 : v; // 浮點累加出來的 −0.0
       ctx.fillText((r < 0 ? MINUS : "") + Math.abs(r).toFixed(dp), xAt(r), H - 6);
     }
     ctx.textAlign = "right";
+    ctx.font = fSans;
     ctx.fillText(labels.xUnit, W, H - 6);
   }
 
@@ -647,7 +898,10 @@
     if (!dist || !m || m.n === null) return null;
     const wrap = el("div", "bt-block");
     const head = el("div", "bt-label bt-label-prose");
-    fillMono(head, t("bt.mcptDistTitle"), { n: m.n.toLocaleString("en-US"), p: m.p.toFixed(3) });
+    // p < 0.001 寫「p < 0.001」不寫「p = <0.001」;數字仍包在 .mono 裡
+    const tiny = m.p < 0.001, VER = window.blaveVersions;
+    fillMono(head, tiny ? t("bt.mcptDistTitle").replace(/=\s*\{p\}/, "< {p}") : t("bt.mcptDistTitle"),
+             { n: m.n.toLocaleString("en-US"), p: tiny ? "0.001" : VER.fmt("mcpt_p", m.p) });
     wrap.appendChild(head);
     const frame = el("div", "bt-frame");
     const canvas = el("canvas", "bt-canvas bt-canvas-mcpt");
@@ -665,10 +919,16 @@
   /* 上一次的 observer 綁在 container 上帶著走:換策略重畫時舊的要斷掉,
    * 不然每看一支策略就多一個 observer 在重畫已經不在畫面上的 canvas。 */
   const observers = new WeakMap();
+  // 換主題:canvas 不吃 CSS 變數,每個 container 最近一次的 redraw 再跑一次(container 是固定的分頁節點,不會越積越多)
+  const redraws = new Map();
+  if (window.addEventListener) window.addEventListener("blave:theme", function () {
+    redraws.forEach(function (fn, c) { if (c.isConnected) fn(); else redraws.delete(c); });
+  });
 
   function renderBacktest(container, stats) {
     const prev = observers.get(container);
     if (prev) { prev.disconnect(); observers.delete(container); }
+    redraws.delete(container);
     container.textContent = "";
     if (!stats || typeof stats !== "object") {
       container.appendChild(el("div", "bt-empty", t("bt.empty")));
@@ -706,7 +966,14 @@
     if (chart || mcptChart) {
       // 兩張圖各自 try:一張畫壞不該讓另一張跟著空白
       const redraw = function () {
-        if (chart) try { drawChart(chart.canvas, series); } catch (e) { console.warn("[backtest]", e); }
+        if (chart) try {
+          const g = drawChart(chart.canvas, series);
+          // ResizeObserver 每一下都會進來;圖例只在收合狀態真的變了才重建
+          if (g && series.band && g.narrow !== chart.narrow) {
+            chart.narrow = g.narrow;
+            setLegend(chart.head, series.band, g.narrow, series.bh, series.bhSym);
+          }
+        } catch (e) { console.warn("[backtest]", e); }
         if (mcptChart) try { drawMcpt(mcptChart.canvas, mcptChart.dist, mcptChart.labels); } catch (e) { console.warn("[backtest]", e); }
       };
       if (typeof ResizeObserver === "function") {
@@ -716,18 +983,45 @@
         ro.observe(container);
         observers.set(container, ro);
       }
+      redraws.set(container, redraw);
       redraw();
     }
   }
 
+  /* 卡內橫捲(canon tables.md;spec p3-0160 #12):frame 包進一個定位層,右緣 24px 從透明淡到底色、不擋滑鼠;
+     可捲的寬度不到 24px 不出,捲到底收掉。真的溢出時 frame 才可聚焦、是 region(左右鍵捲),名稱用分頁名。
+     inset() = 淡出右緣離 frame 外框右緣的 px(月報酬熱圖要讓開釘在右邊的年度欄)。回傳包好的那一層,呼叫端拿它取代 frame 放進版面 */
+  const SCROLL_FADE_PX = 24;
+  function scrollFade(frame, label, inset) {
+    const host = el("div", "x-fade-host"), fade = el("div", "x-fade");
+    fade.setAttribute("aria-hidden", "true");
+    fade.hidden = true;
+    if (inset) fade.classList.add("mid");   // 不貼 frame 右緣:不跟著圓角
+    host.appendChild(frame); host.appendChild(fade);
+    function sync() {
+      const span = frame.scrollWidth - frame.clientWidth;
+      const over = span > 1;
+      fade.hidden = span < SCROLL_FADE_PX || frame.scrollLeft >= span - 1;
+      if (!fade.hidden) fade.style.right = (inset ? inset() : 1) + "px";
+      if (over) { frame.tabIndex = 0; frame.setAttribute("role", "region"); frame.setAttribute("aria-label", label); }
+      else { frame.removeAttribute("tabindex"); frame.removeAttribute("role"); frame.removeAttribute("aria-label"); }
+    }
+    frame.addEventListener("scroll", sync, { passive: true });
+    if (typeof ResizeObserver === "function") { const ro = new ResizeObserver(sync); ro.observe(frame); if (frame.firstElementChild) ro.observe(frame.firstElementChild); }
+    return host;
+  }
+
   window.BlaveReport = window.BlaveReport || {};
+  window.BlaveReport.scrollFade = scrollFade;
   window.BlaveReport.renderBacktest = renderBacktest;
   window.BlaveReport.buildMeta = buildMeta;   // 參數掃描分頁的 meta 列沿用同一行(report-robust.js 經 opts.buildMeta 拿,不直接讀這裡)
-  window.BlaveReport.fmtSignedPct = fmtSignedPct;   // 聊天結果卡的總報酬 / 最大回撤(renderer/results.js):跟回測頁同一支格式
+  window.BlaveReport.fmtSignedPct = fmtSignedPct;   // 聊天結果卡的年化 / 最大回撤(renderer/results.js):跟回測頁同一支格式
+  window.BlaveReport.fmtFixed = fmtFixed;   // 結果卡的 Sharpe(不帶 %、不帶正號)
   // 純計算函式掛出來給一次性的核對腳本用;畫面不靠這個
   window.BlaveReport._bt = {
+    heatGeom: heatGeom, fmtHeat: fmtHeat, heatFit: heatFit, heatSnapMin: heatSnapMin,
     buildSeries: buildSeries, buildMonthly: buildMonthly, buildYearly: buildYearly,
     readMcpt: readMcpt, fmtSignedPct: fmtSignedPct,
-    readMcptDist: readMcptDist, annualReturn: annualReturn, annualVol: annualVol, dailyWinRate: dailyWinRate,
+    readMcptDist: readMcptDist, readBand: readBand, readBh: readBh, annualReturn: annualReturn, annualVol: annualVol, dailyWinRate: dailyWinRate,
   };
 })();

@@ -10,12 +10,37 @@ the agent do not pick it up in passing (SYSTEM could still take it on purpose).
 
 Imported two ways: capital_worker.py runs as a bare script with lib/ on
 sys.path (`import capital_vault`), order_capital.py as `lib.capital_vault`.
-Keep it free of other lib imports.
+Keep it free of other lib imports (winreplace aside: stdlib only, same two ways).
 """
 import hashlib
 import json
 import os
 import time
+
+try:
+    if __package__ == "lib":  # never a same-named file elsewhere on sys.path
+        from lib.winreplace import atomic_replace
+    else:  # run as a script: lib/ is sys.path[0]
+        from winreplace import atomic_replace
+except ImportError:  # half-updated workspace (lib/winreplace.py not landed): plain replace
+    atomic_replace = os.replace
+try:
+    if __package__ == "lib":  # never a same-named file elsewhere on sys.path
+        from lib.winreplace import load_json, read_retry
+    else:  # run as a script: lib/ is sys.path[0]
+        from winreplace import load_json, read_retry
+except ImportError:  # half-updated workspace (lib/winreplace.py without load_json): no read retry
+    def read_retry(read, *args, **kwargs):
+        return read(*args, **kwargs)
+
+    def load_json(path, **open_kw):
+        with open(path, **open_kw) as f:
+            return json.load(f)
+
+
+def _read_text(path):
+    with open(path) as f:
+        return f.read()
 
 VAULT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                      "credentials", "capital_vault.json")
@@ -43,6 +68,16 @@ ORDER_SETTLE_S = 20
 LAST_ORDER_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                "state", "capital_last_order_at")
 _last_order_mem = 0.0
+# A marker still unreadable this long after the first failed read is not a replace in flight:
+# 15 settle windows (5 min) is past any Defender hold and one reconciler heartbeat, so from
+# then on the read raises — the reconciler counts it as a failed account read (notified,
+# auto-halt) instead of skipping 群益 silently every round.
+MARKER_UNREADABLE_MAX_S = ORDER_SETTLE_S * 15
+_marker_unreadable_since = None
+
+
+class MarkerUnreadable(RuntimeError):
+    pass
 
 
 def mark_order_sent():
@@ -52,7 +87,7 @@ def mark_order_sent():
         os.makedirs(os.path.dirname(LAST_ORDER_PATH), exist_ok=True)
         with open(LAST_ORDER_PATH + ".tmp", "w") as f:
             f.write(repr(_last_order_mem))
-        os.replace(LAST_ORDER_PATH + ".tmp", LAST_ORDER_PATH)
+        atomic_replace(LAST_ORDER_PATH + ".tmp", LAST_ORDER_PATH)
     except OSError as e:
         import logging
         logging.warning(f"capital: last-order marker not written ({type(e).__name__}) — "
@@ -60,12 +95,31 @@ def mark_order_sent():
 
 
 def last_order_at():
-    """Unix time of the last 群益 futures order sent on this machine, 0.0 if none."""
+    """Unix time of the last 群益 futures order sent on this machine, 0.0 if none. A marker that
+    is there but unreadable counts as an order sent just now: the caller waits a round instead
+    of trusting a position read that may predate another process's fill."""
+    global _marker_unreadable_since
     try:
-        with open(LAST_ORDER_PATH) as f:
-            disk = float(f.read().strip() or 0)
-    except (OSError, ValueError):
+        disk = float(read_retry(_read_text, LAST_ORDER_PATH).strip() or 0)
+    except FileNotFoundError:
         disk = 0.0
+    except ValueError:  # not a number: when it was written still bounds the order, and expires
+        try:
+            disk = os.path.getmtime(LAST_ORDER_PATH)
+        except OSError:
+            disk = time.time()
+    except OSError as e:
+        now = time.time()
+        if _marker_unreadable_since is None:
+            _marker_unreadable_since = now
+        if now - _marker_unreadable_since > MARKER_UNREADABLE_MAX_S:
+            raise MarkerUnreadable(
+                f"群益下單紀錄 {LAST_ORDER_PATH} 已 {int(now - _marker_unreadable_since)} 秒讀不到"
+                f"({type(e).__name__}),群益部位無法確認是否已更新,本輪不下群益單 / the 群益 "
+                f"last-order marker has been unreadable for {int(now - _marker_unreadable_since)} s; "
+                f"群益 is not traded until it can be read") from e
+        return max(now, _last_order_mem)
+    _marker_unreadable_since = None
     return max(disk, _last_order_mem)
 
 
@@ -74,12 +128,21 @@ def fingerprint(login_id, password):
     return hashlib.sha256(f"capital-vault-v1\0{login_id}\0{password}".encode()).hexdigest()[:16]
 
 
+BLOCK_UNREADABLE = 300  # = runtime/capital_connect._UNREADABLE_BLOCK: shown as 「重新輸入交易密碼」
+
+
 def _read_block(login_id, password):
+    """The block on these credentials, None when there is none. A block file that is there but
+    unreadable is a block (code BLOCK_UNREADABLE): another wrong-password login can lock the
+    account."""
     try:
-        with open(BLOCK, encoding="utf-8") as f:
-            block = json.load(f)
-    except (OSError, ValueError):
+        block = load_json(BLOCK, encoding="utf-8")
+    except FileNotFoundError:
         return None
+    except (OSError, ValueError):
+        return {"code": BLOCK_UNREADABLE, "unreadable": True}
+    if not isinstance(block, dict):
+        return {"code": BLOCK_UNREADABLE, "unreadable": True}
     return block if isinstance(block, dict) and block.get("fp") == fingerprint(login_id, password) else None
 
 
@@ -88,7 +151,7 @@ def _write_block(block):
         os.makedirs(os.path.dirname(BLOCK), exist_ok=True)
         with open(BLOCK + ".tmp", "w", encoding="utf-8") as f:
             json.dump(block, f)
-        os.replace(BLOCK + ".tmp", BLOCK)
+        atomic_replace(BLOCK + ".tmp", BLOCK)
         return True
     except OSError:
         return False
@@ -103,6 +166,8 @@ def login_blocked(login_id, password, consume_retry=False):
     block = _read_block(login_id, password)
     if not block:
         return None
+    if block.get("unreadable"):
+        return BLOCK_UNREADABLE
     grant = block.get("grant")
     if consume_retry and block.get("allow_once") and isinstance(grant, str) and grant.isalnum():
         try:
@@ -115,12 +180,70 @@ def login_blocked(login_id, password, consume_retry=False):
     return block.get("code")
 
 
-def block_login(login_id, password, code):
+def block_login(login_id, password, code, auto=False):
+    """`auto`: written by a login nobody is watching (the worker's loop, the order lib) — the
+    block is then the user's P1 (venue_login_blocked), sent once. A probe's block is not: the
+    user is looking at the answer. The runtime's own writer keeps only fp/code/at/unlock_used,
+    so a block it rewrites is never sent (again)."""
     if code not in BLOCK_CODES:
         return
     prev = _read_block(login_id, password) or {}
-    _write_block({"fp": fingerprint(login_id, password), "code": code, "at": int(time.time()),
-                  "unlock_used": bool(prev.get("unlock_used"))})
+    if prev.get("unreadable"):
+        prev = {"unlock_used": True}  # unknown whether the one post-unlock retry was spent: assume it was
+    block = {"fp": fingerprint(login_id, password), "code": code, "at": int(time.time()),
+             "unlock_used": bool(prev.get("unlock_used"))}
+    if auto:
+        block["auto"] = True
+    if _write_block(block) and auto:
+        notify_stopped()
+
+
+# 群益's two blocking answers → the class venue_login_blocked carries (api notify._LOGIN_BLOCK_REASON)
+STOP_REASONS = {300: "PASSWORD", 307: "LOCKED"}
+
+
+def _held_rows():
+    """The last snapshot's rows as 'TXFK6 +2', or None. Read before the worker replaces the
+    snapshot with ok=false; a notice retried later has none to give."""
+    try:
+        rows = load_json(os.path.join(os.path.dirname(BLOCK), "capital_account.json"),
+                         encoding="utf-8").get("positions")
+        out = [f"{str(r['symbol'])[:12]} {float(r['lots']) * (1 if r['side'] == 'buy' else -1):+g}"
+               for r in rows if float(r.get("lots") or 0)][:10] if rows else None
+        return out or None
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return None
+
+
+def notify_stopped(min_age=0):
+    """The standing automatic block's P1, once. `min_age`: the reconciler's retry leaves the
+    writer of a block this long to send it itself. Never raises: a notice must not cost a login."""
+    try:
+        block = load_json(BLOCK, encoding="utf-8")
+        if not isinstance(block, dict) or not block.get("auto") or block.get("notified") \
+                or time.time() - float(block.get("at") or 0) < min_age:
+            return
+        if __package__ == "lib":
+            from lib.events import emit
+        else:  # run as a script: lib/ is sys.path[0]
+            from events import emit
+        if emit("venue_login_blocked", venue="capital", reason=STOP_REASONS.get(block.get("code"), "UNKNOWN"),
+                positions=_held_rows()) is not None:
+            _write_block(dict(block, notified=True))
+    except (OSError, ValueError, TypeError, ImportError):
+        pass
+
+
+def stopped(env):
+    """The 300/307 that stops every login with this machine's 群益 credentials, or None — also
+    None when the credentials cannot be resolved (the desktop's not handed over yet)."""
+    try:
+        login_id, password = resolve(env)
+    except RuntimeError:
+        return None
+    if not login_id or not password:
+        return None
+    return login_blocked(login_id, password)
 
 
 # Answers that come only after 群益 has checked the password: the password is
@@ -129,13 +252,14 @@ def block_login(login_id, password, code):
 PASSWORD_OK_CODES = (0, 2003, 321, 507, 600, 602, 604)
 
 
-def record_login(login_id, password, code):
+def record_login(login_id, password, code, auto=False):
     """Right after SKCenterLib_Login, in every login path: 300/307 blocks these
     credentials; a PASSWORD_OK_CODES answer clears their block (a post-unlock
     retry that got past the password but failed later must not leave the user
-    stuck behind a spent 307); any other code leaves the block as it is."""
+    stuck behind a spent 307); any other code leaves the block as it is.
+    `auto`: see block_login."""
     if code in BLOCK_CODES:
-        block_login(login_id, password, code)
+        block_login(login_id, password, code, auto=auto)
     elif code in PASSWORD_OK_CODES:
         clear_block(login_id, password)
 
@@ -154,6 +278,72 @@ def clear_block(login_id, password):
             pass
 
 
+# Where SKCOM lives and logs. Cloud boxes: C:\skcom\x64 (capital_setup.ps1, unchanged), SKCOM's own
+# default log location. Desktop (BLAVE_AGENT_LOCAL=1): under the signed-in user's %LOCALAPPDATA% —
+# C:\ root is writable by every local account (a planted or swapped DLL would run inside the
+# processes holding the credentials), and SKCOM's own log carries the national ID in plain text.
+# = runtime/capital_local.local_dir (tests/check_capital_local.py pins the two equal).
+CLOUD_SKCOM_DIR = r"C:\skcom\x64"
+
+
+def local_dir():
+    """<%LOCALAPPDATA%>\Blave\capital on the desktop, None on a cloud box."""
+    if os.environ.get("BLAVE_AGENT_LOCAL") != "1" or not os.environ.get("LOCALAPPDATA"):
+        return None
+    return os.path.join(os.environ["LOCALAPPDATA"], "Blave", "capital")
+
+
+def skcom_dll():
+    d = local_dir()
+    return os.path.join(d, "skcom", "x64", "SKCOM.dll") if d else CLOUD_SKCOM_DIR + "\\SKCOM.dll"
+
+
+def set_log_path(center):
+    """Before the login: SKCOM's log (it has the national ID) goes to the user's own folder on the
+    desktop — deleted with the binding (runtime/capital_local.drop_local). Cloud: left as it was."""
+    d = local_dir()
+    if not d:
+        return
+    log = os.path.join(d, "log")
+    os.makedirs(log, exist_ok=True)
+    center.SKCenterLib_SetLogPath(log)
+
+
+# Desktop app (runtime/capital_local.py): no vault file — the daemon holds the
+# real values and hands each child ONE stdin line ({capital_api_key,
+# capital_password}); the reconciler gets the same keys inside its combined line
+# (runtime/local_daemon.run_reconciler → use_local_secrets).
+STDIN_FLAG = "BLAVE_CAPITAL_STDIN"
+_LOCAL = None
+
+
+def use_local_secrets(d):
+    global _LOCAL
+    _LOCAL = {k: d[k] for k in ("capital_api_key", "capital_password") if isinstance(d, dict) and isinstance(d.get(k), str)}
+
+
+def _read_stdin_line(fd=0, limit=8192):
+    """One line off the raw fd, byte by byte: nothing may stay buffered for a later reader."""
+    out = bytearray()
+    while len(out) < limit:
+        b = os.read(fd, 1)
+        if not b or b == b"\n":
+            break
+        out += b
+    return out.decode("utf-8", "replace").strip()
+
+
+def _local_secrets():
+    if _LOCAL is None and os.environ.get(STDIN_FLAG) == "1":
+        os.environ.pop(STDIN_FLAG, None)  # read once; a child of ours must not wait on it
+        try:
+            d = json.loads(_read_stdin_line() or "{}")
+        except (OSError, ValueError):
+            d = {}
+        use_local_secrets(d)
+    return _LOCAL
+
+
 def resolve(env):
     """(login_id, password) for SKCOM login from a parsed .env mapping; the
     vault when .env holds the sentinel. (None, None) when nothing is bound."""
@@ -162,6 +352,16 @@ def resolve(env):
     password = env.get("capital_password")
     if not (password or "").startswith(PW_PREFIX):
         return login_id, password
+    local = _local_secrets()
+    if local is not None or os.environ.get("BLAVE_AGENT_LOCAL") == "1":
+        local = local or {}
+        lid, lpw = local.get("capital_api_key"), local.get("capital_password")
+        if not lid or not lpw:
+            raise RuntimeError("群益 credentials were not handed over by the Blave app — open the app (自動下單) and try again")
+        # a line from an older bind must never log in: three wrong passwords lock the account
+        if PW_PREFIX + fingerprint(lid, lpw) != password:
+            raise RuntimeError("群益 credentials handed over do not match this computer's binding — reconnect 群益 in the app")
+        return lid, lpw
     try:
         with open(VAULT, encoding="utf-8") as f:
             v = json.load(f)

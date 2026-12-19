@@ -1,62 +1,59 @@
+<div align="center">
+
+<img src="docs/icon.png" width="80" alt="">
+
 # Blave Agent
 
-**クオンツ・ワークスペース**
+**AI エージェント向けのクオンツ取引基盤**<br>
+Claude Code でも Codex でも内蔵の AI でも、ペーパートレード口座と発注がすぐ使えます。無料・オープンソース。
 
-## あなたのエージェントをクオンツにする
-
-無料・オープンソース。Claude Code や Codex につなぐだけ。アイデアを話せば、戦略を書き、バックテストし、自動売買まで動かす。
+<a href="https://github.com/Blave-TW/blave-agent/releases"><img src="https://img.shields.io/github/v/release/Blave-TW/blave-agent?filter=desktop-*&label=latest&color=555" alt="最新リリース"></a>
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | **日本語** | [Español](README.es.md) | [Português](README.pt.md) | [Tiếng Việt](README.vi.md)
 
-> この文書は英語版 README の commit [`6944ddd`](https://github.com/Blave-TW/blave-agent/blob/6944ddd/README.md) から翻訳したもので、変更の少ない節だけを訳しています。最新情報、対応取引所とデータ、クラウドサーバー、ディレクトリ構成、コントリビュート方法、メンテナー向けの説明は[英語版](README.md)をご覧ください。内容に食い違いがある場合は、英語の原文が優先されます。
+<a href="https://download.blave.org/desktop/mac/Blave-universal.dmg?src=gh_readme_ja"><img src="docs/readme-dl-mac.ja.png" alt="Mac 版をダウンロード" width="250"></a>&nbsp;&nbsp; <a href="https://download.blave.org/desktop/win/Blave-Setup.exe?src=gh_readme_ja"><img src="docs/readme-dl-win.ja.png" alt="Windows 版をダウンロード" width="250"></a>
 
-![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-lightgrey) ![Platform: macOS | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey)
+</div>
+
+> この文書は英語版 README の commit [`20fa7f3`](https://github.com/Blave-TW/blave-agent/blob/20fa7f3/README.md) から翻訳したものです。食い違いがある場合は英語の原文が優先されます。
 
 https://github.com/user-attachments/assets/7b33edb7-9c65-4e19-854a-40295c6e8b74
 
-[macOS 版をダウンロード](https://github.com/Blave-TW/blave-agent/releases/latest) · [Windows 版をダウンロード](https://download.blave.org/desktop/win/Blave-Setup.exe) · [クイックスタート（ソースから）](#quick-start) · [PC を閉じても動かす](https://blave.org/agent/ja)
+<p align="center"><a href="https://blave.org/docs/ja">ドキュメント</a></p>
 
-役に立ったらリポジトリに Star を。新しいバージョンの通知を受け取るには Watch › Releases を選んでください。
+## できること
 
-## ほかのトレーディングエージェントとの違い
+- **すべての戦略を 1 つのアプリに。** 戦略ごとにバックテスト、取引履歴、パラメータ探索、保存済みバージョン。
+- **新しい戦略は、すべて同じ物差しで検証。** 先読みチェック、MCPT の p 値（単一銘柄）、パラメータの平坦域、ウォークフォワード。
+- **手数料は最初から実費。** 手数料 0 には警告が出ます。
+- **自動売買はもう組み込み済み。** Binance、OKX、Bybit、BingX、Gate.io、Bitget、StockCoin、Bitunix、台湾指数先物も（永豐期貨は Mac・Windows、群益期貨・統一期貨は Windows）。
+- **ペーパートレード。** キーは不要です。
+- **アイデアは Web から。** エージェントがいくつかのサイトを読み、バックテストできる案を 3 つ持ち帰ります。
+- **AI を選ぶ。** Claude Code、Codex、DeepSeek キー、または Blave AI。
 
-### 過剰最適化を確かめ、実際の手数料で計算するバックテスト
+![アプリ内の BTC ブレイクアウト戦略](docs/readme-backtest.png)
 
-過剰最適化とは、パラメータがたまたま過去のデータに合っているだけの状態のことです。
-
-- Type A のバックテストでは、毎回デフォルトでモンテカルロ順列検定（MCPT、`lib/validation.py`）を実行し、p 値を記録します。データをシャッフルしても同じくらいの成績が出せたのではないか、を確かめるためです。
-- パラメータ探索（`lib/param_scan.py`）が探すのは、いちばん成績のよい 1 マスではなく、どれを選んでも機能するパラメータの平坦域です。
-- ローリング walk-forward（`lib/walk_forward.py`）でアウトオブサンプルの成績を測ります。
-- 手数料は実際の市場に合わせるべきです。手数料 0 は `lib/quality_check.py` が警告しますが、変更を強制はしません。
-- 1 つのアイデアにつき、バックテストはデフォルトで 1 回です。結果が悪ければそのまま報告し、数字がよく見えるまでこっそりパラメータを調整し直すことはしません（[`AGENTS.md`](AGENTS.md) の *Iteration Brakes* を参照）。
-
-### 実運用で動いているのがバックテストしたコードかがわかる
-
-バックテストのたびに、戦略のバージョンが固定されます。実運用で動いているコードがそのバージョンと一致しなくなると、その戦略にはフラグが付き、Web のワークスペースには「稼働中」ではなく「稼働中 · ファイル変更あり」と表示されます。フラグが付いても戦略の実行は止まりません。対象はバックテストを行う戦略タイプ（Type A と C）で、かつバージョンが記録された戦略だけです。
-
-### 注文ループに LLM はいない
-
-エージェントはリサーチとコードの記述を担当します。スケジュール実行されるのは決定的なコードで、`manager/reconciler.py` が口座を目標ポジションに近づけます。キルスイッチ（`state/HALT`）は注文ライブラリの層で新規のエクスポージャーをブロックし、決済とストップは通常どおり通します。
-
-### ニュースを読んでから書くレポート
-
-朝のブリーフィング、引け後のレポート、個別銘柄レポート、リサーチレポートを頼むと、エージェントは書く前にニュースを読みます——少なくとも 3 つの異なるサイトです。チャートはすべて実際のデータ系列から描き、モデルの記憶からは描きません。各レポートは、要約と「この読みが間違っていたとわかる条件」1 つで締めくくります。清算マップは、実際に清算された分とモデルによる推定を 2 つのレイヤーに分けて描き、それぞれにそう明記します。
-
-### 見ていられるブラウザ
-
-エージェントが Web を読むときは、アプリ内蔵のブラウザを使います。読んでいるページはあなたの画面に表示され、隠れたプロセスの中ではありません。取引所のアカウントページとプライベートネットワークのアドレスはブロックされます。この回にまだ訪れていないサイトの、長いパラメータを含む URL は、開く前にいったん止まってあなたに確認します。
+<p align="center">⭐ API の配線に費やす週末が浮いたら、Star をお願いします。ほかのトレーダーが見つけやすくなります。</p>
 
 <a id="quick-start"></a>
 
-## クイックスタート（ソースから）
+## クイックスタート
 
-必要なもの：
+1. [macOS](https://download.blave.org/desktop/mac/Blave-universal.dmg?src=gh_readme_ja) 版か [Windows](https://download.blave.org/desktop/win/Blave-Setup.exe?src=gh_readme_ja) 版をダウンロードして開きます。
+2. AI を選びます。
+3. アイデアを話します：
 
-- macOS 13 以降。パッケージ版はユニバーサルビルドで、Apple Silicon と Intel のどちらも 1 つのダウンロードで動きます。
-- または Windows 10、11 の x64（Electron 44 が対応するバージョン。ARM は未テスト）。Windows インストーラーにはまだコード署名がないため、初回インストール時に Windows が警告を表示します。説明文の下にあるリンクをクリックし、続けて画面の下に増えたボタンをクリックしてください。
-- Node.js 22.12 以降と npm（`shell/package.json` › `engines`）
-- `PATH` 上の `python3`（Windows では `python`）。パッケージ版は Python 3.12 を同梱しています。ソースから実行する場合は、システムの Python で venv を作成します。
-- インストールしてサインイン済みの Claude Code または Codex、従量課金の DeepSeek API キー、あるいは Blave アカウント
+> BTCUSDT の 4 時間足でバックテストして。SMA 20 が SMA 60 を上抜けたらロング、下に戻ったらノーポジション。手数料は片道 0.05%。
+
+<details><summary>プラットフォームについて</summary>
+
+macOS 13 以降（ユニバーサルビルド）または Windows 10/11 x64。Windows インストーラーはまだ署名されていません：「詳細情報 › 実行」を選んでください。
+
+</details>
+
+<details><summary>ソースからビルド</summary>
+
+必要なもの：Node.js 22.12 以降、`PATH` 上の Python 3。
 
 ```
 git clone https://github.com/Blave-TW/blave-agent.git
@@ -65,63 +62,43 @@ npm install
 npm start
 ```
 
-Windows では PowerShell で実行します（PowerShell の実行ポリシーで `npm` スクリプトがブロックされても、`npm.cmd` なら動きます）：
+Windows では PowerShell で `npm.cmd install` と `npm.cmd start` を実行します。
 
-```powershell
-git clone https://github.com/Blave-TW/blave-agent.git
-cd blave-agent\shell
-npm.cmd install
-npm.cmd start
-```
+</details>
 
-初回起動時に、エージェントを動かす AI を選びます：
+## 安全性
 
-- **自分の Claude Code または Codex。** Blave アカウントは不要で、Blave は AI の料金を一切請求しません。アプリは CLI を起動するだけで、Claude Code や Codex の認証情報は CLI 側に残ります。
-- **自分の API キー（DeepSeek）。** 従量課金のキーを貼り付けます。料金は DeepSeek から直接請求され、Blave は AI の料金を一切請求しません。キーはこのコンピューターのキーチェーンに残り（Windows では暗号化して保存）、agent からは読めません。リクエストはアプリがローカルで中継します。
-- **Blave AI。** Blave アカウントでサインインします。従量課金です。
+- **資金の配分と取引の再開は、あなたにしかできません。** エージェントにできるのは停止だけです。
+- **すべての注文は取引所に照会して確認され**、`state/audit.jsonl` に記録されます。
+- **バックテストが示すのは過去です。** 取引では全額を失うこともあります。
 
-あとはアイデアを話すだけです。たとえば：
+取引所とキー：[ドキュメント](https://blave.org/docs/ja/exchange_api) · データソース：[暗号資産](https://blave.org/docs/ja/data_crypto)、[台湾株](https://blave.org/docs/ja/data_twstock)
 
-- 「BTCUSDT の 4 時間足でバックテストして。20 期間 SMA が 60 期間 SMA を上抜けたらロング、下に戻ったらノーポジション。手数料は片道 0.05%。」
-- 「BTC、ETH、SOL を均等ウェイトで組み、毎週リバランスするポートフォリオを作ってバックテストして。」
-- 「その戦略の 2 つの SMA の長さを両方スキャンして、平坦域がどこにあるか見せて。」
+## クラウドで動かす（有料）
 
-エージェントはコードを書く前に、すべてのアイデアを 3 つのタイプのどれかに分類します：
-
-| タイプ | 内容 | バックテスト |
-|---|---|---|
-| A | 固定の 1 銘柄・固定の時間足で、ポジションは 1 つ（ロング／ショート／ノーポジション） | 必須 |
-| C | ポートフォリオ：N 銘柄と、合計が 1 以下のウェイトベクトル。スケジュールでリバランス | 必須 |
-| B | それ以外すべて：スクリーナー、グリッド、アービトラージ、アラート、単発の執行 | なし |
-
-インターフェースはシステムの言語に従います（英語または繁体字中国語）。上書きするには：`BLAVE_LANG=en npm start`（PowerShell：`$env:BLAVE_LANG="en"; npm.cmd start`）。
+PC を閉じても戦略は動き続け、Web や Telegram から話しかけられます。[プラン](https://blave.org/agent/ja)
 
 ## 最新情報
 
-最新情報は英語版をご覧ください：[README.md › News](README.md#news)
+各バージョンの変更点：[Releases](https://github.com/Blave-TW/blave-agent/releases)。Watch › Releases で新しいバージョンの通知を受け取れます。
 
-## 安全性と限界
+## 開発者向け
 
-- **取引所のキーの保存場所は、使う環境によって異なります。** デスクトップ版：あなたのコンピューター上のワークスペースの `.env`（macOS は `~/Blave/workspace/.env`、Windows は `%USERPROFILE%\Blave\workspace\.env`）。クラウドサーバー：あなた専用のサーバー上のワークスペースの `.env`。Web ページで取引所を連携した場合：キーは Blave が暗号化して保存します。エージェントはワークスペースの `.env` を読めますが、ルールでキーの値を表示することは禁じられています（`references/exchange-connect.md`）。キーには読み取り＋取引権限だけを付与し、出金権限は決して付与しないでください。出金権限のあるキーは接続時に拒否されます（Binance、OKX、BingX、Bybit。デスクトップ版、クラウドサーバー、Web ページのいずれでも同じです）。Gate.io はこの権限の情報をまったく返さないため、こちらはご自身で確認してください。
-- 投入金額の設定と取引の再開は、あなた自身が行います——デスクトップ版はアプリの「自動売買」ページ、クラウドサーバーは Web のワークスペースで。頼まれても、エージェントは代わりに行いません。エージェントがいつでも自分の判断で行ってよいのは、キルスイッチを作動させることだけです。
-- デスクトップ版では、Blave が起動している間だけ注文が出ます。終了して開き直したあとは、「取引を開始」を押すまで取引は一時停止したままです。
-- エージェントは確かめてから報告します。ファイルを編集したら読み直し、注文を出したら取引所に照会してから「発注した」と伝えます。すべての注文試行は `state/audit.jsonl` に記録されます。
-- バックテストが示すのは過去です。将来の結果を予測も保証もしません。MCPT は成績が統計的に有意かどうかを、パラメータ探索は過剰最適化していないかを確かめます。どちらもバックテストに騙される可能性を下げるだけで、なくすことはできません。
-- ここにあるものはいずれも投資助言ではありません。取引では損失が出ることがあり、全額を失うこともあります。
+<details><summary>ディレクトリ構成、テスト、コントリビュート</summary>
+
+まず `AGENTS.md`、次に `examples/README.md` と `references/lib.md` を読んでください。`tests/` は契約ごとに 1 ファイルです。PR の前に、変更に関わるテストを実行し、`pre-commit install` を実行してください。
+
+</details>
+
+## ライセンス
+
+Apache-2.0。あなたが書いた戦略はあなたのものです。「Blave」は商標です。フォークする場合は名前を変えてください。
+
+Claude Code と Codex は、それぞれの所有者の製品です。Blave Agent はそれらと提携しておらず、推奨も受けていません。
 
 ## コード署名ポリシー
 
 Windows 版にはまだコード署名がありません。[SignPath Foundation](https://signpath.org) のオープンソースプログラムに申請中で、承認されるまで Windows インストーラーは未署名です。承認後は、Windows のコード署名を [SignPath.io](https://signpath.io) が無償で提供し、証明書は SignPath Foundation が発行します。リリースは、このリポジトリの公開 GitHub Actions ワークフローがタグ付きのコミットからビルドし、署名リクエストはそのつどリポジトリのオーナーが承認します。役割：作成者とレビュアー——書き込み権限を持つメンテナー。承認者——リポジトリのオーナー。このプログラムは、[プライバシーポリシー](https://blave.org/disclaimer/ja/privacy_policy)に記載されている場合を除き、第三者に情報を一切提供しません。macOS 版は Blave 自身の Apple の署名 ID で署名・公証されています。
-
-## ライセンス
-
-**Apache-2.0**——[`LICENSE`](LICENSE) と [`NOTICE`](NOTICE) を参照してください。商用を含め、使用・改変・再配布ができ、特許の許諾も含まれます。「Blave」と Blave のロゴは商標です。フォークする場合は名前を変えてください。
-
-**あなたが書いた戦略はあなたのものです。** `strategies/` 以下にあなた（またはあなたに代わってエージェント）が書いたものは本プロジェクトの一部ではなく、ライセンスも及びません。
-
-有料の部分はこのリポジトリにはありません。クラウドサーバー、マーケットデータ、Blave の LLM プロキシは blave.org のサービスです。このコードは、あなた自身の AI サブスクリプションとデータソースを使って、あなたのコンピューター上で無料で動きます。
-
-Claude Code と Codex は、それぞれの所有者の製品です。Blave Agent はそれらと提携しておらず、推奨も受けていません。
 
 ---
 

@@ -7,10 +7,12 @@ alone but flagged on stdout and in the log when it sits below the library listin
 the seeded private RNG makes the p-value reproducible without touching the global seed,
 that vol_window follows the bar frequency, that stats.json is written atomically, that a
 live tick carries all three over (+ the _carry_over edge cases), and that scan_grid never
-touches lib.validation.mcpt (monkeypatched counter).
+touches lib.validation.mcpt (monkeypatched counter), that the fast path gives the plain
+loop's Sharpes bit for bit (NaN inputs routed to the loop), and that the fast path never
+reaches a BLAS dot / matmul (multi-threaded under OpenBLAS: fights the loop for the cores).
 Run: cd blave-agent && MPLBACKEND=Agg .venv/bin/python tests/check_mcpt_auto.py
 """
-import json, math, os, sys, tempfile
+import ast, inspect, json, math, os, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("MPLBACKEND", "Agg")
 import numpy as np
@@ -135,6 +137,10 @@ check(len(_gate) == 1 and "1000" in _gate[0], f"整條路徑也印上架提示(l
 check(not any("reduced" in m for m in cap.msgs), f"沒降 n 就不該有降 n 的 warning → {cap.msgs}")
 # stdout 才是 agent 真的會讀到的通道:既有那行形狀不准動,提示另起一行
 check("  MCPT p-value: " in _so and "(n=300," in _so, f"既有那行 stdout 形狀原封不動 → {[l for l in _so.splitlines() if 'MCPT p-value' in l]}")
+_pl = [l for l in _so.splitlines() if "MCPT p-value" in l]
+_k = round(st["MCPT p-value"] * 300)
+check(len(_pl) == 1 and f"(n=300, {_k} beat it, p " in _pl[0] and ("p < 0.05: significant edge)" in _pl[0] or "p >= 0.05: no significant edge)" in _pl[0]) and "%" not in _pl[0],
+      f"後綴講次數＋小數門檻、不寫 95% → {_pl}")
 _solines = [l for l in _so.splitlines() if "listing minimum" in l]
 check(len(_solines) == 1 and "n=300" in _solines[0] and "MCPT_N" in _solines[0] and "1000" in _solines[0],
       f"低於門檻 → stdout 必須多出獨立一行,含 n、門檻與動作 → {_solines}")
@@ -169,11 +175,11 @@ ppy = periods_per_year(DF.index[50:], N - 50)
 check(seen.get("vol_window") == max(20, round(ppy / 12)) == 736, f"1h 資料 vol_window = max(20, round(ppy/12)) → {seen.get('vol_window')} (ppy={ppy:.0f})")
 check(max(20, round(252 / 12)) == 21 and max(20, round(8760 / 12)) == 730, "日 K → 21、1h 24/7 → 730(≈ 既有 720)")
 check(isinstance(seen.get("rng"), np.random.Generator) and "max_lev" not in seen and "target_vol" not in seen, "傳入私有 rng;max_lev / target_vol 維持 lib 預設")
-d1 = V.mcpt(DF["Close"].values, compute(DF).values, n=50, rng=np.random.default_rng(42))[2]
-d2 = V.mcpt(DF["Close"].values, compute(DF).values, n=50, rng=np.random.default_rng(42))[2]
-d3 = V.mcpt(DF["Close"].values, compute(DF).values, n=50, rng=np.random.RandomState(42))[2]
+d1 = V.mcpt(DF["Close"].values, compute(DF).values, fee=0.0005, n=50, rng=np.random.default_rng(42))[2]
+d2 = V.mcpt(DF["Close"].values, compute(DF).values, fee=0.0005, n=50, rng=np.random.default_rng(42))[2]
+d3 = V.mcpt(DF["Close"].values, compute(DF).values, fee=0.0005, n=50, rng=np.random.RandomState(42))[2]
 check(np.array_equal(d1, d2) and np.isfinite(d3).all() and len(d3) == 50, "mcpt(rng=default_rng(42)) 兩次 dist 相同;RandomState 也可用")
-check(len(V.mcpt(DF["Close"].values, compute(DF).values, n=20)[2]) == 20, "rng=None 維持全域行為")
+check(len(V.mcpt(DF["Close"].values, compute(DF).values, fee=0.0005, n=20)[2]) == 20, "rng=None 維持全域行為")
 
 # ── 3. failure is a warning, not a failed backtest ────────────────────────────
 R.run(cfg("flat"), fetch, lambda df: pd.Series(0.0, index=df.index))  # 0 trades
@@ -200,16 +206,27 @@ try:
 finally:
     V.mcpt = orig
 
-# ── 4. live tick carries all three over ───────────────────────────────────────
+# ── 4. a live tick leaves stats.json alone; a performance refresh carries all three over ──
+stats_path = os.path.join(tmp, "strategies", "auto", "stats.json")
 before = stats_of("auto")
+before_mtime = os.stat(stats_path).st_mtime_ns
 os.environ["BLAVE_MODE"] = "live"
 try:
     R.run(cfg("auto"), fetch, compute)
 finally:
     os.environ.pop("BLAVE_MODE", None)
+check(os.stat(stats_path).st_mtime_ns == before_mtime, "live tick → stats.json 完全不動(訊號與 state 而已)")
+os.environ["BLAVE_MODE"] = "live"
+os.environ[R.STATS_REFRESH_ENV] = "1"
+try:
+    R.run(cfg("auto"), fetch, compute)
+finally:
+    os.environ.pop("BLAVE_MODE", None)
+    os.environ.pop(R.STATS_REFRESH_ENV, None)
 after = stats_of("auto")
-check({k: after.get(k) for k in R.MCPT_KEYS} == {k: before[k] for k in R.MCPT_KEYS}, "live tick → 三個 MCPT key(含 Distribution)原樣帶過")
-check(after["Generated At"] == before["Generated At"], "live tick → Generated At 帶過不重蓋")
+check(os.stat(stats_path).st_mtime_ns > before_mtime, "更新績效 → stats.json 重寫(同資料內容相同,看 mtime)")
+check({k: after.get(k) for k in R.MCPT_KEYS} == {k: before[k] for k in R.MCPT_KEYS}, "更新績效 → 三個 MCPT key(含 Distribution)原樣帶過")
+check(after["Generated At"] == before["Generated At"], "更新績效 → Generated At 帶過不重蓋")
 sdir = os.path.join(tmp, "strategies", "auto")
 check(R._carry_over(sdir, "live") == {k: before[k] for k in R.MCPT_KEYS + (R.GENERATED_AT_KEY,)}, "_carry_over(live) 回三 key + Generated At")
 check(R._carry_over(sdir, "backtest") == {}, "_carry_over(backtest) 空 → 由 _auto_mcpt 重算")
@@ -225,7 +242,9 @@ check(R._carry_over(bad, "live") == {}, "舊檔沒有可帶 key → 空 dict")
 check(R.GENERATED_AT_KEY == "Generated At", "Generated At key 名固定")
 rsrc = open(R.__file__).read()
 check(rsrc.count("stats.update(_carry_over(out_dir, mode))") == 1 and rsrc.count("carried = _carry_over(out_dir, mode)") == 1
-      and rsrc.count("setdefault(GENERATED_AT_KEY, int(time.time()))") == 2, "Type A 與 Type C 兩處寫出都接了 _carry_over + Generated At 補戳")
+      and rsrc.count("stats[GENERATED_AT_KEY] = int(time.time())") == 1 and rsrc.count("carried[GENERATED_AT_KEY] = int(time.time())") == 1
+      and "setdefault(GENERATED_AT_KEY" not in rsrc,
+      "Type A 與 Type C 兩處寫出都接了 _carry_over;Generated At 只在 backtest 蓋(不再 setdefault——更新績效舊檔沒這欄也不補)")
 check(len(__import__("re").findall(r"\n +_write_stats\(out_dir", rsrc)) == 2 and "open(out_dir / 'stats.json', 'w')" not in rsrc, "Type A / Type C 兩處 stats.json 都走 _write_stats(tmp + os.replace)")
 
 # ── 5. scan_grid never calls mcpt ─────────────────────────────────────────────
@@ -276,5 +295,94 @@ try:
 except ValueError:
     check(True, "edges 退化(全距 < 1e-4,round(4) 後首尾相等)要 raise")
 check(set(f) == set(R.MCPT_KEYS) == {V.MCPT_P_KEY, V.MCPT_N_KEY, V.MCPT_DIST_KEY}, "runner MCPT_KEYS 與 validation key 常數一致")
+
+# ── 5. dot-product fast path == the plain loop (same seed → identical p-value) ───────────────
+def _paths(c, pos, n=300):
+    def one(fn):
+        cnt = {"dot": 0, "loop": 0}
+        d0, l0 = V._mcpt_dot, V._mcpt_loop
+        V._mcpt_dot = lambda *a: (cnt.__setitem__("dot", 1), d0(*a))[1]
+        V._mcpt_loop = lambda *a: (cnt.__setitem__("loop", 1), l0(*a))[1]
+        if fn is not None:
+            V._mcpt_dot = lambda *a: (cnt.__setitem__("dot", 1), fn(*a))[1]
+        try:
+            res = V.mcpt(c, pos, n=n, fee=0.0005, rng=np.random.default_rng(42))
+        finally:
+            V._mcpt_dot, V._mcpt_loop = d0, l0
+        return res, ("dot" if cnt["dot"] else "loop")
+    new, path = one(None)
+    old, _ = one(V._mcpt_loop)  # same dispatch, forced through the plain loop
+    return new, old, path
+cl = DF["Close"].values; base = compute(DF).values
+trade1 = np.zeros(N); trade1[1000:1400] = 1.0
+for label, c, pos, want in (
+        ("0/1", cl, base, "dot"), ("小數(vol scaling)", cl, base * np.linspace(0.2, 1.0, N), "dot"),
+        ("做空", cl, np.where(base > 0, 1.0, -0.5), "dot"), ("只一筆交易", cl, trade1, "dot"),
+        ("從沒交易", cl, np.zeros(N), "dot"), ("價格不動(std 退化)", np.full(N, 100.0), base, "dot"),
+        ("開頭 NaN(warmup)", cl, np.r_[np.full(60, np.nan), base[60:]], "loop"),
+        ("中間 NaN(停牌)", cl, np.r_[base[:1500], np.full(30, np.nan), base[1530:]], "loop")):
+    (an, pn, dn), (ao, po, do), path = _paths(c, pos)
+    fin = np.isfinite(do)
+    check(path == want and pn == po and np.array_equal(dn, do, equal_nan=True)
+          and (an == ao or (np.isnan(an) and np.isnan(ao))),
+          f"快路 vs 逐次迴圈 [{label}] → 走 {path}、p 相同({pn} / {po})、dist 逐位相同")
+_tol, _ps = V._DOT_TIE_TOL, V._perm_sharpe; V._DOT_TIE_TOL = 1e9; _calls = [0]
+def _counted(*a):
+    _calls[0] += 1; return _ps(*a)
+try:
+    V._perm_sharpe = _counted
+    _, pt, dt_ = V.mcpt(cl, base, n=300, fee=0.0005, rng=np.random.default_rng(42))
+    V._perm_sharpe = _ps
+    _, (_, po, do), _ = _paths(cl, base)
+finally:
+    V._DOT_TIE_TOL, V._perm_sharpe = _tol, _ps
+check(_calls[0] == 301 and pt == po and np.array_equal(dt_, do),
+      f"貼近 actual 的排列改用逐次算法重算(容忍度放到無限大 → 300 次全重算 [{_calls[0] - 1}]、dist 與迴圈逐位相同)")
+
+
+# ── 6. fast path stays off BLAS (OpenBLAS threads a long 1-D dot) ─────────────────────────────
+_BLAS_NAMES = {"dot", "vdot", "inner", "matmul", "tensordot", "einsum", "linalg", "multi_dot"}
+def _blas_uses(src):
+    hits = []
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, (ast.BinOp, ast.AugAssign)) and isinstance(node.op, ast.MatMult):
+            hits.append("@")
+        elif isinstance(node, ast.Attribute) and node.attr in _BLAS_NAMES:
+            hits.append(node.attr)
+        elif isinstance(node, ast.Name) and node.id in _BLAS_NAMES:
+            hits.append(node.id)
+    return hits
+_src = inspect.getsource(V._mcpt_dot)
+check(_blas_uses(_src) == [], f"_mcpt_dot 原始碼沒有 @ / dot / matmul / einsum({_blas_uses(_src)})")
+check(_blas_uses("y = a @ b") == ["@"] and _blas_uses("y = np.dot(a, b)") == ["dot"],
+      "BLAS 偵測本身抓得到 @ 與 np.dot")
+
+class _NoBlas(np.ndarray):
+    def __array_ufunc__(self, ufunc, method, *args, **kw):
+        if ufunc is np.matmul:
+            raise AssertionError("matmul reached")
+        un = lambda a: a.view(np.ndarray) if isinstance(a, _NoBlas) else a
+        if "out" in kw:
+            kw["out"] = tuple(un(o) for o in kw["out"])
+        res = getattr(ufunc, method)(*map(un, args), **kw)
+        return res.view(_NoBlas) if isinstance(res, np.ndarray) and res.ndim else res
+    def __array_function__(self, func, types, args, kwargs):
+        if func.__name__ in _BLAS_NAMES:
+            raise AssertionError(f"np.{func.__name__} reached")
+        return super().__array_function__(func, types, args, kwargs)
+    def dot(self, *a, **k):
+        raise AssertionError("ndarray.dot reached")
+_sz = (base * np.linspace(0.2, 1.0, N)); _fc = np.abs(np.diff(_sz, prepend=0)) * 0.0005
+_fr = np.r_[np.diff(cl) / cl[:-1], 0.0]
+_g1, _g2 = np.random.default_rng(3), np.random.default_rng(3)
+_quiet = type("P", (), {"tick": lambda self: None})()
+try:
+    _, _dn = V._mcpt_dot(_sz.view(_NoBlas), _fc.view(_NoBlas), _fr.view(_NoBlas), 50,
+                         lambda a: _g1.permutation(a.view(np.ndarray)).view(_NoBlas), 8760, _quiet)
+    _, _dl = V._mcpt_loop(_sz, _fc, _fr, 50, _g2.permutation, 8760, _quiet)
+    check(np.array_equal(np.asarray(_dn), _dl, equal_nan=True),
+          "_mcpt_dot 跑在攔 matmul / dot 的陣列上不觸發,結果仍與迴圈逐位相同")
+except AssertionError as e:
+    check(False, f"_mcpt_dot 觸發了 BLAS 路徑:{e}")
 
 print("all checks passed" if not fails else f"FAILED: {fails}"); sys.exit(1 if fails else 0)

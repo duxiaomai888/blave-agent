@@ -44,7 +44,7 @@ let red = 0; const ok = (n, c, got) => { console.log((c ? "PASS  " : "FAIL  ") +
   ok("2 存:只經 safeStorage", pres.saveCreds({ account: "70000011234", password: "trade-pw-123" }).code === "OK"
     && !fs.readFileSync(path.join(ud, "president.bin"), "utf8").includes("trade-pw-123"));
   ok("2 新帳號從測試環境開始(live=false)", pres._load().live === false);
-  ok("2 畫面拿得到的只有帳號與狀態", JSON.stringify(pres.info()) === JSON.stringify({ saved: true, account: "70000011234", certSaved: false, windows: true, pickedOther: false }));
+  ok("2 畫面拿得到的只有帳號與狀態", JSON.stringify(pres.info()) === JSON.stringify({ saved: true, account: "70000011234", certSaved: false, rebindNeeded: true, windows: true, pickedOther: false }));
   const noSeal = P.createPresident({ userData: path.join(tmp, "ud2"), home, platform: "win32", seal: { available: () => false }, host: () => host, pickFile: async () => null });
   ok("2 加密儲存不能用 → NO_SEAL,不落地", noSeal.saveCreds({ account: "70000011234", password: "x" }).code === "NO_SEAL" && !fs.existsSync(path.join(tmp, "ud2", "president.bin")));
 
@@ -90,7 +90,21 @@ let red = 0; const ok = (n, c, got) => { console.log((c ? "PASS  " : "FAIL  ") +
   ok("4 長步驟 daemon 收走了、回條還沒來 → SENT(畫面看狀態)", (await pres.step("probe")).code === "SENT");
   reply = { ok: true, result: {} };
   await pres.step("probe", { afterUnlock: true });
-  ok("4 我已解鎖 → probe {after_unlock:true}", JSON.stringify(sent[sent.length - 1].args) === JSON.stringify({ op: "probe", after_unlock: true }));
+  { const a = sent[sent.length - 1].args, ex = open(a.expect, SECRET);
+    // runtime 的統一 probe 早就不收 after_unlock(CHANGELOG 1.1.1xx 拿掉);登入步驟改帶 expect:封好的存著那組帳號與交易密碼,daemon 比對自己手上的
+    ok("4 probe 只帶 op 與 expect(不再帶 after_unlock);expect 打開是存著的帳號與交易密碼", JSON.stringify(Object.keys(a).sort()) === JSON.stringify(["expect", "op"])
+      && a.op === "probe" && ex.account === "70000011234" && ex.password === "trade-pw-123", a); }
+  for (const op of ["test_order", "start"]) { await pres.step(op); const a = sent[sent.length - 1].args;
+    ok(`4 ${op} 也帶 expect`, a.op === op && open(a.expect, SECRET).account === "70000011234"); }
+  for (const o of [{ env: "live" }, { url: "test167.pfctrade.com" }]) { await pres.step("host", o); const a = sent[sent.length - 1].args;
+    ok(`4 host ${JSON.stringify(o)} 會在新環境登入一次:也帶 expect,env／url 照帶`, a.op === "host" && (a.env === o.env || a.url === o.url) && open(a.expect, SECRET).account === "70000011234"
+      && JSON.stringify(Object.keys(a).sort()) === JSON.stringify(["expect", "op", Object.keys(o)[0]].sort()), a); }
+  ok("4 host 參數不對 → BAD_ARGS(先驗參數,不封帳密)", (await pres.step("host", {})).code === "BAD_ARGS");
+  await pres.step("stop"); ok("4 stop 不帶 expect", !("expect" in sent[sent.length - 1].args));
+  { const py = fs.readFileSync(path.join(__dirname, "..", "runtime", "president_connect.py"), "utf8"), js = fs.readFileSync(path.join(__dirname, "..", "shell", "president_local.js"), "utf8");
+    const pyOps = (/^_LOGIN_OPS = \(([^)]*)\)/m.exec(py) || [])[1], jsOps = (/^const LOGIN_OPS = \[([^\]]*)\];/m.exec(js) || [])[1];
+    const norm = (x) => String(x || "").match(/"(\w+)"/g).map((q) => q.slice(1, -1)).sort().join();
+    ok("4 主行程 LOGIN_OPS = runtime _LOGIN_OPS(probe、test_order、start、host)", !!pyOps && !!jsOps && norm(pyOps) === norm(jsOps) && norm(jsOps) === "host,probe,start,test_order", { pyOps, jsOps }); }
   ok("4 step 不收 cert / secrets / 亂的名字", (await pres.step("cert")).code === "BAD_ARGS" && (await pres.step("secrets")).code === "BAD_ARGS" && (await pres.step("rm")).code === "BAD_ARGS");
 
   // 5. 補交
@@ -126,11 +140,13 @@ let red = 0; const ok = (n, c, got) => { console.log((c ? "PASS  " : "FAIL  ") +
   // 7. daemon.js
   ok("7 president_local 是主行程限定(renderer 送不出)", D.MAIN_ONLY_COMMANDS.has("president_local") && !D.UI_COMMANDS.has("president_local"));
   const sealed = P.sealFor(SECRET, { a: 1 });
-  ok("7 形狀:cert / secrets 帶密文;probe 只能多 after_unlock:true;其他只有 op", D.argsOk("president_local", { op: "cert", sealed }, true)
-    && D.argsOk("president_local", { op: "probe", after_unlock: true }, true) && D.argsOk("president_local", { op: "start" }, true)
+  // 0.1.57:probe／start 這類會登入的步驟必帶 expect(封好的存檔帳密);統一的 after_unlock 早在 runtime 拿掉,這裡也不再收
+  ok("7 形狀:cert / secrets 帶密文;會登入的步驟帶 expect 密文、不收 after_unlock;其他只有 op", D.argsOk("president_local", { op: "cert", sealed }, true)
+    && D.argsOk("president_local", { op: "probe", expect: sealed }, true) && D.argsOk("president_local", { op: "start", expect: sealed }, true)
+    && !D.argsOk("president_local", { op: "probe", after_unlock: true }, true) && !D.argsOk("president_local", { op: "start" }, true)
     && !D.argsOk("president_local", { op: "cert" }, true) && !D.argsOk("president_local", { op: "cert", sealed: "not base64!" }, true)
-    && !D.argsOk("president_local", { op: "probe", after_unlock: false }, true) && !D.argsOk("president_local", { op: "start", x: 1 }, true)
-    && !D.argsOk("president_local", { op: "rm" }, true));
+    && !D.argsOk("president_local", { op: "probe", after_unlock: false }, true) && !D.argsOk("president_local", { op: "start", expect: sealed, x: 1 }, true)
+    && D.argsOk("president_local", { op: "setup" }, true) && !D.argsOk("president_local", { op: "rm" }, true));
   ok("7 renderer 解得了統一的六行(安全方向)", D.argsOk("credentials_remove", { env: D.PRESIDENT_ENV.map((k) => k.toLowerCase()) }, false));
   { const src = fs.readFileSync(path.join(__dirname, "..", "runtime", "president_connect.py"), "utf8");
     const be = src.slice(src.indexOf("def _bound_env("), src.indexOf("def local_bind_gate("));
@@ -143,19 +159,75 @@ let red = 0; const ok = (n, c, got) => { console.log((c ? "PASS  " : "FAIL  ") +
 
   // 8.
   ok("8 部位口數:size > 0 才算", P.heldLots({ account: { venues: { president: { positions: { TMF: { size: 1 }, TXF: { size: 2 }, MXF: { size: 0 } } } } } }) === 3
-    && P.heldLots({}) === 0 && P.heldLots(null) === 0);
+    && P.heldLots({}) === 0 && P.heldLots(null) === 0
+    && P.heldLots({ account: { venues: { president: { positions: { TMF: { size: 1 } } }, capital: { positions: { TMF: { size: 2 }, MXF: { size: 0 } } } } } }, "capital") === 2);
+  { // 結束攔截 / 防睡眠:讀不到時用最後一次讀成功的口數、標成不確定;沒綁 = 0
+    const B = { credentials: true, pair: true, order: true, account: true }, memo = {}, J = JSON.stringify;
+    const rep = (acc) => ({ venues: { capital: B }, account: { venues: { capital: acc } } });
+    const a = P.twHeld(rep({ ok: true, positions: { TMF: { size: 2 } } }), "capital", memo);
+    const b = P.twHeld(rep({ ok: false, positions: null, error: "stale" }), "capital", memo);
+    const c = P.twHeld({ error: "build failed" }, "capital", memo);
+    const d = P.twHeld(null, "capital", memo);
+    const e = P.twHeld({ venues: {}, account: null }, "capital", memo);
+    const f = P.twHeld({ error: "x" }, "capital", memo);
+    const m2 = {}, g = P.twHeld({ venues: { capital: B }, account: null }, "capital", m2);
+    const h = P.twHeld(rep({ ok: true, positions: {} }), "capital", {});
+    const i = P.twHeld(rep({ ok: false, positions: { TMF: { size: 9 } }, error: "later step" }), "capital", { bound: true, lots: 1 });
+    ok("8 twHeld:讀到 2 口;讀不到 / 狀態檔壞 / 沒報告 → 沿用 2 口、不確定;解綁 → 0 且確定;之後狀態檔壞也不再當綁著;綁了從沒讀到 → 0 口不確定;讀到空 → 0 確定;ok:false 帶著半份 positions 也不算讀到",
+      J(a) === J({ lots: 2, known: true }) && J(b) === J({ lots: 2, known: false }) && J(c) === J({ lots: 2, known: false }) && J(d) === J({ lots: 2, known: false })
+      && J(e) === J({ lots: 0, known: true }) && J(f) === J({ lots: 0, known: true }) && J(g) === J({ lots: 0, known: false }) && J(h) === J({ lots: 0, known: true })
+      && J(i) === J({ lots: 1, known: false }));
+    const never = rep({ ok: false, positions: null, error: "no snapshot", ever_ok: false });
+    ok("8 twHeld:從沒讀成功過(ever_ok:false)且沒記過口數 → 0 口確定(開通放棄 / 300、307 擋住不防睡眠、不攔);記過口數照保守;ever_ok:true 或沒這欄照保守",
+      J(P.twHeld(never, "capital", {})) === J({ lots: 0, known: true })
+      && J(P.twHeld(never, "capital", { bound: true, lots: 2 })) === J({ lots: 2, known: false })
+      && J(P.twHeld(rep({ ok: false, positions: null, ever_ok: true }), "capital", {})) === J({ lots: 0, known: false })
+      && J(P.twHeld(rep({ ok: false, positions: null }), "capital", {})) === J({ lots: 0, known: false }));
+    // spec desktop-halt-silent D3／D4(12-15 06:00 那道 tw_held 沒擋):空讀、.env 讀不到、讀取器那份舊了,都當讀不到
+    const NOW = Date.UTC(2026, 11, 14, 22, 0), sec = NOW / 1000;
+    const pr = (acc, extra = {}, readAt = sec - 30) => ({ venues: { president: B }, account: { read_at: readAt, venues: { president: acc } }, ...extra });
+    const m3 = { bound: true, lots: 1 };
+    ok("D3 統一回查無資料、對帳器的帳本有部位(positions_untrusted)→ 沿用最後的口數、不確定;記憶不被這份空讀洗成 0",
+      J(P.twHeld(pr({ ok: true, positions: {}, positions_no_data: true, positions_untrusted: true }), "president", m3, NOW)) === J({ lots: 1, known: false }) && m3.lots === 1);
+    const m5 = { bound: true, lots: 2 };
+    ok("D3 策略平倉後(上一次讀到 2 口、帳本已歸零)券商回查無資料 → 0 口確定、記憶跟著歸零,不會卡著擋更新與睡眠",
+      J(P.twHeld(pr({ ok: true, positions: {}, positions_no_data: true }), "president", m5, NOW)) === J({ lots: 0, known: true }) && m5.lots === 0);
+    ok("D3 反面:查無資料但帳本沒部位(真的空手)→ 0 口確定,不會每天擋更新、擋睡眠、每次結束都跳框",
+      J(P.twHeld(pr({ ok: true, positions: {}, positions_no_data: true }), "president", { bound: true, lots: 0 }, NOW)) === J({ lots: 0, known: true }));
+    const m4 = { bound: true, lots: 2 };
+    ok("D4 .env 在、這一輪讀不到(venues_unread,venues 是空的)→ 沿用、不確定,不清「看過綁著」;之後讀到照常",
+      J(P.twHeld({ venues: {}, venues_unread: true, account: null }, "president", m4, NOW)) === J({ lots: 2, known: false }) && m4.bound === true
+      && J(P.twHeld(pr({ ok: true, positions: { TXF: { size: 1 } } }), "president", m4, NOW)) === J({ lots: 1, known: true }));
+    ok("D4 反面:沒有 .env(venues 空、沒有 venues_unread)= 真的沒綁 → 0 口確定、清記憶;沒看過綁著時 .env 讀不到也是 0 確定",
+      J(P.twHeld({ venues: {}, account: null }, "president", m4, NOW)) === J({ lots: 0, known: true }) && m4.bound === false
+      && J(P.twHeld({ venues: {}, venues_unread: true, account: null }, "president", {}, NOW)) === J({ lots: 0, known: true }));
+    ok("D4 帳戶讀取器那份超過 " + P.TW_READ_STALE_S + " 秒沒更新 → 舊的 ok:true 不算讀到;剛好 " + P.TW_READ_STALE_S + " 秒還算",
+      J(P.twHeld(pr({ ok: true, positions: {} }, {}, sec - P.TW_READ_STALE_S - 1), "president", { bound: true, lots: 3 }, NOW)) === J({ lots: 3, known: false })
+      && J(P.twHeld(pr({ ok: true, positions: {} }, {}, sec - P.TW_READ_STALE_S), "president", { bound: true, lots: 3 }, NOW)) === J({ lots: 0, known: true }));
+    ok("06:00 統一在帳務維護(worker 沿用收盤前那份、ok:true、讀取器照常每分鐘一輪)、空手 → 0 口確定,排程照常放行",
+      J(P.twHeld(pr({ ok: true, positions: {}, positions_no_data: false }), "president", {}, Date.UTC(2026, 11, 14, 22, 0))) === J({ lots: 0, known: true })); }
   reply = { ok: false, error: "UNKNOWN_RESULT" };
   await pres.step("host", { url: "test167.pfctrade.com" });
-  ok("8 測試主機:信上的網址原樣交給 daemon(它判是不是那兩台),記住在測試環境", JSON.stringify(sent[sent.length - 1].args) === JSON.stringify({ op: "host", url: "test167.pfctrade.com" }) && pres._load().live === false);
+  ok("8 測試主機:信上的網址原樣交給 daemon(它判是不是那兩台),記住在測試環境", sent[sent.length - 1].args.url === "test167.pfctrade.com" && Object.keys(sent[sent.length - 1].args).sort().join() === "expect,op,url" && pres._load().live === false);
   await pres.step("host", { env: "live" });
-  ok("8 營業員說開好了 = host live,存下正式;之後補交的 bundle 帶 live", JSON.stringify(sent[sent.length - 1].args) === JSON.stringify({ op: "host", env: "live" }) && pres._load().live === true
+  ok("8 營業員說開好了 = host live,存下正式;之後補交的 bundle 帶 live", sent[sent.length - 1].args.env === "live" && Object.keys(sent[sent.length - 1].args).sort().join() === "env,expect,op" && pres._load().live === true
     && open(P.sealFor(SECRET, { live: pres._load().live }), SECRET).live === true);
   reply = { ok: false, error: "ValueError: HOST_NOT_ALLOWED: not a 統一 login host" };
   const before8 = pres._load().live;
   ok("8 不是那兩台 → daemon 的代號,存的環境不動", (await pres.step("host", { url: "evil.example.com" })).code === "HOST_NOT_ALLOWED" && pres._load().live === before8);
   ok("8 host 沒給 env / url → BAD_ARGS(不送)", (await pres.step("host", {})).code === "BAD_ARGS");
-  ok("8 daemon.js:host 只收 env 或一個網址;test_order 只有 op", D.argsOk("president_local", { op: "host", env: "live" }, true) && D.argsOk("president_local", { op: "host", url: "x" }, true)
-    && !D.argsOk("president_local", { op: "host", env: "prod" }, true) && !D.argsOk("president_local", { op: "host", env: "live", url: "x" }, true) && D.argsOk("president_local", { op: "test_order" }, true));
+  { const X = "c2VhbGVk";   // 形狀對的密文(base64)
+    ok("8 daemon.js:host 只收 env 或一個網址,外加 expect;會登入的四步沒有 expect 一律不收;stop／setup 只有 op",
+      D.argsOk("president_local", { op: "host", env: "live", expect: X }, true) && D.argsOk("president_local", { op: "host", url: "x", expect: X }, true)
+      && !D.argsOk("president_local", { op: "host", env: "live" }, true) && !D.argsOk("president_local", { op: "host", env: "prod", expect: X }, true)
+      && !D.argsOk("president_local", { op: "host", env: "live", url: "x", expect: X }, true)
+      && ["probe", "test_order", "start"].every((op) => D.argsOk("president_local", { op, expect: X }, true) && !D.argsOk("president_local", { op }, true)
+        && !D.argsOk("president_local", { op, expect: "not base64!" }, true) && !D.argsOk("president_local", { op, expect: X, after_unlock: true }, true))
+      && D.argsOk("president_local", { op: "stop" }, true) && !D.argsOk("president_local", { op: "stop", expect: X }, true)); }
+    // 主行程真的送出去的形狀過得了 daemon.js 的閘(上一輪假 daemon 沒驗到這層,真 app 會被 BAD_ARGS 擋掉)
+    ok("8 主行程每一個會登入的步驟送出的 args,都過得了 daemon.js argsOk", sent.filter((x) => ["probe", "test_order", "start", "host"].indexOf(x.args.op) >= 0).length >= 6
+      && sent.filter((x) => ["probe", "test_order", "start", "host"].indexOf(x.args.op) >= 0).every((x) => D.argsOk("president_local", x.args, true)),
+      sent.filter((x) => !D.argsOk("president_local", x.args, true)).map((x) => Object.keys(x.args)));
   ok("8 forget:存的帳密刪掉", pres.forget() && !fs.existsSync(path.join(ud, "president.bin")) && pres.info().saved === false);
 
   fs.rmSync(tmp, { recursive: true, force: true });

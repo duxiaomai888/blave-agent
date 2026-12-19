@@ -35,11 +35,15 @@ chat transport and strategy_reporter: the token resolves to this user only.
 """
 import ast
 import ctypes
+import hashlib
+import hmac
 import json
 import math
 import os
 import platform
 import re
+import secrets
+import unicodedata
 import shutil
 import statistics
 import subprocess
@@ -50,8 +54,11 @@ from datetime import datetime, timedelta, timezone
 
 import atomic_file
 import events
+import exec_style
 import kline_cache_heal
+import save_routing
 import sdk_sync
+import team_host
 import venue_traits
 
 BASE = os.environ.get("BLAVE_AGENT_BASE") or (
@@ -69,7 +76,7 @@ API_URL = os.environ.get(
 PROXY_TOKEN = os.environ.get("BLAVE_PROXY_TOKEN", "")
 
 ORDERS_TAIL = 20  # 最近下單只給一屏的量,orders.jsonl 會一直長
-HEARTBEAT_STALE_S = 300  # reconciler 每 5 秒 touch 一次;超過這個就當它死了
+from reconciler_presence import HEARTBEAT_STALE_S, last_sign_of_life  # noqa: E402  one threshold for both (stdlib-only module)
 
 
 def _read_json(path, default=None):
@@ -81,10 +88,14 @@ def _read_json(path, default=None):
     errors="replace" (unlike _strategy_market's open() below): mojibake in a
     JSON key is worse than a clean parse failure."""
     try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
+        return atomic_file.load_json(path, encoding="utf-8")
     except (OSError, ValueError):
         return default
+
+
+def _read_lines(path):
+    with open(path) as f:
+        return f.readlines()
 
 
 def _mtime(path):
@@ -92,6 +103,55 @@ def _mtime(path):
         return int(os.path.getmtime(path))
     except OSError:
         return None
+
+
+# Read once at import: a long-lived bridge that sends this report must say which
+# code it is running, not what the updater has since put on disk. The updater
+# restarts both bridges on every swap (control/updater.py restart_bridges, a failed
+# restart rolls the swap back), so the two only differ for the seconds in between.
+RUNTIME_VERSION = atomic_file.read_version(os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION"))
+
+# The runtime half of the accounts handshake (spec multi-account-per-host v3 §4.2, §13): the web bridge
+# writes it at start, naming this runtime's version; manager/start_reconciler.sh runs one reconciler per
+# account only while it names the runtime in <base>/current. Linux cloud only: the desktop and Windows
+# keep one reconciler (§4.2 M9).
+RUNTIME_CAPS_PATH = os.path.join(WORKSPACE_STATE, "runtime_caps.json")
+
+
+def _accounts_platform():
+    return sys.platform.startswith("linux") and os.environ.get("BLAVE_AGENT_LOCAL") != "1"
+
+
+def write_runtime_caps(accounts):
+    """`accounts` = the command layer's accounts level (0 = it takes no account command): written
+    only on a Linux cloud machine whose command layer takes them; True when written."""
+    if not accounts or not _accounts_platform() or not RUNTIME_VERSION:
+        return False
+    os.makedirs(WORKSPACE_STATE, exist_ok=True)
+    with atomic_file.replacing(RUNTIME_CAPS_PATH, encoding="utf-8") as f:
+        json.dump({"accounts": int(accounts), "runtime": RUNTIME_VERSION}, f)
+    return True
+
+
+def _ws_lib_accounts_version():
+    try:
+        m = re.search(rb"^ACCOUNTS_VERSION = ([0-9]+)", atomic_file.read_bytes(os.path.join(WORKSPACE, "lib", "accounts.py")),
+                      re.M)
+    except OSError:
+        return 0
+    return int(m.group(1)) if m else 0
+
+
+def runtime_caps():
+    """{"accounts": n} when this runtime wrote the handshake and the workspace lib declares accounts —
+    the pages offer adding an account only then; None otherwise."""
+    caps = _read_json(RUNTIME_CAPS_PATH)
+    n = caps.get("accounts") if isinstance(caps, dict) else None
+    lib = _ws_lib_accounts_version()
+    if (not isinstance(n, int) or isinstance(n, bool) or n < 1 or not RUNTIME_VERSION
+            or caps.get("runtime") != RUNTIME_VERSION or not _accounts_platform() or lib < 1):
+        return None
+    return {"accounts": min(n, lib)}
 
 
 # Type A/C strategies picked in 下單設定 have NO crontab line and NO scheduled
@@ -226,9 +286,33 @@ def _portfolio_weights(raw):
     return dict(top)
 
 
+def _portfolio_universe(raw):
+    """Every member of a Type C state's `weights`, zero weights included, in the
+    state's order (canonical, validated as _portfolio_weights, at most
+    PORTFOLIO_WEIGHTS_MAX). `weights` drops zeros, so a portfolio that is flat
+    right now would otherwise report no members at all and the amounts table
+    could neither name what it trades nor tell its currency."""
+    if not isinstance(raw, dict):
+        return []
+    out = []
+    for k, v in raw.items():
+        sym = str(k).replace("-", "").upper()
+        if not _WEIGHT_SYM_RE.match(sym) or isinstance(v, bool) or sym in out:
+            continue
+        try:
+            float(v)
+        except (TypeError, ValueError):
+            continue
+        out.append(sym)
+        if len(out) >= PORTFOLIO_WEIGHTS_MAX:
+            break
+    return out
+
+
 def strategy_states():
     """{name: {symbol, position, market, updated_at}} from strategies/*/state.json;
-    a portfolio (Type C) state also carries `type`, `weights` and `rebalance_at`."""
+    a portfolio (Type C) state also carries `type`, `weights`, `universe` and
+    `rebalance_at`."""
     root = os.path.join(WORKSPACE, "strategies")
     states = {}
     try:
@@ -250,19 +334,609 @@ def strategy_states():
         if weights is not None:
             states[name]["type"] = "portfolio"
             states[name]["weights"] = weights
+            states[name]["universe"] = _portfolio_universe(data.get("weights"))
             try:
                 ra = int(data.get("rebalance_at"))
                 states[name]["rebalance_at"] = ra if ra > 0 else None
             except (TypeError, ValueError):
                 states[name]["rebalance_at"] = None
+        states[name].update(_tw_closes(data))
     return states
+
+
+# Taiwan stock / ETF code, = shell trade.js TR_TWSTOCK_RE and lib/paper_data._TW_STOCK_RE
+_TW_STOCK_RE = re.compile(r"^\d{4,6}[A-Z]?(?:\.TWO?)?$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+TW_LOT = 1000
+
+
+def _fin(v):
+    if isinstance(v, bool):
+        return None
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
+
+
+def _tw_closes(data):
+    """A state's Taiwan-stock sizing closes (lib/runner.tw_carry_closes / tw_fetch_closes), validated:
+    {raw_closes: {SYM: px}, raw_close_dates: {SYM: date}, raw_closes_est: [SYM]} or {} — only symbols with
+    both a finite positive close and a date, at most PORTFOLIO_WEIGHTS_MAX."""
+    px, dt = data.get("raw_closes"), data.get("raw_close_dates")
+    if not isinstance(px, dict) or not isinstance(dt, dict):
+        return {}
+    est = data.get("raw_closes_est") if isinstance(data.get("raw_closes_est"), list) else []
+    closes, dates = {}, {}
+    for k, v in px.items():
+        sym = str(k).upper()
+        d = dt.get(k)
+        if not _TW_STOCK_RE.match(sym) or not isinstance(d, str) or not _DATE_RE.match(d):
+            continue
+        x = _fin(v)
+        if x is None or x <= 0:
+            continue
+        closes[sym], dates[sym] = x, d
+        if len(closes) >= PORTFOLIO_WEIGHTS_MAX:
+            break
+    if not closes:
+        return {}
+    out = {"raw_closes": closes, "raw_close_dates": dates}
+    marked = sorted({str(k).upper() for k in est if isinstance(k, str)} & set(closes))
+    if marked:
+        out["raw_closes_est"] = marked
+    return out
+
+
+def tw_trading_day():
+    """Today's (Taipei) TWSE trading-day verdict the workspace lib already looked up
+    (state/paper_tw_day.json, lib/paper_data.tw_session_open): {date, trading} or None when
+    there is none for today (no lookup yet, the holiday table unreadable). The desktop's
+    session clock has no holiday table of its own; this lets it say "closed" on a holiday."""
+    rec = _read_json(os.path.join(WORKSPACE_STATE, "paper_tw_day.json"))
+    today = datetime.now(_TAIPEI).strftime("%Y-%m-%d")
+    if not isinstance(rec, dict) or rec.get("date") != today or not isinstance(rec.get("verdict"), bool):
+        return None
+    return {"date": today, "trading": rec["verdict"]}
+
+
+# 台指期 book keys (群益 and 統一 alike: manager/flatten._book_key maps 群益's month codes to these)
+_TW_FUT_ROOTS = ("TXF", "MXF", "TMF")
+
+
+def deferred_close(state_dir=None):
+    """Keys a 0.1.53 close-all deferred to the session open (state/paper_tw_close.json; a 0.1.54
+    lib drops them at its first round) — paper TW stocks and 台指期 roots — sorted; [] when none.
+    啟動下單 (resume or resume_wait) cancels them, so the start box lists them first. `state_dir` = one
+    account's state folder (trade_accounts); default the original account's."""
+    rec = _read_json(os.path.join(state_dir or WORKSPACE_STATE, "paper_tw_close.json"))
+    keys = rec.get("keys") if isinstance(rec, dict) else None
+    if not isinstance(keys, list):
+        return []
+    out = set()
+    for k in keys:
+        if not isinstance(k, str):
+            continue
+        sym, spot = (k[:-5], "@spot") if k.endswith("@spot") else (k, "")
+        if _TW_STOCK_RE.match(sym.upper()) or (not spot and sym.upper() in _TW_FUT_ROOTS):
+            out.add(sym.upper() + spot)
+    return sorted(out)[:PORTFOLIO_WEIGHTS_MAX]
+
+
+def _bound_venue_ids(vens):
+    """Venues that can trade: paired key, order and account libs present — field for field the
+    desktop's trVenueIds (trade.js), so both sides agree on when "" means "unrouted"."""
+    return sorted(k for k, v in (vens or {}).items() if isinstance(v, dict) and v.get("credentials")
+                  and v.get("pair") and v.get("order") and v.get("account"))
+
+
+def tw_lots(cfg, states, vens=None):
+    """{row key: {lots, odd_shares, shares, unit, twd, price, price_date, est}} for every Taiwan-stock row of
+    the portfolio page's 「各商品的總訊號部位」 — the contract the desktop (trade.js trTwLots) and
+    the web table both follow. Row key = the table's: SYM, plus "@spot" for a spot strategy.
+    A strategy whose config.exchanges entry is "paper" holds TW stocks as cash shares whatever
+    its MARKET says (lib/portfolio._paper_tw_market): its legs key as SYM@spot and its own
+    negative weight / position counts as 0, before summing.
+      twd    = Σ amount × weight (Type C, a spot leg's negative weight as 0) or
+               amount × position (Type A); a spot row below 0 is 0 (lib/portfolio)
+      shares = sign × floor(|Σ amount × weight / that strategy's own close|) (raw_closes[SYM],
+               the close of the round its target last changed — never re-priced while it holds)
+      lots   = sign × floor(|shares| / 1000): the whole-lot part; under one lot is 0
+      odd_shares = sign × (|shares| − |lots| × 1000): the odd-lot remainder (0–999). With no
+               exchange bound the user places it by hand: a whole-lot order + an odd-lot order
+               ("2 張 340 股"), so the page shows both
+      unit   = "shares" when every contributor trades on paper (the paper account fills whole
+               shares, lib/order_paper._tw_signed), else "lots" (a broker fills whole lots)
+      price  = |twd| / |shares| (one strategy: its close), price_date the newest raw_close_dates,
+               est = any contributor's close is in raw_closes_est (priced at a later close)
+    A strategy whose config.exchanges entry is "" (unrouted) is not a contributor — only while a
+    venue is bound (vens, _bound_venue_ids; None = treat as bound). With nothing bound every route
+    is "" (runtime has no venue to inherit) and the page shows signal positions: "" counts then,
+    as a broker row (lots). Same rule as the desktop's trRouteBlank.
+    A row any funded contributor has no close for is left out: the page shows TWD as before."""
+    amounts = cfg.get("amounts") if isinstance(cfg, dict) else None
+    if not isinstance(amounts, dict):
+        return {}
+    exchanges = cfg.get("exchanges") if isinstance(cfg.get("exchanges"), dict) else {}
+    bound = vens is None or bool(_bound_venue_ids(vens))
+    acc, broken = {}, set()
+    for name, amt in amounts.items():
+        st = states.get(name) if isinstance(name, str) else None
+        a = _fin(amt)
+        if not isinstance(st, dict) or not a:
+            continue
+        if bound and name in exchanges and not exchanges[name]:
+            # routing blanked (venue unbound, not saved since): the reconciler trades nothing
+            # for it (lib/portfolio.aggregate_portfolio skips a strategy with no exchange)
+            continue
+        paper = exchanges.get(name) == "paper"
+        if isinstance(st.get("weights"), dict):
+            legs = {str(k).replace("-", "").upper(): _fin(w) for k, w in st["weights"].items()}
+        elif st.get("symbol"):
+            legs = {str(st["symbol"]).replace("-", "").upper(): _fin(st.get("position", 0))}
+        else:
+            continue
+        closes = st.get("raw_closes") or {}
+        dates = st.get("raw_close_dates") or {}
+        est = set(st.get("raw_closes_est") or [])
+        for sym, w in legs.items():
+            if not _TW_STOCK_RE.match(sym) or not w:
+                continue
+            spot = st.get("market") == "spot" or paper
+            if spot and w < 0 and (paper or isinstance(st.get("weights"), dict)):
+                w = 0.0
+            if not w:
+                continue
+            key = sym + ("@spot" if spot else "")
+            row = acc.setdefault(key, {"twd": 0.0, "shares": 0.0, "date": None, "est": False,
+                                       "paper": True})
+            row["paper"] = row["paper"] and paper
+            row["twd"] += a * w
+            px = closes.get(sym)
+            if not px:
+                broken.add(key)
+                continue
+            row["shares"] += a * w / px
+            row["date"] = max(row["date"] or "", dates.get(sym) or "") or None
+            row["est"] = row["est"] or sym in est
+    out = {}
+    for key, row in acc.items():
+        if key in broken:
+            continue
+        twd, shares = row["twd"], row["shares"]
+        if key.endswith("@spot") and twd < 0:
+            twd = shares = 0.0
+        sign = 1 if shares >= 0 else -1
+        whole = int(math.floor(abs(shares) + 1e-9))
+        lots = int(math.floor(abs(shares) / TW_LOT + 1e-9)) * sign
+        out[key] = {"lots": lots, "odd_shares": (whole - abs(lots) * TW_LOT) * sign, "shares": whole * sign,
+                    "unit": "shares" if row["paper"] else "lots", "twd": round(twd, 2),
+                    "price": round(abs(twd) / abs(shares), 4) if shares else None,
+                    "price_date": row["date"], "est": row["est"]}
+    return out
+
+
+def _same_code(src_bytes, stored):
+    """= workspace lib/strategy.hash_matches (the runtime cannot import the workspace lib): the
+    DISPLAY_NAME line does not count, and a stamp from an older lib is the raw hash."""
+    import strategy_reporter as sr
+    return sr.hash_matches(src_bytes, stored)
+
+
+def _price_markets(src_bytes):
+    """The markets of the lib.data price fetchers the strategy uses (strategy_reporter's table;
+    Taiwan futures as its internal "tw_futures")."""
+    import strategy_reporter as sr
+    fetchers, _ = sr._referenced_fetchers(src_bytes.decode("utf-8", errors="replace"))
+    return {sr._PRICE_FETCHERS[n] for n in fetchers}
+
+
+_TAIPEI_MARKETS = {"tw_stock", "tw_futures", "tw_stock_futures"}
+_TAIPEI = timezone(timedelta(hours=8))
+
+
+def _bar_date(bar_at, markets):
+    """The trading date of a bar label (epoch seconds), "YYYY-MM-DD". Taiwan bars are labelled
+    at Taipei midnight by some fetchers (fetch_twstock_ohlcv: 16:00 UTC the day before) and at
+    UTC midnight of the trading date by others (the batch daily prices): read in UTC+8 both are
+    that date. Everything else in UTC."""
+    tz = _TAIPEI if markets and markets <= _TAIPEI_MARKETS else timezone.utc
+    return datetime.fromtimestamp(bar_at, tz).strftime("%Y-%m-%d")
+
+
+def _expected_closed_bar_open(td, now):
+    """= workspace lib/bar_ready.expected_closed_bar_open (the runtime cannot import the
+    workspace lib): open label, naive UTC, of the newest closed epoch-aligned bar."""
+    epoch = datetime(1970, 1, 1)
+    return epoch + ((now - epoch) // td) * td - td
+
+
+# Taiwan sessions end 13:30 (stocks) / 13:45 (futures day session), Taipei time
+_TW_DAY_CLOSE_MIN = 13 * 60 + 45
+
+
+def _tw_latest_closed_date(now):
+    """The newest Taiwan trading date whose daily bar has closed at `now` (naive UTC): today in
+    Taipei once past the close on a weekday, else the weekday before. The holiday table is not
+    known here: on a holiday this names the holiday, older than any bar, so no preview — a miss
+    on the safe side."""
+    t = now + timedelta(hours=8)
+    day = t.date() if t.weekday() <= 4 and t.hour * 60 + t.minute >= _TW_DAY_CLOSE_MIN \
+        else t.date() - timedelta(days=1)
+    while day.weekday() > 4:
+        day -= timedelta(days=1)
+    return day.strftime("%Y-%m-%d")
+
+
+# = workspace manager/wait_for_bar._US_FINAL_HOUR: a US daily bar is final at 17:00 New York
+_US_FINAL_HOUR = 17
+
+
+def _us_latest_closed_date(now):
+    """= workspace wait_for_bar._us_expected without its NYSE holiday table (lib.data, not
+    importable here): the newest New York weekday whose daily bar is final at `now` (naive UTC).
+    On a holiday this names the holiday, newer than any bar, so `latest` is false — a miss on the
+    safe side, as _tw_latest_closed_date. None when the zone is unknown (no tzdata)."""
+    try:
+        from zoneinfo import ZoneInfo
+        ny = now.replace(tzinfo=timezone.utc).astimezone(ZoneInfo("America/New_York"))
+    except Exception:
+        return None
+    day = ny.date() if ny.hour >= _US_FINAL_HOUR else ny.date() - timedelta(days=1)
+    while day.weekday() > 4:
+        day -= timedelta(days=1)
+    return day.strftime("%Y-%m-%d")
+
+
+def _preview_is_latest(bar_at, markets, td, now):
+    """Is the preview's bar the newest closed one at `now` (naive UTC)? Taiwan daily: its trading
+    date (_bar_date) is _tw_latest_closed_date — a backtest run during the session or before
+    today's close stays a day behind; Taiwan intraday: never (labels not told apart here).
+    US daily (fetch_usstock_price only, labelled at UTC midnight of the New York date): that date
+    is _us_latest_closed_date. Everything else: its label is the bar wait_for_bar expects now
+    (_expected_closed_bar_open)."""
+    if markets and markets <= _TAIPEI_MARKETS:
+        return td == timedelta(days=1) and _bar_date(bar_at, markets) == _tw_latest_closed_date(now)
+    if markets == {"us_stock"}:
+        return td == timedelta(days=1) and _bar_date(bar_at, markets) == _us_latest_closed_date(now)
+    return datetime(1970, 1, 1) + timedelta(seconds=bar_at) == _expected_closed_bar_open(td, now)
+
+
+def typec_previews(cfg, states, now=None):
+    """{name: {type, market, weights, rebalance_at, bar_at, bar_date}} for picked Type C strategies whose
+    report row has no live weights yet: the last row of their latest backtest
+    (strategies/<name>/backtest_state.json, lib/runner._typec_preview), shown by the page as a
+    preview. Only while that file's code_hash is the current strategy.py's — strategy.py only:
+    a file the strategy reads beside it, or a later lib, is not compared — and never for a
+    strategy on US-stock prices. Only while its bar is still the newest closed one at report
+    time (_preview_is_latest; Wei: a preview shows the latest data or nothing) — a backtest that
+    was current when written goes stale a bar later. Display only — nothing reads it to trade."""
+    amounts = cfg.get("amounts") if isinstance(cfg, dict) else None
+    now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    out = {}
+    for name in (amounts if isinstance(amounts, dict) else {}):
+        if not isinstance(name, str) or isinstance((states.get(name) or {}).get("weights"), dict):
+            continue
+        d = os.path.join(WORKSPACE, "strategies", name)
+        data = _read_json(os.path.join(d, "backtest_state.json"))
+        if not isinstance(data, dict) or not isinstance(data.get("code_hash"), str):
+            continue
+        try:
+            with open(os.path.join(d, "strategy.py"), "rb") as f:
+                src = f.read()
+        except OSError:
+            continue
+        markets = _price_markets(src)
+        # US-stock prices: no live portfolio (Type C) on them, so no preview of one; forex: backtest only
+        if not _same_code(src, data["code_hash"]) or "us_stock" in markets or "forex" in markets:
+            continue
+        weights = _portfolio_weights(data.get("weights"))
+        try:
+            bar_at, ra = int(data.get("bar_at")), int(data.get("rebalance_at"))
+        except (TypeError, ValueError):
+            continue
+        td = _ac_interval(name)
+        if weights is None or td is None or not _preview_is_latest(bar_at, markets, td, now):
+            continue
+        out[name] = {"type": "portfolio", "market": _strategy_market(name), "weights": weights,
+                     "rebalance_at": ra if ra > 0 else None, "bar_at": bar_at,
+                     "bar_date": _bar_date(bar_at, markets)}
+    return out
+
+
+# backtest_previews: besides the picked strategies, the most recently backtested ones — the
+# save dialog needs a draft's preview, a draft is what was just backtested, and the report is
+# size-capped by the api (PORTFOLIO_WEIGHTS_MAX)
+PREVIEW_EXTRA_MAX = 5
+_PREVIEW_SYM_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+
+
+def _finite_pos(v):
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) and x > 0 else None
+
+
+def backtest_previews(cfg, states, now=None):
+    """{name: preview} for the save dialog (and, `latest` only, the amounts table): every
+    strategy's backtest_state.json (lib/runner._typec_preview / _typea_preview) whose code_hash is
+    the current strategy.py's. Names: the picked ones with no live
+    signal yet (Type C: no live weights; Type A: no state.json) plus the PREVIEW_EXTRA_MAX most
+    recently written files of strategies not picked that pass the checks below (a file whose code
+    no longer matches must not take a draft's slot) — those are drafts, and a stale state.json of
+    an unpicked one is not what a save would compute. US-stock prices: a daily Type A on US
+    prices alone whose symbol is a pair (what the save gate lets go live). `latest` = its bar is still the newest closed one
+    (_preview_is_latest); the dialog uses either and names the bar.
+      Type C: {type: portfolio, market, weights, closes, rebalance_at, bar_at, bar_date, latest}
+      Type A: {type: signal, symbol, market, position, close, bar_at, bar_date, latest}
+    Both may carry raw_closes {SYM: unadjusted close} for Taiwan stocks (the dialog's share count).
+    `daily_tw` / `daily_us` = a Taiwan / US daily bar (the dialog says "close" on bar_date instead
+    of a time). Display only."""
+    amounts = cfg.get("amounts") if isinstance(cfg, dict) else None
+    amounts = amounts if isinstance(amounts, dict) else {}
+    now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    root = os.path.join(WORKSPACE, "strategies")
+    names = []
+    for name in amounts:
+        st = states.get(name) if isinstance(name, str) else None
+        if isinstance(name, str) and not st:
+            names.append(name)
+        elif isinstance(name, str) and isinstance(st, dict) and st.get("symbol") is None \
+                and not isinstance(st.get("weights"), dict):
+            names.append(name)
+    extra = []
+    try:
+        entries = os.listdir(root)
+    except OSError:
+        entries = []
+    for name in entries:
+        if name in amounts:
+            continue
+        mt = _mtime(os.path.join(root, name, "backtest_state.json"))
+        if mt is not None:
+            extra.append((mt, name))
+    picked = len(names)
+    names += [n for _mt, n in sorted(extra, reverse=True)]
+    out, drafts = {}, 0
+    for i, name in enumerate(names):
+        if i >= picked and drafts >= PREVIEW_EXTRA_MAX:
+            break
+        d = os.path.join(root, name)
+        data = _read_json(os.path.join(d, "backtest_state.json"))
+        if not isinstance(data, dict) or not isinstance(data.get("code_hash"), str):
+            continue
+        try:
+            with open(os.path.join(d, "strategy.py"), "rb") as f:
+                src = f.read()
+        except OSError:
+            continue
+        markets = _price_markets(src)
+        # forex prices: backtest only, the save refuses them (command_listener._fx_refusal)
+        if not _same_code(src, data["code_hash"]) or "forex" in markets:
+            continue
+        try:
+            bar_at = int(data.get("bar_at"))
+        except (TypeError, ValueError):
+            continue
+        td = _ac_interval(name)
+        if td is None:
+            continue
+        # US prices: only what the save gate lets go live (command_listener._us_signal_refusal's
+        # first checks) — a daily Type A on US prices alone, trading a pair (the stock perp)
+        if "us_stock" in markets and (markets != {"us_stock"} or td != timedelta(days=1)
+                                      or data.get("type") != "signal" or not _pair_quote(data.get("symbol"))):
+            continue
+        row = {"bar_at": bar_at, "bar_date": _bar_date(bar_at, markets),
+               "latest": _preview_is_latest(bar_at, markets, td, now),
+               "daily_tw": bool(markets) and markets <= _TAIPEI_MARKETS and td == timedelta(days=1),
+               # US daily (the only US preview sent): bar_date is the New York trading date
+               "daily_us": markets == {"us_stock"},
+               "market": _strategy_market(name)}
+        if data.get("type") == "signal":
+            sym, close = data.get("symbol"), _finite_pos(data.get("close"))
+            try:
+                pos = float(data.get("position"))
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(sym, str) or not _PREVIEW_SYM_RE.match(sym) or not math.isfinite(pos):
+                continue
+            row.update({"type": "signal", "symbol": sym, "position": pos})
+            if close is not None:
+                row["close"] = close
+        else:
+            weights = _portfolio_weights(data.get("weights"))
+            if weights is None:
+                continue
+            try:
+                ra = int(data.get("rebalance_at"))
+            except (TypeError, ValueError):
+                ra = 0
+            raw = data.get("closes") if isinstance(data.get("closes"), dict) else {}
+            closes = {}
+            for k, v in raw.items():
+                ksym, px = str(k).replace("-", "").upper(), _finite_pos(v)
+                if ksym in weights and px is not None:
+                    closes[ksym] = px
+            row.update({"type": "portfolio", "weights": weights, "closes": closes,
+                        "rebalance_at": ra if ra > 0 else None})
+        # Taiwan stocks' unadjusted close (lib/runner._preview_raw_closes): shares are sized at it
+        rc = data.get("raw_closes") if isinstance(data.get("raw_closes"), dict) else {}
+        held = {row["symbol"]} if row["type"] == "signal" else set(row["weights"])
+        raw = {str(k): _finite_pos(v) for k, v in rc.items() if str(k) in held and _finite_pos(v) is not None}
+        if raw:
+            row["raw_closes"] = raw
+        out[name] = row
+        drafts += i >= picked
+    return out
+
+
+def signals_frozen(cfg):
+    """{since, pending} while the scheduler holds every Type A/C signal still
+    (command_listener._signals_frozen: no venue bound, an unbind's reconciler
+    may still be running), else None. `since` is when it froze; `pending` the
+    picked Type A/C names with no state.json at all — picked after the freeze,
+    so they have no row in `states`, and a page must draw them as "no signal
+    yet", never as a 0 position. Type B has no signal to draw and is never listed. Rows already in `states` keep the value and
+    updated_at of the moment it froze."""
+    doc = _read_json(os.path.join(WORKSPACE_STATE, "signals_frozen.json"))
+    if not isinstance(doc, dict):
+        return None
+    try:
+        since = int(doc.get("since"))
+    except (TypeError, ValueError):
+        since = None
+    amounts = (cfg or {}).get("amounts") if isinstance(cfg, dict) else None
+    pending = sorted(
+        n for n in (amounts if isinstance(amounts, dict) else {})
+        if isinstance(n, str)
+        and not os.path.isfile(os.path.join(WORKSPACE, "strategies", n, "state.json"))
+        and _ac_interval(n) is not None)
+    return {"since": since, "pending": pending}
+
+
+# Settlement currency of a strategy's amount, for the amounts table's unit (designer spec
+# 0124-review/units-research-and-spec.md §3.1 layer 2). Only what is known for sure: a
+# crypto pair's quote suffix from this list, TWD for every Taiwan market, USD for bare US
+# tickers (strategy_quote_ccy). A bare "USD" suffix (BTCUSD) is NOT read as coin-margined
+# BTC: no lib in this workspace trades a coin-margined contract, so that would be a guess —
+# null instead.
+QUOTE_SUFFIXES = ("FDUSD", "USDT", "USDC", "BUSD")
+_MARKET_QUOTE = {"tw_stock": "TWD", "tw_index_futures": "TWD", "tw_stock_futures": "TWD"}
+_quote_cache = {}  # strategy.py path -> ((mtime, size), (market, SYMBOL, uses_us, UNIVERSE)) — ast.parse once per edit
+# A bare US ticker (AMZN, BRK.B): no quote suffix, so not a crypto pair
+_US_TICKER_RE = re.compile(r"[A-Z][A-Z.\-]{0,9}")
+_FX_PAIR_RE = re.compile(r"[A-Z]{6}(?:=X)?")   # = lib.data._fx_symbol
+
+
+def _pair_quote(sym):
+    s = re.sub(r"[^A-Z0-9]", "", str(sym or "").upper())
+    for q in QUOTE_SUFFIXES:
+        if s.endswith(q) and len(s) > len(q):
+            return q
+    return None
+
+
+def _universe_const(src):
+    """The strategy file's module-level UNIVERSE as Python ends up with it: the LAST plain or
+    annotated assignment (same rule as lib/paper_data._consts), when that is a literal list /
+    tuple of strings (TEMPLATE_C's shape). A computed last value, or any `UNIVERSE += …`
+    after it, is None — never an earlier literal."""
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError):
+        return None
+    out = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, value = [node.target], node.value
+        elif isinstance(node, ast.AugAssign):
+            targets, value = [node.target], None
+        else:
+            continue
+        if not any(isinstance(t, ast.Name) and t.id == "UNIVERSE" for t in targets):
+            continue
+        try:
+            v = ast.literal_eval(value) if value is not None else None
+        except (ValueError, TypeError, SyntaxError):
+            v = None
+        out = list(v) if isinstance(v, (list, tuple)) and v and all(isinstance(x, str) for x in v) else None
+    return out
+
+
+def strategy_quote_ccy(name, state):
+    """The currency `name`'s amount is in, or None when it cannot be told for sure.
+    Market from the strategy file (strategy_reporter.strategy_market: its lib.data price
+    fetchers); crypto symbols from state.json (Type A `symbol`, Type C every `weights`
+    key — all must agree), else the file's literal SYMBOL (US prices: else its literal
+    UNIVERSE, so a Type C that has not ticked yet is not left unknown). US-stock prices: the traded symbols'
+    common quote suffix (NVDAUSDT → USDT), bare tickers → USD; next to crypto
+    ones, trading only bare tickers (no quote suffix) → USD. Other mixed markets, mixed quotes,
+    global futures, user data → None."""
+    path = os.path.join(WORKSPACE, "strategies", name, "strategy.py")
+    try:
+        st = os.stat(path)
+        sig = (st.st_mtime, st.st_size)
+        hit = _quote_cache.get(path)
+        if hit and hit[0] == sig:
+            market, file_symbol, uses_us, universe = hit[1]
+        else:
+            import strategy_reporter
+            with open(path, encoding="utf-8", errors="replace") as f:
+                src = f.read()
+            market = strategy_reporter.strategy_market(src)
+            fetchers, file_symbol = strategy_reporter._referenced_fetchers(src)
+            # US prices next to crypto filters only: a TW or global-futures leg could be the
+            # bare-letter symbol traded (TXF, CDF, CL), so that mix stays unknown
+            kinds = {strategy_reporter._PRICE_FETCHERS[n] for n in fetchers}
+            uses_us = "us_stock" in kinds and kinds <= {"us_stock", "crypto"}
+            universe = _universe_const(src)
+            _quote_cache[path] = (sig, (market, file_symbol, uses_us, universe))
+    except Exception:
+        return None
+    if market in _MARKET_QUOTE:
+        return _MARKET_QUOTE[market]
+    state = state if isinstance(state, dict) else {}
+    weights = state.get("weights")
+    # what is traded: live weights, else the live / literal SYMBOL, else (a Type C not yet
+    # ticked) its literal UNIVERSE
+    if isinstance(weights, dict) and weights:
+        syms = list(weights)
+    elif state.get("symbol") or file_symbol or not universe:
+        syms = [state.get("symbol") or file_symbol]
+    else:
+        syms = universe
+    if market == "forex":
+        # a pair as Yahoo spells it (USDJPY=X, or the bare USDJPY the fetcher accepts): the quote
+        # currency is its last three letters
+        quotes = {x.upper()[3:6] if isinstance(x, str) and _FX_PAIR_RE.fullmatch(x.upper()) else None
+                  for x in syms}
+        return quotes.pop() if len(quotes) == 1 and None not in quotes else None
+    if market == "us_stock":
+        # US prices as the signal, an exchange's stock perp traded (NVDA → NVDAUSDT): the amount
+        # is in what is traded. Bare tickers (AAPL) → USD; a mix of the two → None
+        quotes = {_pair_quote(x) for x in syms}
+        if quotes == {None}:
+            return "USD"
+        return quotes.pop() if len(quotes) == 1 else None
+    if market == "mixed" and uses_us:
+        # BTCUSD is a crypto pair read as unknown above, not a ticker
+        bare = all(isinstance(x, str) and _US_TICKER_RE.fullmatch(x.upper()) and not _pair_quote(x)
+                   and not x.upper().endswith("USD") for x in syms)
+        return "USD" if bare else None
+    if market != "crypto":
+        return None
+    if isinstance(weights, dict) and weights:
+        quotes = {_pair_quote(k) for k in weights}
+        return quotes.pop() if len(quotes) == 1 else None
+    return _pair_quote(state.get("symbol") or file_symbol)
+
+
+def quote_ccys(cfg):
+    """{name: currency | None} for every picked strategy and every one with a state.json
+    — strategies picked but never ticked included (they have no `states` row)."""
+    amounts = (cfg or {}).get("amounts") if isinstance(cfg, dict) else None
+    names = set(n for n in (amounts if isinstance(amounts, dict) else {}) if isinstance(n, str))
+    root = os.path.join(WORKSPACE, "strategies")
+    try:
+        names |= {n for n in os.listdir(root) if os.path.isfile(os.path.join(root, n, "state.json"))}
+    except OSError:
+        pass
+    return {n: strategy_quote_ccy(n, _read_json(os.path.join(root, n, "state.json")))
+            for n in sorted(names) if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", n)}
 
 
 def recent_orders():
     path = os.path.join(WORKSPACE, "manager", "orders.jsonl")
     try:
         with open(path) as f:
-            lines = f.readlines()[-ORDERS_TAIL:]
+            # wider than the screen: an unconfirmed send and its late fill must both be in
+            # the window, or the pair straddles the cut and shows as two rows
+            lines = f.readlines()[-ORDERS_PAIR_TAIL:]
     except OSError:
         return []
     out = []
@@ -271,6 +945,121 @@ def recent_orders():
             out.append(json.loads(line))
         except ValueError:
             continue
+    return pair_unconfirmed_orders(out, _audit_events)[-ORDERS_TAIL:]
+
+
+# The trade history's one rule for an order a hand-wired venue (群益, 統一) took
+# without reporting the fill in time (manager/reconciler parks it). Every surface
+# (desktop, web workspace, App) reads this report's `orders`, so the pairing lives
+# here and nowhere else (.claude/docs/cross-surface-parity.md). orders.jsonl itself
+# stays as written: it is the self_ledger book, replayed line by line.
+#   row A  the send: a leg that reported 0 filled (the parked leg is always written
+#          that way). Never "short of signed_diff": the row's signed_diff is the
+#          request before rounding, the reduce cap and a 統一 flip's deferred entry,
+#          so fully filled rows fall short of it all the time
+#   row B  lib.portfolio.book_late_fill: `late_fill`, the month contract, maybe a price
+#   audit  unfilled_order_cleared: the account never moved, the order did not fill
+# `fill_state` on the rows it concerns:
+#   "late"         A merged into B's place (B's ts and legs: contract, price; A's
+#                  asset_spec / contributors); signed_diff = the lots that filled
+#   "unconfirmed"  A with neither: still parked, dropped as the user's after a HALT,
+#                  or sent by a lib older than the parking (no claim ever came)
+#   "unfilled"     A the account showed never filled
+# A partial fill (a leg with 1 of 2 lots) is not an A: it reads as the fill it is,
+# and its late remainder stays its own "late" row.
+# B's ts, not A's: api agent_overview dedups orders on ts, so the late fill still
+# lands as its own order event the way it did before the pairing.
+# A late fill pairs with the nearest earlier unpaired A of the same venue, symbol
+# and side. Known limit: 統一 claims one contract's parked legs as a single net B;
+# a second A of that contract stays "unconfirmed" (entries wait while lots are
+# parked, so only an opposite-side close can be parked beside an entry).
+ORDERS_PAIR_TAIL = 100
+_AUDIT_TAIL_BYTES = 256 * 1024
+
+
+def _legs(o):
+    legs = o.get("legs") if isinstance(o, dict) else None
+    return [l for l in legs if isinstance(l, dict)] if isinstance(legs, list) else []
+
+
+def _leg_lots(legs):
+    try:
+        return sum(abs(float(l.get("executed_qty") or 0)) for l in legs)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_unconfirmed_send(o):
+    return (isinstance(o, dict) and not o.get("late_fill") and "fill_state" not in o
+            and venue_traits.has(venue_traits.venue_of(o.get("exchange")), "hand_wired")
+            and any(isinstance(l.get("executed_qty"), (int, float)) and not isinstance(l["executed_qty"], bool)
+                    and l["executed_qty"] == 0 for l in _legs(o)))
+
+
+def _audit_events(names):
+    """Rows of state/audit.jsonl's tail whose event is in `names` (append-only, lib/guard).
+    Only the last 256 KB: a clear that has scrolled out leaves its row "unconfirmed",
+    never the other way round — the cut can only under-claim."""
+    path = os.path.join(WORKSPACE_STATE, "audit.jsonl")
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - _AUDIT_TAIL_BYTES))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return []
+    if size > _AUDIT_TAIL_BYTES:
+        lines = lines[1:]  # the seek landed mid-line
+    out = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("event") in names:
+            out.append(row)
+    return out
+
+
+def pair_unconfirmed_orders(rows, audit_events):
+    """`rows` in file order; `audit_events(names)` → audit rows, called only when an
+    unpaired A is left. Rows it does not concern come back as the same objects."""
+    out = []
+    for o in rows:
+        if not (isinstance(o, dict) and o.get("late_fill")):
+            out.append(o)
+            continue
+        side = o.get("action")
+        hit = next((i for i in range(len(out) - 1, -1, -1)
+                    if _is_unconfirmed_send(out[i]) and out[i].get("action") == side
+                    and out[i].get("exchange") == o.get("exchange") and out[i].get("symbol") == o.get("symbol")), None)
+        if hit is None:
+            out.append(dict(o, fill_state="late"))
+            continue
+        a = out.pop(hit)
+        legs = [l for l in _legs(a) if _leg_lots([l])] + _legs(o)
+        lots = _leg_lots(legs) or 0.0
+        out.append(dict(a, ts=o.get("ts"), legs=legs, late_fill=True, fill_state="late",
+                        signed_diff=-lots if side == "SELL" else lots))
+    pending = [i for i, a in enumerate(out) if _is_unconfirmed_send(a)]
+    if not pending:
+        return out
+    for i in pending:
+        out[i] = dict(out[i], fill_state="unconfirmed")
+    for ev in audit_events({"unfilled_order_cleared"}):
+        at = _naive_utc(ev.get("ts"))
+        try:
+            side = "BUY" if float(ev.get("lots")) > 0 else "SELL"
+        except (TypeError, ValueError):
+            continue
+        for i in reversed(pending):
+            a, t = out[i], _naive_utc(out[i].get("ts"))
+            if (at is not None and t is not None and t <= at and a["fill_state"] == "unconfirmed"
+                    and a.get("action") == side and a.get("exchange") == ev.get("venue")
+                    and a.get("symbol") == ev.get("symbol")):
+                out[i] = dict(a, fill_state="unfilled")
+                break
     return out
 
 
@@ -298,6 +1087,9 @@ _ENV_CRED_RE = re.compile(
 _RESERVED_PREFIXES = {"BLAVE"}
 
 
+_venues_unread = False  # the last venues() call found .env but could not read it
+
+
 def venues():
     """{venue_id: {credentials, pair, order, account}} discovered from the workspace .env.
 
@@ -318,11 +1110,17 @@ def venues():
     shows up and its account-read failure is visible instead of the venue
     silently vanishing.
     """
+    global _venues_unread
     path = os.path.join(WORKSPACE, ".env")
+    _venues_unread = False
     try:
-        with open(path) as f:
-            lines = f.readlines()
+        lines = atomic_file.read_retry(_read_lines, path)  # command_listener replaces .env on every bind
+    except FileNotFoundError:
+        return {}
     except OSError:
+        # there but unreadable (locked on Windows past the retries): {} as before, and build_report
+        # says so — the desktop must not read it as "nothing bound" (twHeld)
+        _venues_unread = True
         return {}
     lib_root = os.path.join(WORKSPACE, "lib")
     suffixes = {}
@@ -338,6 +1136,8 @@ def venues():
                 and not m.group(1).upper().startswith("DATA_")):
             suffixes.setdefault(m.group(1).lower(), set()).add(m.group(2).upper())
     out = {}
+    # still listed, so the keys can be unbound; account false = runtime/account_reader reads none
+    dormant = venue_traits.dormant(WORKSPACE)
     for venue_id, sfx in suffixes.items():
         if "API_KEY" not in sfx:
             continue  # secret-only orphan: not an entry, same as before
@@ -345,7 +1145,8 @@ def venues():
             "credentials": True,
             "pair": bool(sfx & {"SECRET_KEY", "PASSWORD", "PASSPHRASE"}),
             "order": os.path.isfile(os.path.join(lib_root, f"order_{venue_id}.py")),
-            "account": os.path.isfile(os.path.join(lib_root, f"account_{venue_id}.py")),
+            "account": (os.path.isfile(os.path.join(lib_root, f"account_{venue_id}.py"))
+                        and venue_id not in dormant),
         }
     return out
 
@@ -364,11 +1165,15 @@ def _capital_order_identity_ok():
         import ctypes
         from ctypes import wintypes
         adv = ctypes.windll.advapi32
+        # desktop app: SKCOM logs in as the signed-in user (the certificate is in their store) — any
+        # account name, but only an INTERACTIVE logon; never the cloud's Administrator-only rule
+        local = os.environ.get("BLAVE_AGENT_LOCAL") == "1"
         buf = ctypes.create_unicode_buffer(257)
         n = wintypes.DWORD(257)
-        if not adv.GetUserNameW(buf, ctypes.byref(n)) or buf.value.lower() != "administrator":
+        if not adv.GetUserNameW(buf, ctypes.byref(n)) or (not local and buf.value.lower() != "administrator"):
             return False
-        for sddl in ("S-1-5-4", "S-1-5-3", "S-1-5-6"):  # INTERACTIVE, BATCH, SERVICE
+        # INTERACTIVE, BATCH, SERVICE
+        for sddl in ("S-1-5-4",) if local else ("S-1-5-4", "S-1-5-3", "S-1-5-6"):
             sid = ctypes.c_void_p()
             if not adv.ConvertStringSidToSidW(sddl, ctypes.byref(sid)):
                 return False
@@ -384,6 +1189,47 @@ def _capital_order_identity_ok():
         return False
 
 
+# Cloud 群益 closes started as Administrator (command_listener._launch_flatten): the bridge runs as
+# LocalSystem, and SKCOM only logs in under the password-logon Administrator the certificate was
+# issued to. Off until a real 1-lot TMF close on a Windows test box has shown the order fills, that
+# dropping the task does not end the flatten, that the worker beside it is not logged out, and that
+# the password reaches no log (unbind-consistency-2026-11-05 §2 做法 A).
+CAPITAL_ADMIN_FLATTEN_ON = False
+
+
+def _capital_admin_password_on_file():
+    """= command_listener._capital_admin_password's two sources hold a value. Only whether."""
+    try:
+        if os.path.getsize(os.path.join(os.path.dirname(WORKSPACE), "credentials", "rdp_password.txt")) > 0:
+            return True
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(WORKSPACE, ".env"), encoding="utf-8") as f:
+            for line in f.read().splitlines():
+                k, _, v = line.partition("=")
+                if k.strip().casefold() == "admin_password" and v.strip():
+                    return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def _cloud_windows():
+    return os.name == "nt" and os.environ.get("BLAVE_AGENT_LOCAL") != "1"
+
+
+def capital_admin_switch():
+    """A cloud Windows bridge that can't send 群益 orders itself, but can start the flatten as
+    Administrator. Desktop never: there the signed-in user is the identity."""
+    return (CAPITAL_ADMIN_FLATTEN_ON and _cloud_windows() and not _capital_order_identity_ok()
+            and _capital_admin_password_on_file())
+
+
+def _capital_closable():
+    return _capital_order_identity_ok() or capital_admin_switch()
+
+
 def can_flatten(vens):
     """flatten.py present, and not a machine whose only closable venue is 群益
     under an identity that can't send 群益 orders — there the button would halt
@@ -393,9 +1239,91 @@ def can_flatten(vens):
     if not os.path.isfile(os.path.join(WORKSPACE, "manager", "flatten.py")):
         return False
     closable = {vid for vid, v in (vens or {}).items() if v.get("account") and v.get("order")}
-    only_identity_gated = bool(closable) and all(venue_traits.has(v, "windows_identity")
+    only_identity_gated = bool(closable) and all(venue_traits.has(venue_traits.venue_of(v), "windows_identity")
                                                  for v in closable)
-    return not (only_identity_gated and not _capital_order_identity_ok())
+    return not (only_identity_gated and not _capital_closable())
+
+
+def can_close_unbind(vens):
+    """= command_listener._flatten_supports_unbind, and can_flatten."""
+    try:
+        with open(os.path.join(WORKSPACE, "manager", "flatten.py"), encoding="utf-8") as f:
+            src = f.read()
+    except OSError:
+        return False
+    return ("last_flatten.json" in src and '"--request-id"' in src and '"--venues"' in src
+            and can_flatten(vens))
+
+
+def txf_close_refuses():
+    """The workspace's flatten.py sends a shut 台指期's close and reports a refusal as a failure
+    (manager/flatten._refuse_tw_futures, Wei 11-15) instead of deferring it to the open: the
+    pages' unbind box offers the close while 台指期 is shut only when this is true (this runtime
+    then skips its market_closed precheck); a cloud machine updates its lib on its own day."""
+    try:
+        with open(os.path.join(WORKSPACE, "manager", "flatten.py"), encoding="utf-8") as f:
+            return "def _refuse_tw_futures(" in f.read()
+    except OSError:
+        return False
+
+
+def unbind_clears_book():
+    """An unbind the page sends with `clear_book: true` empties that venue's book here:
+    this runtime honours the flag (command_listener._cmd_credentials_remove,
+    close_then_unbind, a bind's eviction) whenever the workspace lib has
+    reset_venue_book. A page that sends the flag says a rebound account's positions are
+    manual only when this is true; one that does not send it (desktop ≤0.1.47) never
+    clears, whatever this says."""
+    try:
+        with open(os.path.join(WORKSPACE, "lib", "portfolio.py"), encoding="utf-8") as f:
+            return "def reset_venue_book(" in f.read()
+    except OSError:
+        return False
+
+
+def manual_close_venues(vens):
+    """Bound venues a flatten here skips for identity (= command_listener._manual_venues)."""
+    gated = sorted(v for v in (vens or {}) if venue_traits.has(venue_traits.venue_of(v), "windows_identity"))
+    return [] if not gated or _capital_closable() else gated
+
+
+def _small_json(path, limit=64 * 1024):
+    """A dict from a state file the machine writes, or None (absent, unreadable, oversized)."""
+    try:
+        if os.path.getsize(path) > limit:
+            return None
+        d = atomic_file.load_json(path)
+    except (OSError, ValueError):
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def unbind_after_close_view(account=None):
+    """The close_then_unbind marker. One account's (it names `account`) only under that account in
+    trade_accounts; the top-level field is the machine's (no `account`), as before."""
+    m = _small_json(os.path.join(WORKSPACE_STATE, "unbind_after_close.json"))
+    if not m or m.get("account") != account:
+        return None
+    return {k: m.get(k) for k in ("venues", "closing", "manual", "at", "request_id", "held", "why", "held_at")}
+
+
+def txf_session(now=None):
+    """Loaded by path into a private module, its skew file pointed at this workspace: the
+    reporter never imports lib (cwd is not the workspace here, and tw_clock reads a relative path)."""
+    path = os.path.join(WORKSPACE, "lib", "tw_clock.py")
+    if not os.path.isfile(path):
+        return None
+    try:
+        import secret_imports
+        tc = secret_imports.load_source("_report_tw_clock", path)  # from source, never a planted __pycache__ entry
+        tc.SKEW_PATH = os.path.join(WORKSPACE_STATE, "clock_skew.json")
+        now = time.time() if now is None else now
+        s = tc.skew(now) or 0
+        real = now - s
+        is_open = tc.in_session(real)
+        return {"open": bool(is_open), "next_open": None if is_open else int(tc.next_open(real) + s)}
+    except Exception:
+        return None
 
 
 def _fresh(ts, window=HEARTBEAT_STALE_S):
@@ -445,6 +1373,30 @@ def _naive_utc(iso):
     return t.astimezone(timezone.utc).replace(tzinfo=None) if t.tzinfo else t
 
 
+# = workspace manager/wait_for_bar._TW_STOCK_DAILY_FETCHERS (tests/check_tw_stock_bar_calendar)
+_TW_STOCK_DAILY_FETCHERS = frozenset((
+    "fetch_twstock_price", "fetch_twstock_price_adj", "fetch_twstock_price_batch",
+    "fetch_twstock_price_adj_batch", "fetch_twstock_wide"))
+
+
+def _tw_stock_daily(name, cfg):
+    """= workspace wait_for_bar._tw_stock_daily: only TWSE/TPEx stock daily prices (not
+    fetch_twstock_ohlcv), not sized in contracts. Its expected 1d bar skips weekends, and
+    wait_for_bar writes no bar_wait file there to show it checked."""
+    import strategy_reporter as sr
+    try:
+        with open(os.path.join(WORKSPACE, "strategies", name, "strategy.py"),
+                  encoding="utf-8", errors="replace") as f:
+            src = f.read()
+    except OSError:
+        return False
+    spec = ((cfg or {}).get("asset_specs") or {}).get(name)
+    if isinstance(spec, dict) and spec.get("type") == "futures_contracts":
+        return False
+    return (sr.strategy_market(src) == "tw_stock"
+            and sr._referenced_fetchers(src)[0] <= _TW_STOCK_DAILY_FETCHERS)
+
+
 def _recomputed_since(down_to, cfg, vens):
     """Every funded Type A/C strategy's signal is current as of the boot: its
     last processed bar is at least the bar that had just closed when the
@@ -457,8 +1409,8 @@ def _recomputed_since(down_to, cfg, vens):
     — unless that check FAILED after the boot (fetch/run failure or wrapper
     error: wait_for_bar saves the file without touching last_seen_bar, so a
     failure would otherwise read as "nothing newer").
-    No bound venue → True: the scheduler does not run then (the flag would stay
-    false for ever) and nothing can trade either; the reconciler idles."""
+    No bound venue → True: nothing can trade then (the reconciler idles), so
+    there is no catch-up to hold back."""
     if not any(isinstance(v, dict) and v.get("pair") for v in (vens or {}).values()):
         return True
     if not os.path.isfile(os.path.join(WORKSPACE, "manager", "wait_for_bar.py")):
@@ -478,6 +1430,9 @@ def _recomputed_since(down_to, cfg, vens):
         if td is None:
             continue  # unfunded or Type B — the reconciler does not trade its signal
         need = epoch + ((boot - epoch) // td) * td - td
+        if td == timedelta(days=1) and _tw_stock_daily(name, cfg):
+            while need.weekday() >= 5:   # = wait_for_bar's expected bar; holidays: the file mtime
+                need -= td
         path = os.path.join(WORKSPACE_STATE, "bar_wait", f"{name}.json")
         st = _read_json(path, {}) or {}
         processed = _naive_utc(st.get("last_processed_bar"))
@@ -531,6 +1486,141 @@ def portfolio_configured(cfg_path, hb, last):
     return False if _ws_lib_read_only_guard() else None
 
 
+def _ws_lib_contract_override():
+    """The workspace lib on disk keys a TXF-family strategy by its contracts
+    override (lib/portfolio.execution_symbol) and prices the switched contract on
+    paper (lib/paper_data). Bytes: see _workspace_has_signal_gate."""
+    try:
+        with open(os.path.join(WORKSPACE, "lib", "portfolio.py"), "rb") as f:
+            agg = b"def execution_symbol(" in f.read()
+        with open(os.path.join(WORKSPACE, "lib", "paper_data.py"), "rb") as f:
+            paper = b"def _txf_root(" in f.read()
+        return agg and paper
+    except OSError:
+        return False
+
+
+def reconciler_presence_stop_mark():
+    from reconciler_presence import STOP_MARK_NAME  # stdlib only
+    return STOP_MARK_NAME
+
+
+def _reconciler_view(hb, last):
+    if hb is None:
+        hb = _mtime(os.path.join(WORKSPACE_STATE, "heartbeat", "reconciler"))
+    if last is None:
+        last = _read_json(os.path.join(WORKSPACE, "manager", "last_reconcile.json"))
+    caps = last.get("caps") if isinstance(last, dict) else None
+    # a stop mark newer than the last beat = confirmed stopped (reconciler_presence.heartbeat_live)
+    stopped = (_mtime(os.path.join(WORKSPACE_STATE, reconciler_presence_stop_mark())) or 0) >= (hb or 0) > 0
+    return _fresh(hb) and not stopped, isinstance(caps, list) and "contract_override" in caps
+
+
+def _reconciler_absent():
+    """reconciler_presence.absent for this process: the desktop daemon builds
+    the report in-process and registered its supervisor there (LOCAL_HOST);
+    the cloud timer runs this file alone and scans the process list."""
+    import reconciler_presence  # same runtime dir; stdlib only (never command_listener)
+    return reconciler_presence.absent(
+        local=os.environ.get("BLAVE_AGENT_LOCAL") == "1", host=reconciler_presence.LOCAL_HOST,
+        pids=lambda: reconciler_presence.unsupervised_reconciler_pids(all_=True))
+
+
+def can_switch_contract(hb=None, last=None):
+    """Whether a contract switch may be saved now. An old reconciler ignores
+    portfolio_config["contracts"] and trades the saved lots on the strategy's
+    SYMBOL — 20 TMF read as 20 TXF. Running (fresh heartbeat): only its own word
+    counts (`caps` in its snapshot, lib/portfolio.RECONCILE_CAPS). Not running:
+    only when it is CERTAIN no reconciler process exists
+    (reconciler_presence.absent) does the lib on disk count — the next
+    start loads it, and that start is gated on it again
+    (command_listener._contracts_start_block). A stale heartbeat with a process
+    that may still be there (stuck in a broker call, back from sleep, an old one
+    waiting on a deferred restart) is fail-closed."""
+    fresh, caps = _reconciler_view(hb, last)
+    if fresh:
+        return caps
+    try:
+        absent = _reconciler_absent()
+    except Exception as e:
+        print(f"[portfolio_reporter] reconciler presence check failed: {type(e).__name__}: {e}",
+              file=sys.stderr)
+        return False
+    return absent and _ws_lib_contract_override()
+
+
+def _ws_lib_rollover_halt_freeze():
+    """The workspace lib on disk freezes a rollover whole under HALT."""
+    try:
+        with open(os.path.join(WORKSPACE, "lib", "portfolio.py"), "rb") as f:
+            return b"'rollover_halted'" in f.read()
+    except OSError:
+        return False
+
+
+def _ws_lib_halt_freeze():
+    """The workspace lib on disk refuses every order under HALT (0.1.27)."""
+    try:
+        with open(os.path.join(WORKSPACE, "lib", "guard.py"), "rb") as f:
+            return b"def _check_halt_freeze" in f.read()
+    except OSError:
+        return False
+
+
+def halt_freezes(hb=None, last=None):
+    """Whether a HALT here sends nothing at all — closes, exits and SL/TP
+    included — or, on an older lib, only refuses entries. Same evidence rule as
+    can_hold_rollover_in_halt: a running reconciler's caps, else (provably no
+    process) the lib on disk. Unknown (stale heartbeat, a process that may still
+    be there, a failed check) = True: "exits and SL/TP still run" is the promise
+    that hurts when false — the user stops watching a position nobody manages."""
+    fresh, _ = _reconciler_view(hb, last)
+    if last is None:
+        last = _read_json(os.path.join(WORKSPACE, "manager", "last_reconcile.json"))
+    if fresh:
+        caps = last.get("caps") if isinstance(last, dict) else None
+        return isinstance(caps, list) and "halt_freeze" in caps
+    try:
+        absent = _reconciler_absent()
+    except Exception:
+        return True
+    return not absent or _ws_lib_halt_freeze()
+
+
+def can_hold_rollover_in_halt(hb=None, last=None):
+    """A switch saved under HALT is safe only with code that freezes the whole
+    rollover while halted — older code would send the old contract's close
+    (reduces pass HALT) and deny the new one's entry. Same evidence rule as
+    can_switch_contract: a running reconciler's caps, else (provably no
+    process) the lib on disk."""
+    fresh, _ = _reconciler_view(hb, last)
+    if last is None:
+        last = _read_json(os.path.join(WORKSPACE, "manager", "last_reconcile.json"))
+    if fresh:
+        caps = last.get("caps") if isinstance(last, dict) else None
+        return isinstance(caps, list) and "rollover_halt_freeze" in caps
+    try:
+        absent = _reconciler_absent()
+    except Exception:
+        return False
+    return absent and _ws_lib_rollover_halt_freeze()
+
+
+def contract_override_broken(hb=None, last=None):
+    """A switch already in force that the next order would ignore: a running
+    reconciler without the caps, or — stopped — a lib on disk without them (what
+    its next start loads). Refusing on the disk is the safe direction; it gates
+    plain amounts saves of a strategy whose switch is in force."""
+    if last is None:
+        last = _read_json(os.path.join(WORKSPACE, "manager", "last_reconcile.json"))
+    fresh, caps = _reconciler_view(hb, last)
+    if fresh and isinstance(last, dict):
+        return not caps   # positive evidence only: the running one's own snapshot lacks the caps
+    # stopped, or running with no snapshot (an unbind clears it; a new process has not
+    # written one yet): what runs next is the lib on disk
+    return not _ws_lib_contract_override()
+
+
 def can_trade_portfolio():
     """The workspace lib trades Type C portfolios live: its runner writes the
     per-asset weights (lib/runner.typec_live_state) and its aggregation reads
@@ -545,6 +1635,24 @@ def can_trade_portfolio():
                   errors="replace") as f:
             agg = "Type C (lib/runner.typec_live_state)" in f.read()
         return runner and agg
+    except OSError:
+        return False
+
+
+def can_paper_twstock():
+    """The workspace lib paper-trades TW stocks: TWD money folded into the USD
+    ledger, TW codes as spot inventory, the TWSE session held by the reconcile
+    (lib/paper_data.tw_session_open + lib/portfolio._paper_tw_closed_keys).
+    Asked of the disk like can_trade_portfolio — the pages unlock TW stock
+    amounts on paper only beside a lib that books them in USD."""
+    try:
+        with open(os.path.join(WORKSPACE, "lib", "paper_data.py"), encoding="utf-8",
+                  errors="replace") as f:
+            pd_ok = "def tw_session_open(" in f.read()
+        with open(os.path.join(WORKSPACE, "lib", "portfolio.py"), encoding="utf-8",
+                  errors="replace") as f:
+            pf_ok = "def _paper_tw_closed_keys(" in f.read()
+        return pd_ok and pf_ok
     except OSError:
         return False
 
@@ -618,42 +1726,132 @@ def restart_stop(hb=None, cfg=None, vens=None):
             "recomputed": recomputed}
 
 
-def halt_state():
+def halt_state(hb=None, last=None):
     """Kill-switch state, read the same way lib/guard.py writes it: the FILE'S
-    EXISTENCE is authoritative and unreadable content still counts as halted."""
+    EXISTENCE is authoritative and unreadable content still counts as halted.
+    `freeze` (also when not halted, for the pause dialog) = halt_freezes()."""
     path = os.path.join(WORKSPACE_STATE, "HALT")
+    try:
+        freeze = halt_freezes(hb, last)
+    except Exception as e:
+        print(f"[portfolio_reporter] halt freeze check failed: {type(e).__name__}: {e}",
+              file=sys.stderr)
+        freeze = True
     if not os.path.exists(path):
-        return {"halted": False}
+        return {"halted": False, "freeze": freeze}
     info = _read_json(path, {}) or {}
     guard_state = _read_json(os.path.join(WORKSPACE_STATE, "venue_account.json"), {})
     guard_state = guard_state if isinstance(guard_state, dict) else {}
     hold, mark = guard_state.get("book_hold"), guard_state.get("bind_reset")
+    mismatch = _halt_mismatch(info.get("mismatch"))
+    unexplained = _halt_unexplained(info.get("unexplained"))
     return {
         "halted": True,
         "at": info.get("ts"),
         "reason": info.get("reason"),
         "source": info.get("source"),
+        # 「暫停並關閉部位」: true only when a flatten really started (command_listener._mark_halt_closing);
+        # absent on every other HALT and on runtimes before it
+        **({"closing": info["closing"]} if isinstance(info.get("closing"), bool) else {}),
+        # the press that wrote it (command_listener._close_all): close_id matches last_flatten.close_id;
+        # already_halted = pressed while already paused, not a new pause
+        **({"close_id": info["close_id"][:64]} if isinstance(info.get("close_id"), str) and info["close_id"] else {}),
+        **({"already_halted": info["already_halted"]} if isinstance(info.get("already_halted"), bool) else {}),
+        **({"mismatch": mismatch} if mismatch else {}),
+        **({"unexplained": unexplained} if unexplained else {}),
+        **_halt_read_kind(info.get("reason")),
+        # a CTPro signal file changed outside Blave (lib/ctpro_route._tamper_extra): the desktop words the reason from these
+        **_halt_ctpro(info),
         "blocked": _halt_denials(info.get("ts")),
-        # true = the reconciler skips every round: no Blave order of any kind,
-        # closes and exits included (an account-guard trip awaiting confirmation,
-        # or a book hold awaiting book_account_confirm). false = a plain HALT:
-        # entries refused, closes / exits still go out. Orders resting on the
-        # exchange (SL/TP) fire either way — they are the exchange's.
-        "holds_all": bool(guard_state.get("pending"))
+        # true = no Blave order of any kind, closes and exits included: every
+        # HALT on a freezing lib (`freeze`), or on an older one an account-guard
+        # trip awaiting confirmation / a book hold awaiting book_account_confirm.
+        # false = an older lib's plain HALT: entries refused, closes / exits still
+        # go out. Orders resting on the exchange (SL/TP) fire either way — they
+        # are the exchange's.
+        "freeze": freeze,
+        "holds_all": freeze or bool(guard_state.get("pending"))
         or bool(isinstance(mark, dict) and mark.get("venue") and not mark.get("acked"))
         or bool(isinstance(hold, dict) and hold.get("venue")),
     }
 
 
-def account_guard():
+# the reconciler before 0.2.3 halted after three position reads it could not classify; it no longer
+# does (spec desktop-halt-silent §4-1), but such a HALT can still be standing. Read once, here, so the
+# pages key off fields: {"kind": "read", "venue": id or None}
+_READ_HALT_RE = re.compile(r"^\d+ consecutive position-read errors the bot could not classify \(last: ([a-z0-9_]{1,40}|\?)[ :]")
+
+
+def _halt_read_kind(reason):
+    m = _READ_HALT_RE.match(reason) if isinstance(reason, str) else None
+    if not m:
+        return {}
+    return {"kind": "read", "venue": None if m.group(1) == "?" else m.group(1)}
+
+
+_CTPRO_TAMPER_KINDS = ("occupied", "stuck", "unchecked", "quarantine", "restored")
+
+
+def _halt_ctpro(info):
+    kind, state, files = info.get("ctpro_tamper_kind"), info.get("ctpro_state"), info.get("ctpro_files")
+    if kind not in _CTPRO_TAMPER_KINDS:
+        return {}
+    # a stray file's name is whatever was dropped in the folder: shown only when it cannot break the line
+    # (no path separators, control or format characters — the same filter as ctpro_local's moved names)
+    names = [f for f in files if isinstance(f, str) and 0 < len(f) <= 80 and not re.search(r"[\\/\x00-\x1f\x7f]", f)
+             and not any(unicodedata.category(ch) == "Cf" for ch in f)][:5] if isinstance(files, list) else []
+    return {"ctpro_tamper_kind": kind, "ctpro_files": names,
+            **({"ctpro_state": state} if state in ("stuck", "left", "moved") else {})}
+
+
+def _halt_num(x):
+    return float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) else None
+
+
+def _halt_unexplained(rows):
+    """Parked orders the account did not explain while a HALT was already on (lib/guard.annotate_halt):
+    [{park_id, venue, symbol, at, reason}], at most 5. The api raises a halt P1 per new park_id."""
+    out = []
+    for r in rows if isinstance(rows, list) else []:
+        if not isinstance(r, dict) or not isinstance(r.get("park_id"), str) or not r["park_id"]:
+            continue
+        at = _halt_num(r.get("at"))
+        out.append({"park_id": r["park_id"][:80],
+                    "venue": r.get("venue")[:32] if isinstance(r.get("venue"), str) else None,
+                    "symbol": r.get("symbol")[:40] if isinstance(r.get("symbol"), str) else None,
+                    "at": at, "reason": r.get("reason")[:200] if isinstance(r.get("reason"), str) else None})
+    return out[-5:]
+
+
+def _halt_mismatch(m):
+    """The legs a Bitget account switch did not carry over (lib/account_bitget writes them on
+    its HALT): {kind, venue, mode, legs: [{symbol, side, before, now}]} — before / now are
+    quantities, None = no such leg. Anything else is dropped, never passed on as is."""
+    if not isinstance(m, dict) or m.get("kind") != "bitget_mode_mismatch":
+        return None
+    legs = []
+    for r in m.get("legs") if isinstance(m.get("legs"), list) else []:
+        if isinstance(r, dict) and isinstance(r.get("symbol"), str) and r.get("side") in ("long", "short"):
+            before, now = _halt_num(r.get("before")), _halt_num(r.get("now"))
+            if before is not None or now is not None:
+                legs.append({"symbol": r["symbol"][:40], "side": r["side"], "before": before, "now": now})
+    if not legs:
+        return None
+    return {"kind": m["kind"], "venue": "bitget", "mode": m.get("mode") if m.get("mode") in ("uta", "classic") else None,
+            "legs": legs[:20]}
+
+
+def account_guard(state_dir=None):
     """The reconciler's account guard (blave-agent manager/reconciler.py):
     whether an exchange account id is seeded, whether a confirmation is
     pending, and why the last id read failed. That read is fail-soft — a
     permission-scoped key just skips the check — so without this a machine
     that never seeds its id looks the same as one that is protected. Never
-    the id itself. None = a reconciler that predates the guard."""
-    stored = _read_json(os.path.join(WORKSPACE_STATE, "venue_account.json"))
-    read = _read_json(os.path.join(WORKSPACE_STATE, "account_id_read.json"))
+    the id itself. None = a reconciler that predates the guard. `state_dir` = one account's state
+    folder (trade_accounts); default the original account's."""
+    state_dir = state_dir or WORKSPACE_STATE
+    stored = _read_json(os.path.join(state_dir, "venue_account.json"))
+    read = _read_json(os.path.join(state_dir, "account_id_read.json"))
     stored = stored if isinstance(stored, dict) else None
     read = read if isinstance(read, dict) else None
     if stored is None and read is None:
@@ -683,6 +1881,341 @@ def _book_hold(hold):
         return None
     return {"venue": str(hold["venue"]), "reason": str(hold.get("reason") or "")[:300],
             "since": hold.get("since")}
+
+
+# = manager/reconciler UNREACHABLE_EVENT_AFTER_S / OUTAGE_STALE_S
+READ_OUTAGE_LONG_S = 1800
+READ_OUTAGE_STALE_S = 3600
+
+
+def read_outage(state_dir=None, now=None):
+    """The reconciler's position reads failing without a HALT (blave-agent manager/reconciler.py
+    _on_read_failure, state/reconciler_outage.json; a good read deletes the file): {since, last,
+    venue, kind, minutes, long}, None = reads are fine, or the record is older than the
+    reconciler itself keeps (its process is gone). kind = the latest failure's class, "transient"
+    or "unknown". long = failing READ_OUTAGE_LONG_S or more: nothing has traded since `since` and
+    the reconciler keeps retrying — the pages must not say 執行中 (Wei 2026-12-15). Also true under
+    a HALT: the HALT reads first. `state_dir` as in account_guard."""
+    now = time.time() if now is None else now
+    doc = _read_json(os.path.join(state_dir or WORKSPACE_STATE, "reconciler_outage.json"))
+    if not isinstance(doc, dict):
+        return None
+    try:
+        since = float(doc["since"])
+        last = float(doc.get("last") or since)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (math.isfinite(since) and math.isfinite(last)) or now - last > READ_OUTAGE_STALE_S:
+        return None
+    venue = doc.get("venue")
+    return {"since": int(since), "last": int(last),
+            "venue": venue[:32] if isinstance(venue, str) else None,
+            "kind": "unknown" if doc.get("kind") == "unknown" else "transient",
+            "minutes": max(0, int((now - since) // 60)),
+            "long": now - since >= READ_OUTAGE_LONG_S}
+
+
+# ── several exchange accounts (spec multi-account-per-host v3 §8, §9a) ───────────────────────────────
+# Read as JSON and file names only, like the rest of this reporter: the workspace's lib/accounts.py is not
+# imported. The top-level fields stay the machine's (state/HALT) and the original account's; each
+# account's own pause, guard, heartbeat and exchange read are under `trade_accounts`.
+_SCOPED_ACCOUNT_RE = re.compile(r"^([a-z0-9]{2,20})__a[0-9]{1,3}$")
+_ACCOUNT_ID_RE = re.compile(r"^[a-z0-9]{2,20}(__a[0-9]{1,3})?$")
+IDENTITY_HASH_LEN = 12
+
+
+def _account_state(account_id):
+    """An account's state/ folder: an added one's own; the original one's is state/ (its pause excepted)."""
+    m = _SCOPED_ACCOUNT_RE.match(account_id)
+    return os.path.join(WORKSPACE_STATE, "accounts", account_id) if m else WORKSPACE_STATE
+
+
+def _listed_accounts():
+    doc = _read_json(os.path.join(WORKSPACE, "manager", "accounts.json"))
+    rows = doc.get("accounts") if isinstance(doc, dict) else None
+    return {a: r for a, r in (rows or {}).items() if isinstance(rows, dict) and isinstance(r, dict)
+            and isinstance(a, str) and _ACCOUNT_ID_RE.match(a)}
+
+
+def account_ids(vens):
+    """{id: bound} on a machine with several exchange accounts — an added account's key in .env, or two
+    listed; None on a machine with one."""
+    listed = _listed_accounts()
+    keyed = {v for v, row in (vens or {}).items() if row.get("pair") and _ACCOUNT_ID_RE.match(v)
+             and (_SCOPED_ACCOUNT_RE.match(v) or row.get("order"))}
+    if not any(_SCOPED_ACCOUNT_RE.match(v) for v in keyed) and len(listed) < 2:
+        return None
+    return {a: a in keyed for a in sorted(set(listed) | keyed)}
+
+
+# The key identity_hash is keyed with (Wei 12-09): random, one per machine, made the first time an added
+# account is reported and never sent. A bare hash of a uid of 8–10 digits is reversed by trying them all;
+# keyed, the hash only says "same exchange account as before" on this machine. A new key changes every
+# hash, and the platform then restarts each account's curve — so a key that is there but cannot be read
+# right now skips the hash for that report, and only a missing file makes a new key.
+IDENTITY_KEY_PATH = os.path.join(WORKSPACE_STATE, "identity_key")
+_IDENTITY_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _link_new(tmp, path):
+    """atomic_file.replacing's last step for a file made once: a key another reporter made first stays."""
+    try:
+        os.link(tmp, path)
+    except FileExistsError:
+        pass
+    finally:
+        os.remove(tmp)
+
+
+def identity_key(_made=False):
+    """This machine's key (bytes), made on first use; None when it is there but unreadable or malformed,
+    or cannot be made (read once more after making it, never again)."""
+    try:
+        text = atomic_file.read_bytes(IDENTITY_KEY_PATH).decode("ascii", "replace").strip()
+    except FileNotFoundError:
+        if _made:   # made (or another reporter did) and still not readable — a dangling link, say
+            print("[portfolio_reporter] identity key missing right after making it — no identity_hash this time",
+                  file=sys.stderr)
+            return None
+        os.makedirs(WORKSPACE_STATE, exist_ok=True)
+        with atomic_file.replacing(IDENTITY_KEY_PATH, perm=0o600, replace=_link_new) as f:
+            f.write(secrets.token_hex(32))
+            f.flush()
+            os.fsync(f.fileno())
+        return identity_key(_made=True)
+    except OSError as e:
+        print(f"[portfolio_reporter] identity key unreadable ({type(e).__name__}) — no identity_hash this time",
+              file=sys.stderr)
+        return None
+    if not _IDENTITY_KEY_RE.match(text):
+        print("[portfolio_reporter] identity key malformed — no identity_hash, the key is not replaced",
+              file=sys.stderr)
+        return None
+    return bytes.fromhex(text)
+
+
+def identity_hash(uid, key):
+    """The exchange account's uid as the platform may see it: an HMAC-SHA256 prefix under this machine's
+    key, never the uid. A different hash under the same account id = another exchange account (the
+    curve restarts, §9a). None without a uid or a key."""
+    if uid is None or str(uid) == "" or not key:
+        return None
+    return hmac.new(key, str(uid).encode(), hashlib.sha256).hexdigest()[:IDENTITY_HASH_LEN]
+
+
+def _account_halt(account_id, freeze):
+    """One account's own pause (state/accounts/<id>/HALT). `freeze` = the machine's halt_freezes(): one
+    lib runs every account."""
+    path = os.path.join(WORKSPACE_STATE, "accounts", account_id, "HALT")
+    if not os.path.exists(path):
+        return {"halted": False, "freeze": freeze}
+    info = _read_json(path, {}) or {}
+    info = info if isinstance(info, dict) else {}
+    return {"halted": True, "freeze": freeze, "at": info.get("ts"),
+            # the user paused it (or added it, not started yet): the machine's 啟動下單 leaves it on
+            "user_paused": os.path.exists(os.path.join(WORKSPACE_STATE, "accounts", account_id, "USER_PAUSE")),
+            # = user_paused, the name the web reads (pfAcctState: h.user)
+            "user": os.path.exists(os.path.join(WORKSPACE_STATE, "accounts", account_id, "USER_PAUSE")),
+            "reason": str(info["reason"])[:300] if isinstance(info.get("reason"), str) else None,
+            "source": str(info["source"])[:64] if isinstance(info.get("source"), str) else None}
+
+
+def _account_read(account_id, acct_json):
+    """The account reader's entry for it (runtime/account_reader: `venues` by account id), the fields
+    the pages draw."""
+    doc = acct_json if isinstance(acct_json, dict) else {}
+    rows = doc.get("venues")
+    e = rows.get(account_id) if isinstance(rows, dict) else None
+    if not isinstance(e, dict):
+        return None
+    err = e.get("error")
+    return {"ok": bool(e.get("ok")), "equity": e.get("equity"), "currency": e.get("currency"),
+            "positions": e.get("positions"), "read_at": doc.get("read_at"),
+            "error": err if isinstance(err, dict) else None}
+
+
+def trade_accounts(vens, freeze=True, cfg=None):
+    """[{id, venue, name, kind, bound, halt, heartbeat_at, alive, account, account_guard, identity_hash,
+    last_flatten}] on a machine with several exchange accounts; None on a machine with one."""
+    ids = account_ids(vens)
+    if ids is None:
+        return None
+    listed = _listed_accounts()
+    acct_json = _read_json(os.path.join(WORKSPACE, "manager", "account.json"))
+    seed = _read_json(os.path.join(WORKSPACE, "manager", "ledger_seed.json"))
+    books = seed.get("venue_account") if isinstance(seed, dict) else None
+    books = books if isinstance(books, dict) else {}
+    key = None
+    if any(isinstance(b, dict) and b.get("id") not in (None, "") for b in books.values()):
+        try:   # a 12-character hash never costs the whole report (full disk, read-only state/, no hard links)
+            key = identity_key()
+        except Exception as e:
+            print(f"[portfolio_reporter] identity key not made ({type(e).__name__}) — no identity_hash this time",
+                  file=sys.stderr)
+    out = []
+    for a, bound in ids.items():
+        row = listed.get(a) or {}
+        venue = venue_traits.venue_of(a)
+        name = row.get("name") if isinstance(row.get("name"), str) and row.get("name") else None
+        st = _account_state(a)
+        life = last_sign_of_life(st)
+        book = books.get(a) if isinstance(books.get(a), dict) else {}
+        out.append({
+            "id": a, "venue": venue,
+            "name": (name or venue_traits.get(venue_traits.venue_of(a), "label") or venue)[:20],
+            "kind": row.get("kind") if row.get("kind") in ("normal", "lead") else "normal",
+            "bound": bound,
+            "halt": _account_halt(a, freeze),
+            "heartbeat_at": life,
+            "alive": _fresh(life),
+            "account": _account_read(a, acct_json),
+            "account_guard": account_guard(st),
+            "outage": read_outage(st),
+            "identity_hash": identity_hash(book.get("id"), key),
+            # this account's own close (close_all {account}, an unbind): flatten --account writes it here
+            "last_flatten": _small_json(os.path.join(WORKSPACE_STATE, "accounts", a, "last_flatten.json")),
+            # its reconciler's snapshot (manager/accounts/<id>/ for an added one); None = not read yet
+            "last_reconcile": _read_json(os.path.join(WORKSPACE, p("manager/last_reconcile.json", a))),
+            # the top-level fields of the same names, this account's own (the top-level ones are the original
+            # account's): its close-then-unbind, its orders of unknown outcome, its deferred paper closes
+            # (paper is only ever the original account: [] for an added one). signals_frozen is the
+            # machine's (the scheduler freezes every signal at once), repeated so each account reads whole
+            "unbind_after_close": unbind_after_close_view(a),
+            "order_unconfirmed": _order_unconfirmed(st),
+            "deferred_close": deferred_close(st),
+            "signals_frozen": signals_frozen(cfg),
+        })
+    return out
+
+
+def p(rel, account_id):
+    """= lib/accounts.p(rel, id): an added account's copy under state|manager/accounts/<id>/ (the reporter
+    imports no workspace code)."""
+    if not _SCOPED_ACCOUNT_RE.match(account_id):
+        return rel
+    head, _, rest = rel.partition("/")
+    return os.path.join(head, "accounts", account_id, rest)
+
+
+_UNCONFIRMED_MAX = 20
+
+
+def _order_unconfirmed(state_dir):
+    """The account's orders of unknown outcome (lib/unconfirmed: state/order_unconfirmed.json), newest
+    last: [{park_id, key, venue_symbol, parked_at, manual}]; [] none; None unreadable."""
+    path = os.path.join(state_dir, "order_unconfirmed.json")
+    if not os.path.exists(path):
+        return []
+    rows = _small_json(path)
+    if rows is None:
+        return None
+    out = [{"park_id": str(pid)[:80], "key": e.get("key"), "venue_symbol": e.get("venue_symbol"),
+            "parked_at": e.get("parked_at"), "manual": bool(e.get("manual"))}
+           for pid, e in rows.items() if isinstance(e, dict)]
+    out.sort(key=lambda r: r["parked_at"] if isinstance(r["parked_at"], (int, float)) else 0)
+    return out[-_UNCONFIRMED_MAX:]
+
+
+def _stamp_accounts(rows):
+    """Rows of orders.jsonl / order_errors.json on a machine with several accounts: each carries
+    `account` — an added account's process writes it; a row without one is the original account's (its
+    venue is its id, spec §3.4)."""
+    out = []
+    for r in rows if isinstance(rows, list) else []:
+        if isinstance(r, dict) and not r.get("account"):
+            v = r.get("exchange") or r.get("venue")
+            if isinstance(v, str) and _ACCOUNT_ID_RE.match(v):
+                r = dict(r, account=v)
+        out.append(r)
+    return out
+
+
+# Added accounts nobody trades (spec multi-account-per-host v3 §4.2, §9): the watchdog (no runtime
+# handshake: reason "runtime"; an account a hand edit of .env added: "venue") or a reconciler started
+# for no account (reason "unset") writes the
+# marker while it lasts; it goes out once as the accounts_runtime_missing machine event (P1), again only
+# when it clears and comes back or names other accounts.
+ACCOUNTS_MISSING_PATH = os.path.join(WORKSPACE_STATE, "accounts_runtime_missing")
+ACCOUNTS_MISSING_SENT = os.path.join(WORKSPACE_STATE, "accounts_runtime_missing.sent")
+_ACCOUNTS_MISSING_MAX = 20
+_SENT_LOCK_STALE_S = 60
+
+
+def accounts_runtime_missing():
+    """Send the marker as an event when it is new; True when sent this call."""
+    if not os.path.exists(ACCOUNTS_MISSING_PATH):
+        try:
+            os.remove(ACCOUNTS_MISSING_SENT)
+        except OSError:
+            pass
+        return False
+    doc = _read_json(ACCOUNTS_MISSING_PATH)
+    if not isinstance(doc, dict) and os.path.exists(ACCOUNTS_MISSING_SENT):
+        return False   # caught mid-write, or garbled: what was sent stands
+    # an empty marker = an older watchdog's (no handshake); {"at"} only = an older reconciler's (exit 78)
+    reason = doc.get("reason") if isinstance(doc, dict) else "runtime"
+    # venue: the watchdog runs no reconciler for an account a hand edit of .env added (coexist spec Q5)
+    reason = reason if reason in ("runtime", "unset", "venue") else "unset"
+    ids = doc.get("accounts") if isinstance(doc, dict) else None
+    ids = sorted({a for a in ids if isinstance(a, str) and _ACCOUNT_ID_RE.match(a)}) if isinstance(ids, list) else []
+    payload = {"reason": reason, "accounts": ids[:_ACCOUNTS_MISSING_MAX]}
+    key = json.dumps(payload, sort_keys=True)
+    lock = ACCOUNTS_MISSING_SENT + ".lock"
+    try:   # the timer and both bridges report: one of them sends
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        try:
+            if time.time() - os.path.getmtime(lock) > _SENT_LOCK_STALE_S:
+                os.remove(lock)
+        except OSError:
+            pass
+        return False
+    os.close(fd)
+    try:
+        try:
+            if atomic_file.read_bytes(ACCOUNTS_MISSING_SENT).decode("utf-8", "replace") == key:
+                return False
+        except OSError:
+            pass
+        if events.append("accounts_runtime_missing", payload) is None:
+            return False
+        with atomic_file.replacing(ACCOUNTS_MISSING_SENT, encoding="utf-8") as f:
+            f.write(key)
+        return True
+    finally:
+        try:
+            os.remove(lock)
+        except OSError:
+            pass
+
+
+def funded(cfg):
+    """Members with money on any account, when the amounts are split across accounts (`allocations`):
+    `amounts` alone is the original account's share and reads 0 for a strategy only another account
+    trades (§3.5). None without `allocations` — `amounts` > 0 says it, as before."""
+    mirror = _read_json(os.path.join(WORKSPACE, "manager", "amounts.ui.json"))
+    valid = (isinstance(mirror, dict) and isinstance(mirror.get("amounts"), dict)
+             and isinstance(mirror.get("exchanges"), dict))   # the mirror lib.portfolio takes (accounts.mirror_valid)
+    src = mirror if valid else cfg
+    if not isinstance(src, dict):
+        return None
+    allocations = src.get("allocations")
+    if not isinstance(allocations, dict) or not allocations:
+        return None
+    amounts = src.get("amounts") if isinstance(src.get("amounts"), dict) else {}
+    out = []
+    for name in sorted(amounts):
+        row = allocations.get(name) if isinstance(allocations.get(name), dict) else {}
+        cells = [amounts.get(name)] + [v for a, v in row.items() if _SCOPED_ACCOUNT_RE.match(str(a))]
+        total = 0.0
+        for v in cells:
+            try:
+                total += float(v or 0)
+            except (TypeError, ValueError):
+                pass
+        if total > 0:
+            out.append(name)
+    return out
 
 
 def _halt_denials(since_ts):
@@ -753,9 +2286,32 @@ _BUILTIN_CONSTS = ("BUILTIN_METHODS", "DEFAULT_METHOD")
 # owns that window and declares it like any other knob (built-in slope does),
 # and the page offers it. Only a method that declares it gets to receive one.
 _RESERVED_PARAM_KEYS = ("target_vol",)
-# {path: (mtime, size, entry|None)} — a stats.json can be several MB (trades +
-# candles) and this runs every report; only a changed file is parsed again.
+# {path: (mtime_ns, size, entry|None)} — a stats.json can be several MB (trades +
+# candles) and this runs every report; only a changed file is parsed again. A copy sits
+# in the runtime's state dir: the timer, the .path unit and account_reader's kick each
+# start a new process, and without it each one parsed every stats.json. Two reports
+# writing it at once lose one side's new entries, which are then parsed once more.
 _STRATEGY_FIGURES_CACHE = {}
+_figures_cache_loaded = False
+
+
+def _figures_cache_path():
+    import strategy_reporter
+    return os.path.join(strategy_reporter.STATE_DIR, "portfolio_figures.json")
+
+
+def _load_figures_cache():
+    """The state dir's copy into _STRATEGY_FIGURES_CACHE, once per process. A bad file or
+    entry is skipped: it only costs a parse."""
+    global _figures_cache_loaded
+    if _figures_cache_loaded:
+        return
+    _figures_cache_loaded = True
+    import strategy_reporter
+    for path, v in strategy_reporter._load_state_file(_figures_cache_path()).items():
+        if isinstance(v, list) and len(v) == 3 and type(v[0]) is int and type(v[1]) is int \
+                and (v[2] is None or isinstance(v[2], dict)):
+            _STRATEGY_FIGURES_CACHE.setdefault(path, tuple(v))
 
 
 def _strategy_figures(name, path):
@@ -791,8 +2347,10 @@ def _manager_strategies():
         entries = sorted(os.listdir(root))
     except OSError:
         return []
+    _load_figures_cache()
     out = []
     seen = set()
+    changed = False
     for name in entries:
         path = os.path.join(root, name, "stats.json")
         try:
@@ -801,21 +2359,28 @@ def _manager_strategies():
             continue
         seen.add(path)
         cached = _STRATEGY_FIGURES_CACHE.get(path)
-        if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
             entry = cached[2]
         else:
             entry = _strategy_figures(name, path)
-            _STRATEGY_FIGURES_CACHE[path] = (st.st_mtime, st.st_size, entry)
+            _STRATEGY_FIGURES_CACHE[path] = (st.st_mtime_ns, st.st_size, entry)
+            changed = True
         if entry:
             row = dict(entry)
-            # 回測上次執行時刻 = stats.json 的 mtime(runner 寫檔即完成)。頁面
-            # 拿它判斷「重跑有沒有用」:24h 內跑過就不標落後(連假免疫);從
-            # st 取、不進 cache entry,cache hit 時也永遠是當前值。
+            # 績效上次更新時刻 = stats.json 的 mtime(回測、還原的重跑、更新績效
+            # 都寫它;live tick 不寫)。頁面拿它判斷「要不要先更新績效」:24h 內
+            # 更新過就不標落後(連假免疫);從 st 取、不進 cache entry,cache hit
+            # 時也永遠是當前值。
             row["ran_at"] = int(st.st_mtime)
             out.append(row)
     for path in list(_STRATEGY_FIGURES_CACHE):
         if path not in seen:
             _STRATEGY_FIGURES_CACHE.pop(path, None)  # deleted strategy; pop: concurrent reports
+            changed = True
+    if changed:
+        import strategy_reporter
+        strategy_reporter._save_state_file(
+            _figures_cache_path(), {p: list(v) for p, v in dict(_STRATEGY_FIGURES_CACHE).items()})
     return out
 
 
@@ -1256,7 +2821,17 @@ def tg_pair_gen():
     return gen if isinstance(gen, str) else None
 
 
-def build_report():
+def _save_routing(cfg):
+    """save_routing.report, never fatal: None (the pages then derive routes themselves, as on an
+    older runtime) rather than a report that fails whole over one config the save would refuse."""
+    try:
+        return save_routing.report(cfg, WORKSPACE)
+    except Exception as e:
+        print(f"[portfolio_reporter] save_routing failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return None
+
+
+def build_report(reporter=None):
     # generation BEFORE the chat ids: a reset landing between the two reads then pairs
     # an old generation with the cleared chats (refused / harmless), never an old chat
     # with the new generation (which the api would accept and write back)
@@ -1269,15 +2844,42 @@ def build_report():
     if not isinstance(cfg, dict):
         cfg = None
     hb = _mtime(os.path.join(WORKSPACE_STATE, "heartbeat", "reconciler"))
+    life = last_sign_of_life(WORKSPACE_STATE)
     last = _read_json(os.path.join(WORKSPACE, "manager", "last_reconcile.json"))
     sched = scheduled_strategies()
     vens = venues()
+    vens_unread = _venues_unread
     stopped = restart_stop(hb, cfg if isinstance(cfg, dict) else {}, vens)
     configured = portfolio_configured(cfg_path, hb, last)
 
+    states = strategy_states()
+    try:
+        accounts_runtime_missing()   # before events.unsent() below: it rides this report
+    except Exception as e:
+        print(f"[portfolio_reporter] accounts_runtime_missing failed: {type(e).__name__}: {e}", file=sys.stderr)
     report = {
         "config": cfg,
-        "states": strategy_states(),
+        # 下單方式 as a current workspace lib resolves it — a config not saved
+        # since the global setting has no execution_default and is derived
+        # (exec_style.portfolio_execution)
+        "execution_effective": exec_style.portfolio_execution(cfg) if isinstance(cfg, dict) else None,
+        "states": states,
+        # picked Type C with no live weights yet: their backtest's last row, a preview the page
+        # labels as such (typec_previews); never traded on
+        "previews": typec_previews(cfg, states),
+        # the Taiwan-stock rows of 「各商品的總訊號部位」 in whole lots (tw_lots); display only
+        "tw_lots": tw_lots(cfg, states, vens),
+        # paper TW closes waiting for the open; 啟動下單 cancels them (deferred_close)
+        "deferred_close": deferred_close(),
+        # today's TWSE trading-day verdict, None = unknown (tw_trading_day)
+        "tw_trading_day": tw_trading_day(),
+        # every backtested Type A/C's last-row target, drafts included, with `latest`
+        # (backtest_previews); its presence tells a shell this machine computes them
+        "backtest_previews": backtest_previews(cfg, states),
+        # None = signals recomputing normally (see signals_frozen)
+        "signals_frozen": signals_frozen(cfg),
+        # each strategy's amount currency, None = cannot be told (strategy_quote_ccy)
+        "quote_ccy": quote_ccys(cfg),
         # None = couldn't tell (no crontab access), [] = genuinely nothing scheduled
         "scheduled": None if sched is None else sorted(sched),
         "last_reconcile": last,
@@ -1291,12 +2893,16 @@ def build_report():
         # page must show a failed order, not sit silently on an empty 實際欄
         "order_errors": _read_json(os.path.join(WORKSPACE, "manager", "order_errors.json"), []),
         "orders": recent_orders(),
+        # the original account's reconciler (several accounts: see trade_accounts below)
         "reconciler": {
-            "heartbeat_at": hb,
+            # heartbeat or progress stamp, whichever is newer: a long round is not a dead one
+            "heartbeat_at": life,
             # alive = trading: a reconciler gated by the restart record keeps a
             # fresh heartbeat but sends nothing
-            "alive": _fresh(hb) and stopped is None,
+            "alive": _fresh(life) and stopped is None,
             "stopped": stopped,
+            # position reads failing, no HALT: retrying, nothing traded since `since` (read_outage())
+            "outage": read_outage(),
         },
         # Whether the stop button will work at all. A listener that died leaves
         # a button that looks fine and does nothing — the page disables it
@@ -1310,12 +2916,18 @@ def build_report():
         # one "not trading" line: one the user did on purpose, the other is a
         # fault. `blocked` turns "stopped" from a claim into something visible —
         # it is the count of orders the switch actually refused.
-        "halt": halt_state(),
+        "halt": halt_state(hb, last),
         "account_guard": account_guard(),
         # id not present in the dict = no key stored for it. Front end reads
         # this as venues[id] (web/.../workspace.html cxSupport()) — id present
         # with order/account both false = key saved, modules not built yet.
         "venues": vens,
+        # True = .env is there but this build could not read it: `venues` is {} for that reason, not
+        # because nothing is bound. Absent otherwise
+        **({"venues_unread": True} if vens_unread else {}),
+        # where each member routes after the next 下單設定 save (save_routing.report, the same
+        # rule _cmd_amounts runs): {bound, default, routes}; the save dialog lists its orders from it
+        "save_routing": _save_routing(cfg),
         # capability signals: the web hides controls the machine can't honor —
         # without this the 「暫停並全部平倉」 button halts only and LOOKS
         # successful. can_flatten keys on the actual artifact (flatten.py in
@@ -1324,7 +2936,35 @@ def build_report():
         # except when 群益 is the only venue it could close and this identity
         # can't log in to SKCOM (see can_flatten()).
         "platform": platform.system(),
+        # fleet adoption after a runtime promote / workspace update (api openclaw.fleet_versions);
+        # None = file unreadable. The desktop's daemon.version is the same runtime file.
+        "runtime_version": RUNTIME_VERSION,
+        "workspace_version": atomic_file.read_version(os.path.join(WORKSPACE, "VERSION")),
         "can_flatten": can_flatten(vens),
+        # 平倉後解除綁定 (command_listener close_then_unbind): offered only when the workspace's
+        # flatten.py can be scoped to the venue and reports its result — keyed on the artifact,
+        # like can_flatten. Absent (old runtime) = the pages offer keep-and-unbind only.
+        "can_close_unbind": can_close_unbind(vens),
+        # an unbind sent with clear_book empties that venue's book (Wei 2026-11-06); absent or
+        # false = it is kept either way, and the pages do not say the positions count as manual
+        "unbind_clears_book": unbind_clears_book(),
+        # amounts takes if_idle (refused RECONCILER_ALIVE with a reconciler alive, nothing written);
+        # absent = an older runtime, the desktop does not auto-save after connecting
+        "amounts_if_idle": True,
+        # bound venues this machine can't close (群益 under a non-Administrator identity):
+        # close_then_unbind keeps their positions and unbinds them with the rest
+        "close_unbind_manual": manual_close_venues(vens),
+        # the last close-all's result as flatten.py wrote it: done_at null = still running;
+        # unclosed [{key, venue, why, msg}] / unconfirmed [key] = what stopped the unbind
+        "last_flatten": _small_json(os.path.join(WORKSPACE_STATE, "last_flatten.json")),
+        # a close_then_unbind waiting ({held: false}) or stopped ({held: true, why}); None = none
+        "unbind_after_close": unbind_after_close_view(),
+        # TAIFEX regular session on the machine's corrected clock (lib/tw_clock; holidays not
+        # known): {open, next_open (epoch s)}. None = this workspace has no tw_clock
+        "txf_session": txf_session(),
+        # close-all while 台指期 is shut: true = sent, a refusal is a failure (nothing scheduled);
+        # false = an older lib defers it to the first round after the open (deferred_close)
+        "txf_close_refuses": txf_close_refuses(),
         # self_ledger: whether this machine diffs against the bot's own book —
         # the web's stop dialog phrases what 「關閉 bot 部位」actually closes
         # from this (bot's book only vs the whole account), the desktop's
@@ -1332,18 +2972,40 @@ def build_report():
         "self_ledger": own_positions_only(cfg, hb, last),
         # can_trade_portfolio: a Type C strategy may be funded (the pages unlock it)
         "can_trade_portfolio": can_trade_portfolio(),
+        # can_paper_twstock: a TW stock strategy may be funded on paper (the
+        # pages lift their TWD lock). Absent = old runtime: keep the lock.
+        "can_paper_twstock": can_paper_twstock(),
+        # can_switch_contract: the 標的 cell may switch a 台指期 strategy between
+        # TXF / MXF / TMF (config["contracts"]). Absent = old runtime: the page
+        # must not offer it, and the api refuses `contracts` without it.
+        "can_switch_contract": can_switch_contract(hb, last),
         # can_wait_start: whether the workspace's reconcile path understands
         # state/signal_gate.json (the 「啟動,等新訊號才進場」 option) — keyed
         # on the actual artifact like can_flatten, so the web never offers a
         # start mode the machine would silently ignore (an old workspace
         # ignoring the gate degrades resume_wait to a full catch-up resume).
         "can_wait_start": _workspace_has_signal_gate(),
+        # can_wait_reduce: the workspace's gate releases a reduce while waiting (lib/portfolio
+        # WAIT_REDUCE_MIN_SHRINK, the same lib that writes wait_reduce / wait_position / wait_amount
+        # into the snapshot): the start dialog's 等新訊號 line says 「只減不加」 only then
+        "can_wait_reduce": _workspace_can_wait_reduce(),
+        # strategies whose code changed after their last successful backtest (the save refuses to
+        # fund them, STALE_BACKTEST): the picker marks them before the save. Absent = old runtime
+        "stale_backtest": stale_backtests(),
+        # the runtime re-backtests an unfunded stale strategy by itself (command_listener._auto_bt_*):
+        # the picker reads auto_backtest for why a row cannot be ticked yet. Absent = old runtime
+        "can_auto_backtest": True,
+        "auto_backtest": auto_backtests(stale_backtests()),   # cached: two stats per strategy
         # downtime pause (lib/downtime.py): a stop that crossed a bar close
         # froze every live strategy; the exit is the whole-machine start
         # (resume / resume_wait), which ends every pause. `downtime_pause` is
         # the per-strategy detail of what is frozen; no page renders a
         # per-strategy confirmation card any more.
         "can_downtime_pause": _workspace_has_downtime_pause(),
+        # this runtime takes the `workspace_update` command (runtime/ws_update.py): the
+        # desktop's 更新雲端主機 sends it instead of opening a local agent turn; absent =
+        # older runtime, the app falls back to the turn (spec cloud-workspace-update-command-0160 §2.9)
+        "can_ws_update": True,
         "downtime_pause": downtime_pause_view(cfg, last),
         # 策略管理 subtab: member figures, allocators, the last proposal and
         # the walk-forward job/result (see manager_view). can_manage keys the
@@ -1359,6 +3021,10 @@ def build_report():
         "events": events.unsent(),
         "reported_at": int(time.time()),
     }
+    # which sender: timer / web_bridge / telegram_bridge. The bridges are long-lived and
+    # all write the same api key, so fleet_versions splits runtime_version by this.
+    if reporter is not None:
+        report["reporter"] = reporter
     # False = amounts were never saved AND the reconcile that runs next is the
     # read-only one (places nothing, closes included, until a save). None = the
     # key is left out: see portfolio_configured() — an absent key is the pages'
@@ -1373,6 +3039,14 @@ def build_report():
     cap = _read_json(os.path.join(WORKSPACE_STATE, "capital_connect.json"))
     if isinstance(cap, dict):
         report["capital_connect"] = cap
+    # 群益 on the desktop app (runtime/capital_local.py): the app's connect modal reads this one
+    capl = _read_json(os.path.join(WORKSPACE_STATE, "capital_local_connect.json"))
+    if isinstance(capl, dict):
+        report["capital_local_connect"] = capl
+    # 達錢 TOUCHANCE on the Windows desktop app (runtime/touchance_local.py): the data page reads this one
+    tcc = _read_json(os.path.join(WORKSPACE_STATE, "touchance_connect.json"))
+    if isinstance(tcc, dict):
+        report["touchance_connect"] = tcc
     pres = _read_json(os.path.join(WORKSPACE_STATE, "president_connect.json"))
     if isinstance(pres, dict):
         # a failed 統一 login stopped logins (lib/president_vault STOP): {kind, at} — the
@@ -1381,6 +3055,46 @@ def build_report():
         if isinstance(stop, dict):
             pres = dict(pres, login_stop={"kind": str(stop.get("kind") or "UNKNOWN"), "at": stop.get("at")})
         report["president_connect"] = pres
+    # 永豐期貨 connect progress (runtime/sinopac_connect.py: cloud steps and the desktop's
+    # sinopac_local), plus a worker login STOP as {reason, at}: the page's 〔重新登入〕 and its reason line
+    spc = _read_json(os.path.join(WORKSPACE_STATE, "sinopac_connect.json"))
+    if isinstance(spc, dict):
+        stop = _read_json(os.path.join(WORKSPACE_STATE, "sinopac_login_stopped.json"))
+        if isinstance(stop, dict):
+            spc = dict(spc, login_stop={"reason": str(stop.get("reason") or "UNKNOWN"), "at": stop.get("at")})
+        # the worker retrying a login that got no answer (lib/sinopac_worker RETRY_PATH, an open streak):
+        # the page's p-retry {time}; absent when it is not retrying
+        rt = _read_json(os.path.join(WORKSPACE_STATE, "sinopac_login_retry.json"))
+        if isinstance(rt, dict) and rt.get("since") and not isinstance(stop, dict):
+            spc = dict(spc, login_retry={"retry_at": rt.get("retry_at"), "since": rt.get("since"),
+                                         "failures": rt.get("failures")})
+        report["sinopac_connect"] = spc
+    caps = runtime_caps()
+    if caps:
+        report["caps"] = caps
+    accts = trade_accounts(vens, report["halt"].get("freeze", True), cfg)
+    if accts is not None:
+        report["trade_accounts"] = accts
+        report["orders"] = _stamp_accounts(report["orders"])
+        report["order_errors"] = _stamp_accounts(report["order_errors"])
+        # top-level `reconciler` = the original account's reconciler; with none left, the first listed
+        # account's (spec §8). Each account's own is trade_accounts[].alive / heartbeat_at
+        if not any(e["bound"] and not _SCOPED_ACCOUNT_RE.match(e["id"]) for e in accts) and accts:
+            first = next((e for e in accts if e["bound"]), accts[0])
+            report["reconciler"] = dict(report["reconciler"], heartbeat_at=first["heartbeat_at"],
+                                        alive=first["alive"] and report["reconciler"]["stopped"] is None)
+    fnd = funded(cfg)
+    if fnd is not None:
+        report["funded"] = fnd
+    # which feed the last 台指期 live tick read its bars from (lib/data._with_broker_tail: 達錢, the bound
+    # 統一 / 群益, or Blave) — the trade page's one-line 「行情:…」
+    src = _read_json(os.path.join(WORKSPACE_STATE, "twfutures_live_source.json"))
+    if isinstance(src, dict):
+        report["twfutures_live_source"] = src
+    # 這版 runtime 認得 team_mode:api 只對報 true 的主機開團隊主機(deploy_lock.machine_capable),單人主機也帶
+    report["team_capable"] = True
+    # 團隊主機:team_host、deploy_lock(持有者與放開時間)、team_config_version(存檔版本);單人主機不帶
+    report.update(team_host.report_fields(WORKSPACE_STATE))
     return report
 
 
@@ -1414,6 +3128,23 @@ def workspace_update():
     return doc
 
 
+TXF_FAMILY = ("TXF", "MXF", "TMF")
+
+
+def execution_contract(name, symbol, cfg, mirror=None):
+    """lib/portfolio.execution_symbol, read off the files (this runtime never
+    imports the workspace lib): the contracts override of a TXF-family strategy,
+    the UI mirror's copy first when it carries the key."""
+    s = symbol or ""
+    root = s[:-2] if s.endswith("R1") and len(s) > 2 else s
+    if root not in TXF_FAMILY:
+        return symbol
+    src = mirror if isinstance(mirror, dict) and "contracts" in mirror else cfg
+    contracts = (src or {}).get("contracts") if isinstance(src, dict) else None
+    want = contracts.get(name) if isinstance(contracts, dict) else None
+    return want if want in TXF_FAMILY else symbol
+
+
 def downtime_pause_view(cfg, last):
     """state/downtime_pause.json joined per strategy with:
     what the strategy wants now, what the account holds, and where the current
@@ -1440,7 +3171,10 @@ def downtime_pause_view(cfg, last):
         state = state if isinstance(state, dict) else {}
         symbol = state.get("symbol")
         key = symbol.replace("-", "").upper() if isinstance(symbol, str) and symbol else None
-        if key and _strategy_market(name) == "spot":
+        key = execution_contract(name, key, cfg, mirror)
+        paper = ((cfg or {}).get("exchanges") or {}).get(name) == "paper" if isinstance(cfg, dict) else False
+        # a TW stock on paper is held as cash shares whatever MARKET says (lib/portfolio._paper_tw_market)
+        if key and (_strategy_market(name) == "spot" or (paper and _TW_STOCK_RE.match(key))):
             key += "@spot"
         try:
             position = float(state.get("position", 0))
@@ -1507,6 +3241,89 @@ def _workspace_has_signal_gate():
             return b"signal_gate" in f.read()
     except OSError:
         return False
+
+
+def _workspace_can_wait_reduce():
+    # bytes, for the reason given in _workspace_has_signal_gate
+    try:
+        with open(os.path.join(WORKSPACE, "lib", "portfolio.py"), "rb") as f:
+            return b"WAIT_REDUCE_MIN_SHRINK" in f.read()
+    except OSError:
+        return False
+
+
+_STALE_CACHE = {}
+AUTO_BT_FILE = "auto_bt.json"   # = command_listener.AUTO_BT_FILE
+AUTO_BT_STATUSES = ("queued", "waiting", "running", "failed")
+AUTO_BT_ERRS = ("LOOKAHEAD", "END_PINNED", "SETTLEMENT_MASK", "REFUSED", "NO_TRADES", "DATA_STOP",
+                "TIMEOUT", "EXIT", "MINT_FAILED", "DATA", "NO_DATA")   # = command_listener.AUTO_BT_ERRS
+AUTO_BT_WHY = ("signed_out", "no_card", "no_balance", "no_plan", "plan_failed", "unknown", "relogin")   # = command_listener._DATA_ACCESS_VALUES
+
+
+def auto_backtests(stale):
+    """{name: {status, at, err?, why?, est_s?}} for the `stale` names whose automatic re-backtest
+    record (strategies/<name>/auto_bt.json, command_listener) is about the file as it is now (its
+    raw hash): an edit since makes the record moot until the watcher writes a new one. `err` only
+    when failed, from AUTO_BT_ERRS (else EXIT); `why` only with NO_DATA; `est_s` = the strategy's
+    last measured run (.perf_cost.json) while it waits or runs. Gone on success."""
+    import strategy_reporter as sr
+    import refresh_capacity
+    out = {}
+    for name in stale:
+        sdir = os.path.join(WORKSPACE, "strategies", name)
+        try:
+            doc = atomic_file.load_json(os.path.join(sdir, AUTO_BT_FILE), encoding="utf-8")
+            with open(os.path.join(sdir, "strategy.py"), "rb") as f:
+                h = sr.raw_code_hash(f.read())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict) or doc.get("hash") != h:
+            continue
+        status, at = doc.get("status"), doc.get("at")
+        if status not in AUTO_BT_STATUSES or isinstance(at, bool) or not isinstance(at, int):
+            continue
+        row = {"status": status, "at": at}
+        if status == "failed":
+            row["err"] = doc.get("err") if doc.get("err") in AUTO_BT_ERRS else "EXIT"
+            if row["err"] == "NO_DATA" and doc.get("why") in AUTO_BT_WHY:
+                row["why"] = doc["why"]
+        else:
+            est = refresh_capacity.last_seconds(sdir)
+            if est:
+                row["est_s"] = max(1, int(round(est)))
+        out[name] = row
+    return out
+
+
+def stale_backtests():
+    """Sorted names whose strategy.py is not the code of a stored version (strategy_reporter
+    .backtest_stale, the save's own comparison). Cached per strategy on its file's and its index's
+    mtime and size and on whether the workspace lib renames (the stored code is then compared
+    name-blind), so an unchanged workspace costs two stats per strategy."""
+    import strategy_reporter as sr
+    root = os.path.join(WORKSPACE, "strategies")
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return []
+    out, seen, renames = [], set(), sr.lib_renames()
+    for name in names:
+        code = os.path.join(root, name, "strategy.py")
+        idx = os.path.join(root, name, "versions", "index.json")
+        try:
+            c, i = os.stat(code), os.stat(idx)
+        except OSError:
+            continue
+        stamp = (c.st_mtime_ns, c.st_size, i.st_mtime_ns, i.st_size, renames)
+        seen.add(name)
+        hit = _STALE_CACHE.get(name)
+        if not hit or hit[0] != stamp:
+            hit = _STALE_CACHE[name] = (stamp, sr.backtest_stale(name))
+        if hit[1]:
+            out.append(name)
+    for gone in set(_STALE_CACHE) - seen:
+        del _STALE_CACHE[gone]
+    return out
 
 
 def _declared_builtins():
@@ -1658,7 +3475,7 @@ def main():
     if not PROXY_TOKEN:
         print("[portfolio_reporter] BLAVE_PROXY_TOKEN not set; exiting", file=sys.stderr)
         sys.exit(1)
-    payload = build_report()
+    payload = build_report(reporter="timer")
     heal_rec = kline_cache_heal.read_record()
     if heal_rec:
         payload["kline2_heal"] = heal_rec

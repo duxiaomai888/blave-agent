@@ -73,7 +73,7 @@ class _FakeOrder:
 sys.modules["lib.order_binance"] = _FakeOrder()
 venue_wiring.read_env = lambda path=".env": {"BINANCE_API_KEY": "k"}
 venue_wiring.detect_venue = lambda env: "binance"
-portfolio._record_order_error = lambda s, x, e: None
+portfolio._record_order_error = lambda s, x, e, extra=None, repeat=False: None
 
 sigma_calls = []
 sigma_value = [None]
@@ -226,6 +226,7 @@ def fake_retry_get(url, max_retries=6, **kw):
     raise requests.HTTPError("503", response=resp)
 
 
+real_retry_get = data._retry_get
 data._retry_get = fake_retry_get
 try:
     data.fetch_kline(SYM, "1d", "2026-08-01", "2026-09-01", {"api-key": "k"}, max_retries=2)
@@ -234,6 +235,7 @@ except RuntimeError:
     raised = True
 check(raised and retries and set(retries) == {2},
       f"...and fetch_kline hands it down to _retry_get unchanged ({retries})")
+data._retry_get = real_retry_get  # the paper rounds below price through the same module
 reset_sigma(RuntimeError("no bars"))
 legs, gate, err, _ = run(TARGET, TARGET * 1.04)
 run(TARGET, TARGET * 1.04)
@@ -292,6 +294,9 @@ check(refused, "the crypto auto-wire refuses to size a shares row")
 print("== (f) paper venue books a futures_contracts row in whole lots")
 import time  # noqa: E402
 from lib import order_paper, paper_data  # noqa: E402
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+import paper_market  # noqa: E402
+paper_market.install()
 os.makedirs("strategies/txf_hold", exist_ok=True)
 os.makedirs("state", exist_ok=True)
 open("strategies/txf_hold/strategy.py", "w").write('''MODE = "live"
@@ -319,7 +324,7 @@ venue_wiring.detect_venue = lambda env: "paper"
 TXF_SPEC = {"type": "futures_contracts", "contract_value": 200, "currency": "TWD", "lot_size": 1,
             "margin": 701000}
 order_errors = []
-portfolio._record_order_error = lambda s, x, e: order_errors.append(str(e))
+portfolio._record_order_error = lambda s, x, e, extra=None, repeat=False: order_errors.append(str(e))
 
 
 def set_mark(px):
@@ -350,6 +355,9 @@ def paper_round(target_lots, spec=TXF_SPEC):
     return legs, pos, [(f["side"], f["qty"], f["price"]) for f in snap["fills"][before:]]
 
 
+TWD_PER_USD = 32.0  # TXF money is TWD; the paper account is USD (lib/paper_data.usd_rate)
+os.makedirs("state", exist_ok=True)
+json.dump({"rates": {"TWD": TWD_PER_USD}, "ts": int(time.time())}, open("state/paper_fx.json", "w"))
 set_mark(20000)
 legs, pos, fills = paper_round(2)
 check(legs == [(2.0, False)] and fills == [("buy", 2.0, 20000.0)]
@@ -377,10 +385,10 @@ legs, pos, fills = paper_round(0)
 check(legs == [(1.0, True)] and fills == [("buy", 1.0, 22000.0)] and pos is None,
       "target 0: the whole short is bought back, position gone")
 cash = order_paper.snapshot(PAPER_ENV)["cash"]
-# 2 lots bought at 20000, 3 sold at 22000 (2 × 2000 × 200 = 800,000 realized), rest flat
-# 800,000 realized less taker fees (0.05% of lots × price × 200 on each leg ≈ 13k)
-check(780000 < cash - cash_after_entry < 800000,
-      f"PnL is lots × contract_value × Δprice: cash {cash_after_entry:.0f} → {cash:.0f}")
+# 2 lots bought at 20000, 3 sold at 22000 (2 × 2000 × 200 = 800,000 TWD realized), rest flat
+# 800,000 TWD less taker fees (0.05% of lots × price × 200 on each leg ≈ 13k), booked ÷ 32 in USD
+check(780000 / TWD_PER_USD < cash - cash_after_entry < 800000 / TWD_PER_USD,
+      f"PnL is lots × contract_value × Δprice ÷ USDTWD: cash {cash_after_entry:.0f} → {cash:.0f}")
 legs, pos, fills = paper_round(2, spec={"type": "futures_contracts"})
 check(legs == [(2.0, False)] and fills == [] and pos is None and order_errors
       and "contract_value" in order_errors[0],
@@ -418,17 +426,17 @@ def refused(*a, **k):
         return str(e)
 
 
+# margin is TWD per lot, equity USD: 701,000 TWD ÷ 32 = 21,906.25 USD a TX lot
+lev = refused(POOR, "TXF", "long", 5, 200, margin=701000)
+check(lev and "contract margin 109531 exceeds paper equity" in lev,
+      f"1×: five TX lots (5 × 701,000 TWD = 109,531 USD) on 100,000 USD equity are refused ({lev})")
+check(order_paper.place_contract_market_order(POOR, "TXF", "long", 4, 200, margin=701000)["executed_qty"] == 4.0
+      and order_paper.snapshot(POOR)["positions"][0]["margin"] == 701000.0,
+      "…4 lots (87,625 USD ≤ 100,000) open, and the position carries its per-lot margin in TWD")
 lev = refused(POOR, "TXF", "long", 1, 200, margin=701000)
-check(lev and "contract margin 701000 exceeds paper equity" in lev,
-      f"1×: one TX lot (701,000 margin) on 100,000 equity is refused on margin ({lev})")
-# TMF-sized margin on the priced symbol: 2 × 35,050 fits, a third lot does not
-check(order_paper.place_contract_market_order(POOR, "TXF", "long", 2, 200, margin=35050)["executed_qty"] == 2.0
-      and order_paper.snapshot(POOR)["positions"][0]["margin"] == 35050.0,
-      "…2 lots at 35,050 margin (70,100 ≤ 100,000) open, and the position carries its margin")
-lev = refused(POOR, "TXF", "long", 1, 200, margin=35050)
-check(lev and "contract margin 105150 exceeds paper equity" in lev,
-      f"…a third lot (105,150 > 100,000) is refused — 1×, not 10× ({lev})")
-order_paper.place_contract_market_order(POOR, "TXF", "long", 2, 200, reduce_only=True)
+check(lev and "contract margin 109531 exceeds paper equity" in lev,
+      f"…a fifth lot is refused — 1×, not 10× ({lev})")
+order_paper.place_contract_market_order(POOR, "TXF", "long", 4, 200, reduce_only=True)
 venue_wiring.read_env = lambda path=".env": dict(PAPER_ENV)
 order_paper.reset_account(PAPER_ENV, cash=5000000)  # POOR's newer bind stamp would otherwise keep its ledger
 # default cash: 100,000 for a ledger created from now on; an existing ledger keeps its own
@@ -458,8 +466,9 @@ rows = account_reader._norm_positions([
     {"symbol": "TXF", "side": "long", "size": 2.0, "mark_price": 22000.0, "unit": "contracts",
      "contract_value": 200.0},
     {"symbol": "BTCUSDT", "side": "long", "size": 0.5, "mark_price": 80000.0}])
-check(rows["TXF"] == {"side": "long", "size": 2.0, "unit": "contracts", "contract_value": 200.0}
-      and rows["BTCUSDT"] == {"side": "long", "size": 40000.0},
+check(rows["TXF"] == {"side": "long", "size": 2.0, "unit": "contracts", "contract_value": 200.0,
+                      "mark_price": 22000.0}
+      and rows["BTCUSDT"] == {"side": "long", "size": 40000.0, "mark_price": 80000.0},
       f"account_reader: a contracts row stays 2 lots, a notional row is still size × mark ({rows})")
 # B1: with the book on, a removed contract strategy still closes in lots
 json.dump({"self_ledger": True}, open("manager/portfolio_config.json", "w"))
@@ -479,7 +488,7 @@ os.remove("manager/ledger_seed.json")
 json.dump({"self_ledger": False}, open("manager/portfolio_config.json", "w"))
 venue_wiring.detect_venue = lambda env: "binance"
 venue_wiring.read_env = lambda path=".env": {"BINANCE_API_KEY": "k"}
-portfolio._record_order_error = lambda s, x, e: None
+portfolio._record_order_error = lambda s, x, e, extra=None, repeat=False: None
 
 # ── (B2) the book has no band: a same-side signal change trades ───────────
 print("== (B2) self_ledger on: a +3% same-side signal change is an order")

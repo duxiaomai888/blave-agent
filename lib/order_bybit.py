@@ -18,8 +18,10 @@ Bybit facts, all measured live on a UTA account 2026-09-09:
 - post-only that would cross is ACCEPTED then auto-cancelled with
   rejectReason EC_PostOnlyWillTakeLiquidity (OKX-style, not an error code).
 - orderLinkId dedup is PERMANENT, not just the unfilled window: resending a
-  FILLED id returns retCode 110072. Unlike Binance/OKX, a blind resubmit cannot
-  double the position.
+  FILLED id returns retCode 110072. The official docs only say the id "should be
+  unique", so a linear market order POST that may have reached Bybit is still
+  never sent again: it raises OrderNotConfirmed, which lib/unconfirmed parks and
+  resolve_unknown_order looks up by orderLinkId.
 - Hedge mode HARD-REJECTS an order with no positionIdx (retCode 10001).
 - Spot lives inside the UNIFIED wallet (no separate spot account), spot buy fees
   are charged in the BASE coin, and both spot sides gate on minOrderAmt (value).
@@ -41,6 +43,11 @@ except ImportError:  # half-updated workspace (lib/reject_token.py not landed): 
                        **{k: k.lower() for k in ("INSUFFICIENT_MARGIN", "BELOW_MIN_SIZE", "SYMBOL_UNAVAILABLE",
                                                  "KEY_PERMISSION", "REDUCE_ONLY_REJECTED", "PAPER_MARGIN")})
 
+try:
+    from lib import stock_perps
+except ImportError:  # half-updated workspace: plain symbols, as before
+    stock_perps = None
+
 guard.mark_money_process()  # Stop in the chat never kills this process (lib/guard)
 
 LIVE_HOST = "https://api.bybit.com"
@@ -51,6 +58,9 @@ DEMO_HOST = "https://api-demo.bybit.com"
 RECV_WINDOW = "5000"  # Bybit's documented default; a late request retries once (_sync_time)
 BROKER_REFERER = "Ue001036"  # broker attribution — MANDATORY on every request
 TIMESTAMP_ERROR = 10002  # timestamp outside [server − recv_window, server + 1000)
+# A linear market order POST answered with one of these may have executed (Bybit v5 error
+# codes: 10000 "Server Timeout", 10016 "Server error" / "Service is restarting")
+SEND_UNKNOWN_CODES = {10000, 10016}
 _time_offset = {"ms": 0}  # Bybit's clock − ours, set by _sync_time
 
 _RULES_CACHE = {}
@@ -103,6 +113,10 @@ class BybitError(Exception):
 
     def __init__(self, *args, code=None, http_status=None, kind=None):
         kind = kind or reject_token.from_code(code, _REJECT_CODES, reject_token.credential_codes("bybit"))
+        if kind == _STOCK_AGREEMENT and args:
+            # POST /v5/user/agreement (categoryV2 1) needs a transfer/withdraw-permission key and a
+            # main account — Blave keys are trade-only, so no signing on the user's behalf here.
+            args = (f"要先簽 Bybit 股票永續協議：請用主帳戶在 Bybit 網頁或 App 開這檔合約交易頁簽署（子帳戶不能簽），簽完下一輪自動再下（{args[0]}）",) + args[1:]
         super().__init__(*((reject_token.tag(kind, args[0]),) + args[1:] if args and kind else args))
         self.code = code
         self.http_status = http_status
@@ -111,14 +125,39 @@ class BybitError(Exception):
 # lib/reject_token kinds, from Bybit's v5 error page: 110004 / 110045 wallet balance and 110007 /
 # 110012 available balance insufficient; 110017 "orderQty will be truncated to zero" (a reduce-only
 # order larger than what is left). Rejected keys: account_bybit._CREDENTIAL.
-_REJECT_CODES = {"110004": reject_token.INSUFFICIENT_MARGIN, "110007": reject_token.INSUFFICIENT_MARGIN,
+# 110126 "You must sign the required agreement before trading this contract": measured on the demo
+# account 2026-10-19/20 placing AMZNUSDT (a stock perp). Only the user signs it (in the app).
+_STOCK_AGREEMENT = getattr(reject_token, "STOCK_AGREEMENT", "stock_agreement")
+_REJECT_CODES = {"110126": _STOCK_AGREEMENT,
+                 "110004": reject_token.INSUFFICIENT_MARGIN, "110007": reject_token.INSUFFICIENT_MARGIN,
                  "110012": reject_token.INSUFFICIENT_MARGIN, "110045": reject_token.INSUFFICIENT_MARGIN,
                  "110017": reject_token.REDUCE_ONLY_REJECTED}
 
 
-class OrderNotConfirmed(Exception):
-    """Placed but not terminal within the timeout — it may still fill.
-    Re-query; NEVER blindly resubmit."""
+try:
+    from lib.unconfirmed import OrderOutcomeUnknown as _OutcomeUnknown
+except ImportError:  # half-updated workspace: not parkable, reported as an order failure
+    class _OutcomeUnknown(Exception):
+        def __init__(self, msg, venue=None, venue_symbol=None, order_id=None, client_order_id=None):
+            super().__init__(msg)
+            self.venue, self.venue_symbol, self.order_id = venue, venue_symbol, order_id
+            self.client_order_id = client_order_id
+
+        def parkable(self):
+            return False
+
+
+class OrderNotConfirmed(_OutcomeUnknown):
+    """An order Bybit took, or may have taken, whose outcome is not known: no usable
+    answer to the POST, or no terminal state read before the confirm timeout. It may
+    have filled — query it, never resubmit. A linear market order carries venue /
+    venue_symbol (canonical) / order_id or orderLinkId so lib/portfolio can park it;
+    a spot order carries no venue (not parkable: a spot market order HALTs)."""
+
+
+class _SendUnknown(Exception):
+    """A linear market order POST whose outcome is unknown; _request turns it into
+    OrderNotConfirmed carrying the orderLinkId."""
 
 
 class ProtectionFailed(Exception):
@@ -174,19 +213,43 @@ def _request(env, method, path, params=None, body=None, retries=3):
     fields = {k: (body or {})[k] for k in _AUDIT_KEYS if k in (body or {})}
     fields["intent"] = intent
     guard.check_restart_stop(intent, fields)
-    guard.check_account_hold("bybit", intent, fields)
+    guard.check_account("bybit", env, intent, fields)
     fields["demo"] = _demo(env)
     if intent == "entry" and guard.entry_blocked():
         guard.audit("order_denied_halt", **fields)
         raise guard.Halted(
             f"state/HALT is set ({guard.halt_info()}) — entry order for "
             f"{fields.get('symbol')} refused before reaching the exchange. "
-            f"Closes, SL/TP and cancels still work. Only the user may clear "
-            f"the halt (guard.clear_halt)."
+            f"Trading is paused: only cancels go out (closes on the user's explicit "
+            f"close only). Only the user resumes trading "
+            f"(啟動下單 on the 自動下單 page); never clear the halt for them. "
+            f"The one exception is the user's own program: python3 -m lib.halt_release (AGENTS.md › Kill Switch)."
         )
     guard.audit("order_attempt", **fields)
+    b = body or {}
+    # linear market orders only: limit and spot POSTs keep the resend-with-orderLinkId transport
+    placing = (path == "/v5/order/create" and b.get("category") == "linear"
+               and b.get("orderType") == "Market")
     try:
-        data = _send(env, method, path, params, body, retries)
+        data = _send(env, method, path, params, body, retries, no_resend=placing)
+    except _SendUnknown as e:
+        cid = b.get("orderLinkId")
+        guard.audit("order_unknown", error=str(e), client_order_id=cid, **fields)
+        # one read-only look by orderLinkId: an order that landed goes on to the confirm poll
+        # instead of a park; one not visible yet is parked — never sent again either way
+        try:
+            row = _find_order_row(env, "linear", {"orderLinkId": cid}, b.get("symbol")) if cid else None
+        except Exception:
+            row = None
+        if row and row.get("orderId"):
+            guard.audit("order_ok", order_id=str(row["orderId"]), found_by="orderLinkId", **fields)
+            return {"orderId": row["orderId"], "orderLinkId": cid}
+        err = OrderNotConfirmed(
+            f"bybit order {cid} sent, no answer ({e}) — it may have filled; check the position, "
+            f"do not resubmit", venue="bybit", venue_symbol=b.get("symbol"),
+            client_order_id=cid)
+        err.audited = True
+        raise err from e
     except Exception as e:
         guard.audit("order_error", error=str(e), **fields)
         raise
@@ -194,7 +257,26 @@ def _request(env, method, path, params=None, body=None, retries=3):
     return data
 
 
-def _send(env, method, path, params=None, body=None, retries=3):
+def _never_sent(e):
+    """A requests ConnectionError raised before any byte went out: the socket could not be
+    opened (refused, unreachable, DNS — urllib3 NewConnectionError / NameResolutionError,
+    wrapped in MaxRetryError). A TLS handshake timeout surfaces as ReadTimeout and cannot be
+    told apart from a lost answer, so it stays unknown."""
+    try:
+        from urllib3.exceptions import NewConnectionError
+    except ImportError:
+        return False
+    inner = e.args[0] if e.args else None
+    return isinstance(getattr(inner, "reason", None), NewConnectionError) \
+        or isinstance(inner, NewConnectionError)
+
+
+def _send(env, method, path, params=None, body=None, retries=3, no_resend=False):
+    """no_resend (linear market order POSTs): once the request may have reached Bybit it is
+    never sent again — a dropped connection, a read timeout, a body cut mid-transfer, a 5xx,
+    a 2xx that is not JSON or a SEND_UNKNOWN_CODES answer raises _SendUnknown. Only a connect
+    timeout or a socket that never opened (refused, DNS), 10002 (refused at authentication,
+    re-signed) and 10006 (rate limited) go out again — none of them can have executed."""
     api_key, secret = _creds(env)
     import hashlib
     import hmac
@@ -224,11 +306,17 @@ def _send(env, method, path, params=None, body=None, retries=3):
         try:
             r = requests.request(method.upper(), url, headers=headers,
                                  data=data, timeout=15)
+        except (requests.exceptions.InvalidURL, requests.exceptions.MissingSchema,
+                requests.exceptions.InvalidSchema, requests.exceptions.InvalidHeader):
+            raise  # refused before anything was sent
         except requests.exceptions.ConnectionError as e:
-            # A POST whose response died may still have landed. Bybit's
-            # orderLinkId dedup is permanent (110072 even after fill), so a
-            # retry here CANNOT double the position — unlike Gate.io, POSTs
-            # carrying an orderLinkId are safe to retry.
+            if no_resend and not isinstance(e, requests.exceptions.ConnectTimeout) \
+                    and not _never_sent(e):
+                raise _SendUnknown(f"{type(e).__name__}: {str(e)[:120]}") from e
+            # A limit / spot POST whose response died may still have landed.
+            # Bybit's orderLinkId dedup is permanent (110072 even after fill,
+            # measured), so a resend carrying the same orderLinkId is answered
+            # 110072 and resolved below rather than placed twice.
             if method.upper() == "POST" and not (body or {}).get("orderLinkId"):
                 raise
             last_err = e
@@ -236,11 +324,26 @@ def _send(env, method, path, params=None, body=None, retries=3):
                 raise
             time.sleep(1 + attempt)
             continue
+        except requests.exceptions.RequestException as e:
+            # ReadTimeout / ChunkedEncodingError / ContentDecodingError are not
+            # ConnectionError subclasses
+            if no_resend:
+                raise _SendUnknown(f"{type(e).__name__}: {str(e)[:120]}") from e
+            raise
+        if no_resend and r.status_code >= 500:
+            raise _SendUnknown(f"HTTP {r.status_code}: {r.text[:120]}")
         r.raise_for_status()
-        payload_json = r.json()
+        try:
+            payload_json = r.json()
+        except ValueError:
+            if no_resend:
+                raise _SendUnknown(f"HTTP {r.status_code} non-JSON ({r.text[:80]})")
+            raise
         code = payload_json.get("retCode")
         if code == 0:
             return payload_json.get("result") or {}
+        if no_resend and code in SEND_UNKNOWN_CODES:
+            raise _SendUnknown(f"retCode={code}: {payload_json.get('retMsg')}")
         link_id = (body or {}).get("orderLinkId")
         if code == 110072 and attempt > 0 and link_id:
             # We only got here by retrying a POST whose connection died. A
@@ -248,9 +351,12 @@ def _send(env, method, path, params=None, body=None, retries=3):
             # landed — raising would report a failure for an order that exists
             # (and may already have filled). Resolve it back to its orderId.
             found = _lookup_by_link_id(env, (body or {}).get("category", "linear"),
-                                       link_id)
+                                       link_id, (body or {}).get("symbol"))
             if found:
                 return found
+            if no_resend:
+                # an order with this id exists and could not be read back: unknown, not 拒單
+                raise _SendUnknown("retCode=110072 after a resend, lookup by orderLinkId failed")
         msg = str(payload_json.get("retMsg") or "")
         # 10004's message echoes the signed origin_string, which CONTAINS THE
         # API KEY — it reaches logs and the web connect-failure page.
@@ -273,13 +379,14 @@ def _send(env, method, path, params=None, body=None, retries=3):
     raise last_err
 
 
-def _lookup_by_link_id(env, category, link_id):
+def _lookup_by_link_id(env, category, link_id, symbol=None):
     """Resolve an orderLinkId back to its order row (open first, then history).
     Used only to recover from a retried POST that turned out to have landed."""
     for path in ("/v5/order/realtime", "/v5/order/history"):
         try:
             rows = _send(env, "GET", path,
-                         {"category": category, "orderLinkId": link_id},
+                         {"category": category, **({"symbol": symbol} if symbol else {}),
+                          "orderLinkId": link_id},
                          retries=1).get("list") or []
         except Exception:
             continue
@@ -294,8 +401,12 @@ def _public(env, path, params):
     r.raise_for_status()
     body = r.json()
     if body.get("retCode") != 0:
+        # 10001 is every parameter error; only its "symbol invalid" reply (measured 2026-11-21 on
+        # the public linear tickers, AMZN / an unlisted name) means the venue has no such symbol
+        unknown = str(body.get("retCode")) == "10001" and "symbol invalid" in str(body.get("retMsg") or "")
         raise BybitError(f"bybit {path} retCode={body.get('retCode')}: {body.get('retMsg')}",
-                         code=body.get("retCode"), http_status=r.status_code)
+                         code=body.get("retCode"), http_status=r.status_code,
+                         kind=reject_token.SYMBOL_UNAVAILABLE if unknown else None)
     return body.get("result") or {}
 
 
@@ -327,10 +438,32 @@ def _floor_to(value, step):
 # Reconciler's four fixed names
 # --------------------------------------------------------------------------
 
+def _linear_rows(env):
+    from lib import account_bybit  # one fetch and one cache for both libs (retCode-checked)
+    return account_bybit.linear_rows(env)
+
+
+def _linear(env, symbol):
+    """The Bybit name for a canonical symbol: itself, except a Binance US stock perp whose
+    bare name a coin owns here (AMDUSDT → AMDSTOCKUSDT; lib/stock_perps)."""
+    if stock_perps is None or stock_perps.binance_class(symbol) != stock_perps.STOCK:
+        return symbol
+    return stock_perps.venue_name("bybit", symbol, _linear_rows(env)) or symbol
+
+
+def _canonical_symbol(env, venue_sym):
+    """Bybit's linear name → the strategy's (AMDSTOCKUSDT → AMDUSDT). A Binance coin name
+    is taken as is without reading Bybit's list."""
+    if stock_perps is None or not venue_sym or stock_perps.binance_class(venue_sym) == "COIN":
+        return venue_sym
+    return stock_perps.canonical("bybit", venue_sym, _linear_rows(env))
+
+
 def get_contract_rules(env: dict, symbol: str) -> dict:
     """Linear-perp rules for a CANONICAL symbol. Bybit symbols are already
     canonical ('BTCUSDT'), so there is no conversion. contract_value is 1:
     Bybit linear qty IS base units, never a contract count."""
+    symbol = _linear(env, symbol)
     key = ("linear", symbol)
     if key not in _RULES_CACHE:
         rows = _public(env, "/v5/market/instruments-info",
@@ -338,12 +471,17 @@ def get_contract_rules(env: dict, symbol: str) -> dict:
         if not rows:
             raise BybitError(f"bybit: unknown linear symbol {symbol}", kind=reject_token.SYMBOL_UNAVAILABLE)
         lot, price = rows[0]["lotSizeFilter"], rows[0]["priceFilter"]
+        equity = (None if rows[0].get("symbolType") is None
+                  else rows[0]["symbolType"] in ("stock", "ETF"))
         _RULES_CACHE[key] = {
             "step": str(lot["qtyStep"]),
             "min_qty": float(lot["minOrderQty"]),
             "min_notional": float(lot.get("minNotionalValue") or 0),
             "contract_value": 1.0,
             "tick": str(price["tickSize"]),
+            "equity": equity,
+            # only a stock maps (venue_traits instrument_class "stock"): no commodity value verified
+            "category": "EQUITY" if equity else None,
         }
     return _RULES_CACHE[key]
 
@@ -370,7 +508,7 @@ def _position_rows(env: dict, symbol: str) -> list:
     is either a 10001 hard reject or, worse, an order that opens the OPPOSITE
     leg (the hedge-mode bug this contract exists to prevent)."""
     return _request(env, "GET", "/v5/position/list",
-                    {"category": "linear", "symbol": symbol}).get("list") or []
+                    {"category": "linear", "symbol": _linear(env, symbol)}).get("list") or []
 
 
 def _position_mode(rows) -> int:
@@ -408,22 +546,44 @@ def _confirm(env, symbol, order_id, category="linear", timeout=20):
     (cumExecQty / avgPrice / cumExecFee) is the answer, not any single fill."""
     deadline = time.time() + timeout
     delay = 0.4
+    last = None
+    venue_sym = None
     while time.time() < deadline:
-        rows = (_request(env, "GET", "/v5/order/realtime",
-                         {"category": category, "orderId": order_id}).get("list") or [])
-        if not rows:
-            rows = (_request(env, "GET", "/v5/order/history",
-                             {"category": category, "orderId": order_id}).get("list") or [])
-        if rows:
-            row = rows[0]
+        try:
+            if venue_sym is None:
+                venue_sym = _linear(env, symbol) if category == "linear" else symbol
+            row = _find_order_row(env, category, {"orderId": order_id}, venue_sym)
+        except Exception as e:
+            # the id came from the placement answer: a read timeout, a 5xx or a 10016 leave
+            # its fate unknown, not rejected
+            last = f"{type(e).__name__}: {str(e)[:80]}"
+            row = None
+        if row:
             status = str(row.get("orderStatus") or "").lower()
             if status in _FILLED or status in _GONE:
                 return row
+            last = status
         time.sleep(delay)
         delay = min(delay * 1.6, 2.0)  # back off — bursts return retCode 10006
     raise OrderNotConfirmed(
-        f"bybit {symbol} order {order_id} not terminal in {timeout}s — re-query, "
-        f"do NOT resubmit (orderLinkId dedup is permanent, a resend returns 110072)")
+        f"bybit {symbol} order {order_id} not terminal in {timeout}s ({last or 'not found'}) — "
+        f"it may have filled; check the position, do not resubmit",
+        venue="bybit" if category == "linear" else None, venue_symbol=symbol, order_id=order_id)
+
+
+def _find_order_row(env, category, ident, venue_symbol=None):
+    """The order row for {'orderId': …} or {'orderLinkId': …}: /v5/order/realtime first
+    (by id it also returns the account's last 500 closed orders — openOnly is ignored),
+    then /v5/order/history (after a Bybit restart closed orders are only there; cancelled /
+    rejected kept 24 h, filled 7 days). venue_symbol is Bybit's name: linear queries name
+    one of symbol / baseCoin / settleCoin, and orderId > orderLinkId > symbol, so it cannot
+    pick another order. None when neither lists it; a failed read raises."""
+    sym = {"symbol": venue_symbol} if venue_symbol else {}
+    for path in ("/v5/order/realtime", "/v5/order/history"):
+        rows = _request(env, "GET", path, {"category": category, **sym, **ident}).get("list") or []
+        if rows:
+            return rows[0]
+    return None
 
 
 def _fills(row):
@@ -457,17 +617,14 @@ def place_market_order(env: dict, symbol: str, direction: str, qty: float,
         if sized * px < rules["min_notional"]:
             return False
     body = {
-        "category": "linear", "symbol": symbol,
+        "category": "linear", "symbol": _linear(env, symbol),
         "side": _order_side(direction, reduce_only),
         "orderType": "Market", "qty": _floor_str(sized, step),
         "positionIdx": _position_idx(rows, direction),
     }
     if reduce_only:
         body["reduceOnly"] = True
-    if client_order_id:
-        body["orderLinkId"] = client_order_id
-    res = _request(env, "POST", "/v5/order/create", body=body)
-    row = _confirm(env, symbol, res["orderId"])
+    row = _market_and_confirm(env, symbol, body, client_order_id)
     status = str(row.get("orderStatus") or "").lower()
     if status in _GONE and float(row.get("cumExecQty") or 0) == 0:
         raise BybitError(
@@ -476,10 +633,36 @@ def place_market_order(env: dict, symbol: str, direction: str, qty: float,
     return _fills(row)
 
 
+def _market_and_confirm(env, symbol, body, client_order_id):
+    """POST a linear market order and poll it to a terminal row. Always carries an
+    orderLinkId: an order whose answer is lost is looked up by it (without one it could
+    not be parked = HALT). OrderNotConfirmed leaves with the strategy's canonical symbol —
+    the park is queried with it — not Bybit's AMDSTOCKUSDT."""
+    # ≤36 chars of letters / digits / - / _ (Place Order, orderLinkId)
+    body["orderLinkId"] = client_order_id or f"bl{int(time.time() * 1000):x}{os.urandom(3).hex()}"
+    try:
+        res = _request(env, "POST", "/v5/order/create", body=body)
+        if not res.get("orderId"):
+            # retCode 0 = Bybit took it; only the id is missing from the answer
+            raise OrderNotConfirmed(
+                f"bybit order {body['orderLinkId']} accepted without an orderId ({res}) — it may "
+                f"have filled; check the position, do not resubmit", venue="bybit",
+                client_order_id=body["orderLinkId"])
+        return _confirm(env, symbol, res["orderId"])
+    except OrderNotConfirmed as e:
+        e.venue_symbol = symbol
+        e.client_order_id = e.client_order_id or body["orderLinkId"]
+        if not getattr(e, "audited", False):  # the POST path audits its own
+            guard.audit("order_unknown", error=str(e), symbol=body.get("symbol"),
+                        order_id=str(e.order_id or ""), client_order_id=e.client_order_id,
+                        intent="reduce" if body.get("reduceOnly") else "entry")
+        raise
+
+
 def close_position_partial(env: dict, symbol: str, direction: str, qty: float,
                            client_order_id: str = None):
     """Reduce an existing position by a BASE qty, reduce-only. `direction` is
-    the position BEING CLOSED. Works under HALT — closing is always allowed."""
+    the position BEING CLOSED. Under HALT only inside a close pass (lib/guard)."""
     return place_market_order(env, symbol, direction, qty,
                               client_order_id=client_order_id, reduce_only=True)
 
@@ -495,13 +678,19 @@ def place_protective_orders(env: dict, symbol: str, direction: str,
     if sl_price is None and tp_price is None:
         raise ValueError("place_protective_orders needs sl_price and/or tp_price")
     tick = get_contract_rules(env, symbol)["tick"]
-    body = {"category": "linear", "symbol": symbol, "tpslMode": "Full",
+    body = {"category": "linear", "symbol": _linear(env, symbol), "tpslMode": "Full",
             "positionIdx": _position_idx(_position_rows(env, symbol), direction)}
     if sl_price is not None:
         body["stopLoss"] = _floor_str(sl_price, tick)
     if tp_price is not None:
         body["takeProfit"] = _floor_str(tp_price, tick)
-    return _request(env, "POST", "/v5/position/trading-stop", body=body)
+    try:
+        return _request(env, "POST", "/v5/position/trading-stop", body=body)
+    except guard.Halted as e:
+        wanted = [k for k, p in (("sl", sl_price), ("tp", tp_price)) if p is not None]
+        raise ProtectionFailed(
+            guard.protection_halted_text(symbol, direction, wanted, {}, False) + f" {e}"
+        ) from e
 
 
 def open_position(env: dict, symbol: str, direction: str, qty: float,
@@ -521,7 +710,7 @@ def open_position(env: dict, symbol: str, direction: str, qty: float,
     if sized < rules["min_qty"]:
         return False
     body = {
-        "category": "linear", "symbol": symbol,
+        "category": "linear", "symbol": _linear(env, symbol),
         "side": _order_side(direction, False), "orderType": "Market",
         "qty": _floor_str(sized, step), "tpslMode": "Full",
         "positionIdx": _position_idx(_position_rows(env, symbol), direction),
@@ -530,10 +719,7 @@ def open_position(env: dict, symbol: str, direction: str, qty: float,
         body["stopLoss"] = _floor_str(sl_price, tick)
     if tp_price is not None:
         body["takeProfit"] = _floor_str(tp_price, tick)
-    if client_order_id:
-        body["orderLinkId"] = client_order_id
-    res = _request(env, "POST", "/v5/order/create", body=body)
-    row = _confirm(env, symbol, res["orderId"])
+    row = _market_and_confirm(env, symbol, body, client_order_id)
     if str(row.get("orderStatus") or "").lower() not in _FILLED:
         raise BybitError(f"bybit {symbol} entry not filled: "
                          f"{row.get('rejectReason') or row.get('orderStatus')}")
@@ -561,7 +747,7 @@ def get_bbo(env: dict, symbol: str) -> dict:
     """True best bid/ask — the ticker carries them directly; never substitute
     mark or last price."""
     t = (_public(env, "/v5/market/tickers",
-                 {"category": "linear", "symbol": symbol}).get("list") or [{}])[0]
+                 {"category": "linear", "symbol": _linear(env, symbol)}).get("list") or [{}])[0]
     return {"bid": float(t["bid1Price"]), "ask": float(t["ask1Price"])}
 
 
@@ -572,7 +758,7 @@ def get_mark_price(env: dict, symbol: str) -> float:
     markPrice must not read as 0, which would collapse the min-slice gate to
     the flat floor and re-open the abort/re-dispatch loop it exists to stop."""
     t = (_public(env, "/v5/market/tickers",
-                 {"category": "linear", "symbol": symbol}).get("list") or [{}])[0]
+                 {"category": "linear", "symbol": _linear(env, symbol)}).get("list") or [{}])[0]
     return float(t.get("markPrice") or t.get("lastPrice"))
 
 
@@ -603,7 +789,7 @@ def place_limit_order(env: dict, symbol: str, direction: str, qty: float,
     if rules["min_notional"] and sized * float(price) < rules["min_notional"]:
         return False
     body = {
-        "category": "linear", "symbol": symbol,
+        "category": "linear", "symbol": _linear(env, symbol),
         "side": _order_side(direction, reduce_only), "orderType": "Limit",
         "qty": _floor_str(sized, step), "price": _floor_str(price, tick),
         "timeInForce": "PostOnly" if post_only else time_in_force,
@@ -651,12 +837,69 @@ def get_order(env: dict, symbol: str, order_id: str) -> dict:
     }
 
 
+# fills are searched from PARK_TRADE_LOOKBACK_S before the park to PARK_TRADE_LOOKAHEAD_S after
+# it. Demo 2026-10-30: when orderId/orderLinkId is given, execution/list ignores startTime/endTime,
+# so the id does the filtering and the window only bounds the id-less case (100 rows per page)
+PARK_TRADE_LOOKBACK_S = 300
+PARK_TRADE_LOOKAHEAD_S = 600
+
+
+def resolve_unknown_order(env, symbol, order_id=None, client_order_id=None, parked_at=None,
+                          now=None):
+    """A parked linear market order's outcome (lib/unconfirmed): (executed_qty, avg_price) in
+    BASE units once it is terminal — qty 0 = it ended without a fill — None while unknown.
+    Read-only: the order row by orderId, or by orderLinkId when only ours is known
+    (realtime, then history); when neither lists it, the executions around the park
+    (/v5/execution/list, filtered by that id) — any → those, at their VWAP. An order neither
+    finds stays unknown however long ago it was parked: what Bybit answers for an
+    orderLinkId that never arrived is unmeasured, and releasing an order that did fill is
+    the duplicate this exists to prevent (the way out is unconfirmed.resolve)."""
+    if not order_id and not client_order_id:
+        return None
+    ident = {"orderId": str(order_id)} if order_id else {"orderLinkId": str(client_order_id)}
+    try:
+        row = _find_order_row(env, "linear", ident, _linear(env, symbol))
+    except Exception:
+        return None
+    if row is None:
+        return _executions_of(env, symbol, ident, parked_at)
+    status = str(row.get("orderStatus") or "").lower()
+    if status not in _FILLED and status not in _GONE:
+        return None
+    qty = float(row.get("cumExecQty") or 0)
+    avg = row.get("avgPrice")
+    price = float(avg) if avg not in (None, "") else 0.0
+    return (qty, price) if qty <= 0 or price > 0 else None
+
+
+def _executions_of(env, symbol, ident, parked_at):
+    if not parked_at:
+        return None
+    try:
+        start = int((float(parked_at) - PARK_TRADE_LOOKBACK_S) * 1000) + int(_time_offset["ms"])
+        end = int((float(parked_at) + PARK_TRADE_LOOKAHEAD_S) * 1000) + int(_time_offset["ms"])
+        rows = _request(env, "GET", "/v5/execution/list",
+                        {"category": "linear", "symbol": _linear(env, symbol), **ident,
+                         "startTime": start, "endTime": end, "limit": 100}).get("list") or []
+    except Exception:
+        return None
+    key, want = next(iter(ident.items()))
+    mine = [x for x in rows if str(x.get(key) or "") == want
+            and str(x.get("execType") or "Trade") != "Funding"]
+    qty = sum(abs(float(x.get("execQty") or 0)) for x in mine)
+    if qty <= 0:
+        return None
+    px = sum(abs(float(x.get("execQty") or 0)) * float(x.get("execPrice") or 0) for x in mine) / qty
+    return (qty, px) if px > 0 else None
+
+
 def cancel_order(env: dict, symbol: str, order_id: str = None,
                  client_order_id: str = None):
     """Cancel by id. An already-filled / already-cancelled / never-existed order
     returns a status instead of raising (Bybit reports all three as retCode
-    110001) — the chase engine treats that as confirmation the order is dead."""
-    body = {"category": "linear", "symbol": symbol}
+    110001) — the chase engine treats that as confirmation the order is dead.
+    An accepted cancel returns 'cancel_accepted', not 'canceled'."""
+    body = {"category": "linear", "symbol": _linear(env, symbol)}
     if order_id:
         body["orderId"] = order_id
     elif client_order_id:
@@ -669,7 +912,10 @@ def cancel_order(env: dict, symbol: str, order_id: str = None,
         if f"retCode={_CANCEL_GONE_CODE}" in str(e):
             return {"status": "order_not_found", "order_id": order_id}
         raise
-    return {"status": "canceled", "order_id": res.get("orderId") or order_id}
+    # Bybit's cancel is asynchronous — the ack is not the order's end state (a fill can
+    # still land), so this is not a status lib.execute's chase trusts as terminal: it
+    # confirms through get_order
+    return {"status": "cancel_accepted", "order_id": res.get("orderId") or order_id}
 
 
 def cancel_all_orders(env: dict, symbol: str):
@@ -677,18 +923,18 @@ def cancel_all_orders(env: dict, symbol: str):
     TP/SL and trailing stop (no orderFilter: Bybit's cancel-all then covers
     all kinds). Strips the position's protection: only when also closing it."""
     return _request(env, "POST", "/v5/order/cancel-all",
-                    body={"category": "linear", "symbol": symbol})
+                    body={"category": "linear", "symbol": _linear(env, symbol)})
 
 
 def get_open_algo_orders(env: dict, symbol: str) -> list:
     """The conditional rows get_open_orders deliberately hides (stopOrderType
     set: position TP/SL, stop, trailing) — for close/cleanup checks, never the
     orphan sweep. One page of 50; a symbol with more is not a real case."""
-    params = {"category": "linear", "symbol": symbol, "limit": 50}
+    params = {"category": "linear", "symbol": _linear(env, symbol), "limit": 50}
     rows = _request(env, "GET", "/v5/order/realtime", params).get("list") or []
     return [{
         "order_id": r.get("orderId"),
-        "symbol": r.get("symbol"),
+        "symbol": _canonical_symbol(env, r.get("symbol")),
         "side": r.get("side"),
         "stop_order_type": r.get("stopOrderType"),
         "trigger_price": float(r.get("triggerPrice") or 0),
@@ -708,14 +954,14 @@ def get_open_orders(env: dict, symbol: str = None) -> list:
     swapping the category and calling it done."""
     params = {"category": "linear"}
     if symbol:
-        params["symbol"] = symbol
+        params["symbol"] = _linear(env, symbol)
     else:
         params["settleCoin"] = "USDT"
     rows = _request(env, "GET", "/v5/order/realtime", params).get("list") or []
     return [{
         "order_id": r.get("orderId"),
         "client_order_id": r.get("orderLinkId"),
-        "symbol": r.get("symbol"),
+        "symbol": _canonical_symbol(env, r.get("symbol")),
         "side": r.get("side"),
         "qty": float(r.get("qty") or 0),
         "price": float(r.get("price") or 0),
@@ -781,8 +1027,7 @@ def place_spot_market_order(env: dict, symbol: str, side: str,
     quoteCoin — the USD amount goes straight in, no price conversion); SELLs in
     base qty floored to basePrecision. Below minOrderAmt → False.
 
-    Guard: buy = entry (HALT blocks), sell = reduce (never trapped — clearing
-    inventory must not be blocked by a halt).
+    Guard: buy = entry, sell = reduce (HALT blocks both outside a close pass).
 
     The buy fee is charged in the BASE coin (measured: a 6 USDT buy reported
     cumExecQty 66.3 DOGE and credited 66.2337), so the sellable amount is always
@@ -887,4 +1132,4 @@ def cancel_spot_order(env: dict, symbol: str, order_id: str = None,
         if f"retCode={_CANCEL_GONE_CODE}" in str(e):
             return {"status": "order_not_found", "order_id": order_id}
         raise
-    return {"status": "canceled", "order_id": res.get("orderId") or order_id}
+    return {"status": "cancel_accepted", "order_id": res.get("orderId") or order_id}

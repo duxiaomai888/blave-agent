@@ -34,8 +34,8 @@ const constSrc = (src, name) => { const m = new RegExp("const " + name + " = [\\
   fs.writeFileSync(path.join(vdir, "v2.json"), JSON.stringify(Object.assign({ v: 1, strategy: "momo", code: "a\nB\nc\n", daily_dates: [], daily_returns: [] }, e2)));
   fs.writeFileSync(path.join(vdir, "v3.json"), "{half");
   const { execFile } = cp;
-  const env = { fs, path, execFile, STRAT_DIR: () => path.join(ws, "strategies"), stratNames: () => ["momo"], VENV_PY: "/nonexistent", basePython: () => "python3", PY_ENV: {}, process };
-  const code = ["stratVersions", "libRestoreInPlace", "stratRerun", "loadVersion", "compareVersions"].map((n) => fnSrc(mainSrc, n)).join("\n")
+  const env = { fs, path, execFile, STRAT_DIR: () => path.join(ws, "strategies"), stratNames: () => ["momo"], VENV_PY: "/nonexistent", basePython: () => "python3", PY_ENV: {}, process, __dirname: S };
+  const code = ["stratVersions", "libRestoreInPlace", "stratRerun", "loadVersion", "versionGuide", "compareVersions"].map((n) => fnSrc(mainSrc, n)).join("\n")
     + "\n" + ["versionN", "VERSION_DIFF_PY", "VERSION_META_KEYS", "RERUN_ERRS", "libRestoreCache"].map((n) => constSrc(mainSrc, n)).join("\n");
   const M = new Function(...Object.keys(env), code + "\nreturn { stratVersions, loadVersion, compareVersions };")(...Object.values(env));
   const sv = M.stratVersions(dir);
@@ -70,6 +70,19 @@ const constSrc = (src, name) => { const m = new RegExp("const " + name + " = [\\
       h.length === 1 && h[0].a_start === 1 && h[0].a_count === 3 && h[0].b_start === 1 && h[0].b_count === 3
       && JSON.stringify(h[0].lines) === '[["ctx","a"],["del","b"],["add","B"],["ctx","c"]]');
     ok("比較:任一版讀不到 → ERROR", (await M.compareVersions("momo", 1, 3)).code === "ERROR");
+    ok("比較:沒有 base 的舊版本 → guide null(畫面走沒有導讀那一態)", r.data.guide === null);
+    // 導讀(canon §4 › 導讀):主行程跑 shell/version_guide.py,從 B 沿 base 讀 versions/ 裡的檔
+    const g4 = { title: "a 改 X", body: "一句。", lines: [[1, 1]] };
+    fs.writeFileSync(path.join(vdir, "v4.json"), JSON.stringify(Object.assign({ v: 1, strategy: "momo", code: "X\nB\nc\nd\n", base: 2, guide: [g4], daily_dates: [], daily_returns: [] }, e2, { n: 4, at: 1757000400 })));
+    fs.writeFileSync(path.join(vdir, "v5.json"), JSON.stringify(Object.assign({ v: 1, strategy: "momo", code: "X\nB\nC\nd\n", base: 4, guide: [{ title: "C 改大寫", lines: [[3, 3]] }], daily_dates: [], daily_returns: [] }, e2, { n: 5, at: 1757000500 })));
+    const r45 = await M.compareVersions("momo", 4, 5), r25 = await M.compareVersions("momo", 2, 5), r15 = await M.compareVersions("momo", 1, 5);
+    ok("比較:相鄰兩版 → guide 一組,項目帶認領的段(第 N 行從 b_start)",
+      r45.code === "OK" && JSON.stringify(r45.data.guide) === JSON.stringify({ from: 4, to: 5, groups: [{ n: 5, at: 1757000500, base: 4, items: [{ title: "C 改大寫", body: "", hunks: [{ b_start: 2, lines: [["ctx", "B"], ["del", "c"], ["add", "C"], ["ctx", "d"]] }] }], rest: [] }] }), JSON.stringify(r45.data.guide));
+    ok("比較:隔一版 → 沿 base 串起來,舊的在前;v4 新增的 d 沒人認領 → 那一組的 rest",
+      r25.code === "OK" && r25.data.guide && r25.data.guide.groups.map((x) => x.n).join() === "4,5" && r25.data.guide.groups[0].rest.length === 1
+      && r25.data.hunks.length === 1);
+    ok("比較:中間一版(v2→v1 那條)沒有導讀 → guide null,差異照舊", r15.code === "OK" && r15.data.guide === null && r15.data.hunks.length > 0);
+    ok("比較:A 比 B 新 → guide null、不起導讀那支 python", (await M.compareVersions("momo", 5, 4)).data.guide === null);
   }
   // 刪策略前先停還原的背景重跑(canon §8,稽核 spec 偏差 4):身分對上才殺,殺不到照刪
   {
@@ -151,11 +164,12 @@ const constSrc = (src, name) => { const m = new RegExp("const " + name + " = [\\
   // 時光機頁首(Wei 09-28):看舊版時名稱留著、說明收起來;回目前版 / 沒有版本介面時放回來
   {
     const E = {}, el = (id) => (E[id] = E[id] || { id, hidden: false, textContent: id === "rp-desc" ? "SMA50 上穿 SMA200" : "", classList: { toggle() {} }, setAttribute() {} });
-    const paint = new Function("$", "t", "verEntry", "verDateShort", "VER", fnSrc(verSrc, "verPaintTrigger") + "\nreturn verPaintTrigger;")(el, (k) => k, () => ({ at: 1 }), () => "09/27", { pending: () => null });
+    const paint = new Function("$", "t", "verEntry", "verDateDay", "VER", fnSrc(verSrc, "verPaintTrigger") + "\nreturn verPaintTrigger;")(el, (k) => k, () => ({ at: 1 }), () => "09/27", { pending: () => null });
     const data = { current: 2, counter: 2, items: [] }, seen = [];
     for (const S1 of [{ data, open: 1 }, { data, open: null }, { data, open: 1 }, { data: null, open: null }]) { paint(S1); seen.push([E["rp-desc"].hidden, E["ver-sep"].hidden, E["ver-wrap"].hidden].join()); }
     ok("時光機頁首:看 v1 → 說明與分隔點收起來、觸發器留著;回目前版 → 放回來;沒有版本介面 → 說明照出", seen.join(" | ") === "true,true,false | false,false,false | true,true,false | false,true,true" && E["rp-desc"].textContent === "SMA50 上穿 SMA200", seen.join(" | "));
     ok("版本選單選中列:只加粗、不提亮(同 web)", /\.vmi\[aria-current="true"\] \.vmi-top \{ font-weight: 600; \}/.test(fs.readFileSync(path.join(S, "renderer", "versions.css"), "utf8")));
+    ok("版本選單列的焦點環往內縮 2px(不被 .vlist 的捲動切掉;設計截圖稽核 desktop-023 #3)", /\.vmi:focus-visible \{ outline-offset: -2px; \}/.test(fs.readFileSync(path.join(S, "renderer", "versions.css"), "utf8")));
     ok("第二行固定 24 高(說明收起來版面不跳)", /\.rp-sub \{[^}]*min-height: 24px/.test(fs.readFileSync(path.join(S, "renderer", "versions.css"), "utf8")));
   }
 
@@ -164,6 +178,91 @@ const constSrc = (src, name) => { const m = new RegExp("const " + name + " = [\\
   const po = (lang) => { const txt = fs.readFileSync(path.join(S, "i18n", lang + ".po"), "utf8"), out = {};
     for (const m of txt.matchAll(/msgid "([^"]+)"\nmsgstr "((?:[^"\\]|\\.)*)"/g)) out[m[1]] = JSON.parse('"' + m[2] + '"'); return out; };
   const zh = po("zh"), en = po("en");
+  // ── ⑦ 比較框的導讀(spec version-guide-2026-11-26 版型 A):跑真的 vgModel / vgPaint / vcRender,DOM 是假的 ──
+  {
+    class N {
+      constructor(tag) { this.tagName = tag; this.kids = []; this.attrs = {}; this.on = {}; this.className = ""; this.open = false; this.id = ""; const c = this; this.classList = { add: (x) => { c.className += " " + x; } }; }
+      set textContent(v) { this.kids = v === "" || v == null ? [] : [String(v)]; }
+      get textContent() { return this.kids.map((k) => (typeof k === "string" ? k : k.textContent)).join(""); }
+      append(...xs) { xs.forEach((x) => this.kids.push(x)); } appendChild(x) { this.kids.push(x); return x; }
+      setAttribute(k, v) { this.attrs[k] = String(v); }
+      addEventListener(ev, fn) { (this.on[ev] = this.on[ev] || []).push(fn); }
+      fire(ev) { (this.on[ev] || []).forEach((f) => f({})); }
+      focus() { focused.push(this); }
+      all(cls, out = []) { this.kids.forEach((k) => { if (typeof k !== "string") { if ((" " + k.className + " ").includes(" " + cls + " ") || k.tagName === cls) out.push(k); k.all(cls, out); } }); return out; }
+    }
+    const focused = [], tracked = [];
+    const zhT = (k, vars) => { let s = zh[k] || k; if (vars) for (const v in vars) s = s.split("{" + v + "}").join(vars[v]); return s; };
+    const names = ["verEl", "vcRender", "vcDiffBox", "vgHunks", "vgModel", "vgPaint"];
+    const mk = () => new Function("document", "t", "trackFeature", "VER", "verDate",
+      "let vcRaw = false;\n" + constSrc(verSrc, "vcHk") + names.map((n) => fnSrc(verSrc, n)).join("\n") + "\nreturn { " + names.join(", ") + ", raw: () => vcRaw };")(
+      { createElement: (tag) => new N(tag) }, zhT, (n) => tracked.push(n),
+      { fmt: (f, v) => String(v), delta: () => ({ text: "", tone: "" }), windowsDiffer: () => false }, () => "11/24 14:32");
+    const fx = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "version_guide_cases.json"), "utf8")).cases;
+    const one = fx.find((c) => c.guide && c.guide.groups.length === 1 && c.guide.groups[0].items.length === 3).guide;
+    const restG = fx.find((c) => c.guide && c.guide.groups.length === 1 && c.guide.groups[0].rest.length).guide;
+    const chain = fx.find((c) => c.guide && c.guide.groups.length === 2).guide;
+    const full = [{ a_start: 1, a_count: 2, b_start: 1, b_count: 2, lines: [["del", "x"], ["add", "y"]] }];
+    const render = (guide, note) => { const V = mk(), out = new N("div"); V.vcRender(out, { a: { n: 6 }, b: { n: 7, note: note || "" }, hunks: full, truncated: false, guide }); return { V, out }; };
+
+    const V0 = mk();
+    ok("導讀 vgModel:fixture 每一份非 null 的 guide 都收(項目、段、rest 原樣)",
+      fx.filter((c) => c.guide).every((c) => { const m = V0.vgModel(c.guide); return m && m.groups.length === c.guide.groups.length && m.groups.every((x, i) => x.items.length === c.guide.groups[i].items.length && x.rest.length === c.guide.groups[i].rest.length); }));
+    ok("導讀 vgModel:null、沒有 groups、某組沒有能畫的項、項目標題不是字串 → null(退回現行的完整差異)",
+      [null, {}, { to: 7, groups: [] }, { to: 7, groups: [{ n: 7, items: [{ title: "x", hunks: [] }] }] }, { to: 7, groups: [{ n: 7, items: [{ title: 3, hunks: [{ b_start: 1, lines: [["add", "a"]] }] }] }] }, { groups: [{ n: 7, items: [] }] }].every((g) => V0.vgModel(g) === null));
+    ok("導讀 vgModel:段裡不認得的 tag、非字串的行丟掉,b_start 不是正整數的段丟掉",
+      JSON.stringify(V0.vgModel({ to: 7, groups: [{ n: 7, items: [{ title: "x", body: 5, hunks: [{ b_start: 0, lines: [["add", "a"]] }, { b_start: 2, lines: [["add", "a"], ["xx", "b"], ["ctx", 3], "z"] }] }] }] }))
+      === JSON.stringify({ to: 7, groups: [{ n: 7, at: null, items: [{ title: "x", body: "", hunks: [{ b_start: 2, lines: [["add", "a"]] }] }], rest: [] }] }));
+
+    let r = render(one);
+    const sec = r.out.all("vg")[0], items = sec ? sec.all("vg-item") : [];
+    ok("狀態 1:標題「v7 改了 3 件事」帶 tooltip;右邊〔看全部程式碼〕;三項依序 1 2 3,各一個收起的〈程式碼〉",
+      sec && !sec.className.includes("is-chain") && sec.all("has-tip")[0].textContent === "v7 改了 3 件事" && sec.all("has-tip")[0].title === zh["ver.gTip"]
+      && sec.all("pf-act")[0].textContent === "看全部程式碼" && items.map((li) => li.all("vg-n")[0].textContent).join() === "1,2,3"
+      && sec.all("details").length === 3 && sec.all("details").every((d) => d.open === false) && tracked.join() === "vguide_shown", JSON.stringify(tracked));
+    ok("狀態 1:展開內容只放這一項的段,段落標頭寫「第 N 行」、不寫 @@",
+      sec.all("details")[1].all("hk").map((h) => h.textContent).join() === "第 6 行,第 12 行" && !/@@/.test(sec.textContent));
+    sec.all("details")[0].open = true; sec.all("details")[0].fire("toggle");
+    const sw = sec.all("pf-act")[0]; sw.on.click[0]();
+    ok("展開一項 → vguide_expand;按〔看全部程式碼〕→ vguide_full、換成小標「程式碼差異(1 處)」與完整差異(段頭也是「第 N 行」)、鈕字換〔回到導讀〕、焦點在新鈕上",
+      tracked.join() === "vguide_shown,vguide_expand,vguide_full" && sec.all("vg-head")[0].className.includes("is-quiet")
+      && sec.all("h6")[0].textContent === "程式碼差異（1 處）" && sec.all("hk").map((h) => h.textContent).join() === "第 1 行" && !/@@/.test(sec.textContent) && sec.all("pf-act")[0].textContent === "回到導讀"
+      && focused[focused.length - 1] === sec.all("pf-act")[0] && r.V.raw() === true, tracked.join());
+    sec.all("pf-act")[0].on.click[0]();
+    ok("按〔回到導讀〕→ 回到三項、不記 vguide_full;導讀又畫出來 → 再記一次 vguide_shown", sec.all("vg-item").length === 3 && tracked.filter((x) => x === "vguide_full").length === 1
+      && tracked.join() === "vguide_shown,vguide_expand,vguide_full,vguide_shown", tracked.join());
+    { const V = mk(), out = new N("div"); tracked.length = 0;
+      const d = { a: { n: 6 }, b: { n: 7 }, hunks: full, truncated: false, guide: one };
+      V.vcRender(out, d); out.all("pf-act")[0].on.click[0](); tracked.length = 0;
+      const out2 = new N("div"); V.vcRender(out2, d);
+      ok("停在〔看全部程式碼〕時換版:畫完整差異、不送 vguide_shown(vcRaw 保留到下次開框)", tracked.length === 0 && out2.all("vg-head")[0].className.includes("is-quiet"), tracked.join()); }
+    ok("表的最後一列不畫底線只在有導讀時(CSS 用 :has(> .vg) 收住)", /\.vc-out:has\(> \.vg\) \.vc-tbl tbody tr:last-child td \{ border-bottom: 0; \}/.test(fs.readFileSync(path.join(R, "versions.css"), "utf8")));
+
+    tracked.length = 0; r = render(restG);
+    const rli = r.out.all("vg-item"), last = rli[rli.length - 1];
+    ok("狀態 3:最後一列「另有 1 處差異沒有說明」、沒有序號、預設展開;展開那一列不記 vguide_expand",
+      last.all("is-rest")[0].textContent === "另有 1 處差異沒有說明" && last.all("vg-n")[0].textContent === "" && last.all("details")[0].open === true
+      && !(last.all("details")[0].on.toggle) && tracked.join() === "vguide_shown");
+
+    r = render(chain);
+    const grps = r.out.all("vg-grp");
+    ok("狀態 4:標題「v7 到 v8 改了 4 件事」、照版本分組,每組第一項左欄是版號、標題後接日期",
+      r.out.all("has-tip")[0].textContent === "v7 到 v8 改了 4 件事" && grps.length === 2
+      && grps.map((x) => x.all("vg-n").map((n) => n.textContent).join("|")).join(" ") === "v7|| v8" && grps[0].all("when")[0].textContent === "11/24 14:32"
+      && r.out.all("vg")[0].className.includes("is-chain") && /\.vg\.is-chain \.vg-item \{ grid-template-columns: 40px/.test(fs.readFileSync(path.join(R, "versions.css"), "utf8")),
+      grps.map((x) => x.all("vg-n").map((n) => n.textContent).join("|")).join(" "));
+
+    tracked.length = 0; r = render(null, "ATR 倍數 2.5");
+    ok("狀態 5:沒有導讀 → 現行畫面(小標＋完整差異,段頭「第 N 行」不寫 @@),上面一行 B 版摘要(版號 mono＋摘要);沒有〔看全部程式碼〕、不記 vguide_shown",
+      r.out.all("vg-note")[0].textContent === "v7ATR 倍數 2.5" && r.out.all("mono")[0].textContent === "v7" && r.out.all("vc-sec")[0].textContent === "程式碼差異（1 處）" && r.out.all("hk")[0].textContent === "第 1 行" && !/@@/.test(r.out.textContent)
+      && r.out.all("pf-act").length === 0 && tracked.length === 0);
+    r = render(null, "");
+    ok("狀態 5:摘要空就不出那一行", r.out.all("vg-note").length === 0 && r.out.all("vc-sec").length === 1);
+    { const css = fs.readFileSync(path.join(R, "versions.css"), "utf8"), hk = (/\.vc-diff \.hk \{[^}]*\}/.exec(css) || [""])[0];
+      ok("段頭不畫底線、不鋪底,兩段之間一條線(導讀展開、看全部、沒有導讀三處同一條規則)", hk && !/border-bottom|background/.test(hk) && /\.vc-diff \.ln \+ \.hk \{ border-top: 1px solid var\(--border-hairline\); \}/.test(css), hk); }
+    ok("每次開框回到導讀(vcOpen 把 vcRaw 歸零)", /vcSide = side; vcRaw = false;/.test(fnSrc(verSrc, "vcOpen")));
+  }
+
   for (const k of ["ver.msgFork"])
     ok(k + ":zh / en 兩句逐字出現在 references/strategy-code.md", !!zh[k] && !!en[k] && ref.includes("「" + zh[k] + "」") && ref.includes('"' + en[k] + '"'));
   ok("還原不再送固定訊息:ver.msgRestore 兩語都刪了、versions.js 不再引用;分岔照舊送出成功才記 version_fork",
@@ -190,13 +289,16 @@ const constSrc = (src, name) => { const m = new RegExp("const " + name + " = [\\
       querySelectorAll() { return []; }
     }
     const doc = { activeElement: null, createElement: (tag) => new El(tag), createDocumentFragment: () => new El("#fragment") };
-    const names = ["verEl", "verEntry", "verDateShort", "verDateLong", "verAmount", "verPaint", "verReset", "verPaintTrigger", "verPaintBanner", "verMenuOpen", "verMenuClose", "verPick", "verBack", "vcFill", "vcOpen",
-      "verEffective", "verPendingOf", "verHolds", "verHidesAct", "verPaintRerun", "verPaintErr", "verBusy", "verShowTab", "verStatePaint", "verSend", "verBoxCtx", "verIsLots", "verGuard", "verNeedUpdate",
-      "verRestoreAsk", "verRetry", "verAckKind", "verDoRestore", "verRollback", "verPollNeed", "verPollStop", "verPollEnsure", "verPollTick", "verOverlayExpire", "verBusyNote"];
+    const names = ["verEl", "verEntry", "verDate", "verDateDay", "verAmount", "verPaint", "verReset", "verPaintTrigger", "verPaintBanner", "verMenuOpen", "verMenuClose", "verPick", "verBack", "vcFill", "vcOpen",
+      "verEffective", "verPendingOf", "verHolds", "verHidesAct", "verPaintRerun", "verPaintErr", "verBusy", "verShowTab", "verStatePaint", "verSend", "verBoxCtx", "verIsLots", "verGuard", "verNeedUpdate", "verTurnOf", "verRestoreLocked",
+      "verRestoreAsk", "verRetry", "verAckKind", "verDoRestore", "verRollback", "verSideRefresh", "verPollNeed", "verPollStop", "verPollEnsure", "verPollTick", "verOverlayExpire", "verBusyNote"];
     const consts = ["verSideOf", "VO", "VP", "voKey", "RERUN_WHY"].map((n) => constSrc(verSrc, n)).join("");
     const body = consts + "let vcSeq = 0, vcSide = null;\n" + names.map((n) => fnSrc(verSrc, n)).join("\n") + "\nreturn { " + names.join(", ") + ", VO, VP };";
     const g = {}; new Function("window", fs.readFileSync(path.join(R, "strategy_versions.js"), "utf8")).call(g, g);
-    const it = (n) => ({ n, at: 1757000000 + n * 86400, note: "note " + n, ret: 10 + n, sharpe: 1, mcpt_p: 0.03 });
+    // 日期用本地時間元件建在今年 9/28 10:0n:格式斷言不隨時區、不隨年份翻掉(同 check_shell_datefmt.js)
+    const Y = new Date().getFullYear(), atOf = (y, mo, d, h, mi) => Math.floor(new Date(y, mo - 1, d, h, mi).getTime() / 1000);
+    const it = (n) => ({ n, at: atOf(Y, 9, 28, 10, n), note: "note " + n, ret: 10 + n, sharpe: 1, mcpt_p: 0.03 });
+    const shlFmtTime = new Function(fnSrc(fs.readFileSync(path.join(R, "report-sharelist.js"), "utf8"), "shlFmtTime") + "\nreturn shlFmtTime;")();   // 日期格式只有一份(公開連結清單那支)
     const menuItems = (m) => m.all((k) => k.attrs.role === "menuitem");
 
     const clock = { skew: 0 };   // 快轉時鐘(設計稽核 S2 的測試)
@@ -210,20 +312,22 @@ const constSrc = (src, name) => { const m = new RegExp("const " + name + " = [\\
       const cloud = opt.cloud === true;
       const bag = { name, data: Object.assign({ versions, code: "x = 1\n", displayName: "動能" }, opt.stats ? { stats: opt.stats } : {}), drawn: {}, tab: "bt" };
       const RP = cloud ? { name: null, data: null, drawn: {}, tab: "bt" } : bag, RPC = cloud ? bag : { name: null, data: null };
-      const tracked = [], loads = [], sent = [], boxes = [], said = [], shows = [], timers = [], acks = [], hoPaints = [];
+      const tracked = [], loads = [], sent = [], boxes = [], said = [], shows = [], timers = [], acks = [], hoPaints = [], refreshed = [], hits = [];
       const vs = () => ({ key: null, name: null, data: null, open: null, blob: null, state: "", seq: 0, shownAt: 0, cache: new Map(), err: null, pend: null });
       const api = { tradeSend: (cmd, args) => { sent.push([cmd, args]); return new Promise((res) => acks.push(res)); }, loadStrategy: async () => null };
       const side = cloud ? "cloud" : "local", st = amounts ? { report: { config: { amounts } } } : null;
       const env = { document: doc, $, t, LANG: lang, VER: g.blaveVersions, VS: { local: vs(), cloud: vs() }, RP, RPC, rpBag: () => bag, trackFeature: (n) => tracked.push(n),
-        TR_BAGS: { local: { st: side === "local" ? st : null, api }, cloud: { st: side === "cloud" ? st : null, api } }, trMD: () => "09/28", trStamp: () => "2026-09-28 10:00", requestAnimationFrame: (f) => f(),
+        TR_BAGS: { local: { st: side === "local" ? st : null, api }, cloud: { st: side === "cloud" ? st : null, api } }, shlFmtTime, trMD: (d) => String(d.getMonth() + 1).padStart(2, "0") + "/" + String(d.getDate()).padStart(2, "0"), requestAnimationFrame: (f) => f(),
         verLoad: (...a) => loads.push(["ver"].concat(a)), vcLoad: () => loads.push(["vc"]), hoPaint: () => { hoPaints.push(1); $("rp-act").hidden = false; }, rpShowTab: (tab) => shows.push(tab), rpPaintHead() {}, rpTab: (B) => B.tab,
-        running: false, confirmBox: (o) => boxes.push(o), setOpen: async () => {}, setCat() {}, srSay: (x) => said.push(x), submitMessage: async () => true, paneSt: { chat: { off: false } }, paneToggle() {},
+        running: false, confirmBox: (o) => boxes.push(o), setOpen: async () => {}, setCat() {}, srSay: (x) => said.push(x), submitMessage: async () => true, csSendAway: async () => true, csAnyTurn: () => false, csStratTurn: () => null, csCloudTurn: () => null, paneSt: { chat: { off: false } }, paneToggle() {},
         trFmt: (x) => String(x), trUnit: () => "USDT", trTxfSpec: TXF.trTxfSpec, trWith: (b, fn) => fn(), trRowTxf: () => (opt.rowTxf ? {} : null), xpSetTimeMachine() {}, RP_WAIT_DELAY_MS: 200, setTimeout: (f, ms) => { timers.push([f, ms]); return timers.length; }, clearTimeout() {},
-        window: { blave: { loadStrategy: async () => null } }, Date: FakeDate };
+        window: { blave: { loadStrategy: async () => null, cloudRefresh: async () => { refreshed.push("cloud"); } } }, Date: FakeDate,
+        stratRefresh: async () => { refreshed.push("list"); }, stratSelect: async (n, f) => { refreshed.push(["sel", n, f]); }, ENV: { cloudDirty: false }, trPoll: () => refreshed.push("poll"),
+        busyHit: (k) => hits.push(k), busyFixLink: (el, action) => { const b = new El("button"); b.className = "btn-quiet busy-fix"; b.dataset.fix = action; el.appendChild(b); } };
       $("ver-menu").hidden = true; $("vc-scrim").hidden = true; $("ver-wrap").hidden = true; $("ver-rerun").hidden = true; $("ver-banner-err").hidden = true;
       const F = new Function(...Object.keys(env), body)(...Object.values(env));
       F.verPaint(bag);
-      return { F, E, $, RP: bag, B: bag, S: env.VS[side], tracked, loads, sent, boxes, said, shows, timers, acks, env };
+      return { F, E, $, RP: bag, B: bag, S: env.VS[side], tracked, loads, sent, boxes, said, shows, timers, acks, env, refreshed, hits };
     }
 
     // 入口:零版 / 名字過不了閘門 → 不出;一版 → 跟多版同一顆
@@ -253,8 +357,11 @@ const constSrc = (src, name) => { const m = new RegExp("const " + name + " = [\\
     ok("引導句的版號由 nextN 帶(counter 4 → v5,不寫死 v2);en 逐字", en1.E["ver-menu"].kids[3].textContent === "Change the code and backtest again to save v5. Then you can compare and restore." && en1.E["ver-menu"].kids[3].kids[1].textContent === "v5");
     const live1 = rig("zh", "momo", { counter: 1, current: 1, items: [it(1)], drift: false }, { momo: 100 }); live1.F.verMenuOpen(false);
     const drift1 = rig("zh", "momo", { counter: 1, current: 1, items: [it(1)], drift: true }, { momo: 100 }); drift1.F.verMenuOpen(false);
-    ok("一版且有金額 → 徽章「上線中」;再加 drift →「上線中 · 檔案已改」與原因那一行;最下面仍是引導句",
-      live1.E["ver-menu"].all((k) => /^vtag /.test(k.className)).map((k) => k.textContent).join() === "上線中" && drift1.E["ver-menu"].all((k) => /^vtag /.test(k.className)).map((k) => k.textContent).join() === "上線中 · 檔案已改"
+    // 0.1.60(spec p3-0160 §4a):用戶看得到的字改「已配置」,內部名詞「上線中」不改;徽章描邊款、不用綠
+    const vcss = fs.readFileSync(path.join(__dirname, "..", "shell", "renderer", "versions.css"), "utf8"), liveRule = (/\.vtag\.live \{([^}]*)\}/.exec(vcss) || [])[1] || "";
+    ok("一版且有金額 → 徽章「已配置」;再加 drift →「已配置 · 檔案已改」與原因那一行;最下面仍是引導句;「已配置」= 描邊款(--border-frame 框、--ink 字、600),不上綠",
+      /border: 1px solid var\(--border-frame\)/.test(liveRule) && /color: var\(--ink\)/.test(liveRule) && /font-weight: 600/.test(liveRule) && !/green/.test(liveRule)
+      && live1.E["ver-menu"].all((k) => /^vtag /.test(k.className)).map((k) => k.textContent).join() === "已配置" && drift1.E["ver-menu"].all((k) => /^vtag /.test(k.className)).map((k) => k.textContent).join() === "已配置 · 檔案已改"
       && drift1.E["ver-menu"].all((k) => k.className === "vmi-warn").length === 1 && [live1, drift1].every((r) => r.E["ver-menu"].kids[3].className === "vmenu-hint"));
 
     // 回歸:兩版以上逐項不變
@@ -271,9 +378,46 @@ const constSrc = (src, name) => { const m = new RegExp("const " + name + " = [\\
       ok(tag + "比較:關選單、開比較框,A = 上一版、B = 目前版,記 version_compare", m.hidden === true && r.E["vc-scrim"].hidden === false && r.E["view-ws"].inert === true && r.E["vc-a"].value === String(top - 1) && r.E["vc-b"].value === String(top)
         && r.E["vc-a"].kids.length === ns.length && r.loads.join("|") === "vc" && r.tracked.join() === "version_menu,version_compare");
       r.F.verMenuOpen(false); menuItems(m)[1].click();
-      ok(tag + "時光機:點舊版 → 進時光機、載那一版、記 version_view;觸發器換成那一版的日期", r.S.open === top - 1 && r.loads[1].join() === "ver,local," + (top - 1) && r.tracked.slice(-1)[0] === "version_view" && r.E["ver-banner"].hidden === false && r.E["ver-trig-n"].textContent === "v" + (top - 1) && r.E["ver-trig-l"].textContent === "09/28");
+      ok(tag + "時光機:點舊版 → 進時光機、載那一版、記 version_view;觸發器換成那一版的日期(只有 MM/DD,設計稽核 ⑤)", r.S.open === top - 1 && r.loads[1].join() === "ver,local," + (top - 1) && r.tracked.slice(-1)[0] === "version_view" && r.E["ver-banner"].hidden === false && r.E["ver-trig-n"].textContent === "v" + (top - 1) && r.E["ver-trig-l"].textContent === "09/28");
+      ok(tag + "時光機橫幅的日期時間跟清單同一口徑;比較框的選項也是", r.E["ver-banner-t"].all((k) => k.className === "mono" && k.tagName === "span")[0].textContent === "09/28 10:0" + (top - 1)
+        && r.E["vc-a"].kids.map((o) => o.textContent).join("|") === ns.slice().reverse().map((n) => "v" + n + " · 09/28 10:0" + n + (n === top ? " · 目前" : "")).join("|"));
       r.F.vcOpen();
       ok(tag + "比較:在時光機裡開 → A = 正在看的那一版", r.E["vc-a"].value === String(top - 1) && r.E["vc-b"].value === String(top));
+    }
+    // 清單第一行(設計 strategy-versions-current 方案 A + 順手修正):版號 → 徽章 → 摘要 → 日期時間;p 值不寫 0.000;「初版」不過濾
+    {
+      const cls = (row) => row.kids[0].kids.map((k) => k.className).join();
+      const r = rig("zh", "momo", { counter: 3, current: 3, items: [it(1), Object.assign(it(2), { note: "初版", mcpt_p: 0.0004 }), Object.assign(it(3), { note: "", at: "nope", mcpt_p: 0 })] });
+      r.F.verMenuOpen(false);
+      const rows = menuItems(r.E["ver-menu"]).filter((k) => k.className === "vmi");
+      ok("第一行順序:目前那一列 版號 → 徽章 → 摘要 → 日期;其他列 版號 → 摘要 → 日期(徽章緊貼版號,不隔著空的摘要格)",
+        cls(rows[0]) === "vmi-num mono,vtag cur,vmi-note,vmi-date mono" && cls(rows[1]) === "vmi-num mono,vmi-note,vmi-date mono" && cls(rows[2]) === "vmi-num mono,vmi-note,vmi-date mono");
+      ok("「上線中」/「上線中 · 檔案已改」同一個位置", cls(menuItems(live1.E["ver-menu"])[0]) === "vmi-num mono,vtag live,vmi-note,vmi-date mono" && cls(menuItems(drift1.E["ver-menu"])[0]) === "vmi-num mono,vtag drift,vmi-note,vmi-date mono");
+      const dates = (q) => menuItems(q.E["ver-menu"]).filter((k) => k.className === "vmi").map((k) => k.all((x) => x.className === "vmi-date mono")[0].textContent);
+      ok("日期 = MM/DD HH:mm(同一天的四版分得出先後);at 壞掉 → —", dates(r).join() === "—,09/28 10:02,09/28 10:01");
+      const old = rig("zh", "momo", { counter: 2, current: 2, items: [Object.assign(it(1), { at: atOf(Y - 1, 12, 18, 9, 40) }), it(2)] }); old.F.verMenuOpen(false);
+      ok("不是今年的加年份(同公開連結清單規則)", dates(old).join() === "09/28 10:02," + (Y - 1) + "/12/18 09:40");
+      menuItems(old.E["ver-menu"])[1].click();
+      ok("時光機:橫幅帶年份與時間;觸發器只有 MM/DD(設計稽核 ⑤)", old.E["ver-trig-l"].textContent === "12/18" && old.E["ver-banner-t"].all((k) => k.className === "mono" && k.tagName === "span")[0].textContent === (Y - 1) + "/12/18 09:40");
+      const pOf = (row) => row.all((k) => k.className === "v mono")[2].textContent;
+      ok("p 值:< 0.001 寫 <0.001(含 0、0.0005);其餘照舊三位", pOf(rows[0]) === "<0.001" && pOf(rows[1]) === "<0.001" && pOf(rows[2]) === "0.030"
+        && g.blaveVersions.fmt("mcpt_p", 0.0005) === "<0.001" && g.blaveVersions.fmt("mcpt_p", 0.106) === "0.106" && g.blaveVersions.fmt("mcpt_p", null) === "—" && g.blaveVersions.fmt("ret", 0.0001) === "0.00%");
+      {
+        // spec pvalue-unit §4.2 共用測資(網頁 check_web_desktop_parity 與 web 自己的測試跑同一組)
+        const V = g.blaveVersions, rows42 = [[0, "<0.001", "p < 0.001", 0], [0.0004, "<0.001", "p < 0.001", 1], [0.0005, "<0.001", "p < 0.001", 1], [0.0012, "0.001", "p = 0.001", 2],
+          [0.0495, "0.0495", "p = 0.0495", 99], [0.05, "0.050", "p = 0.050", 100], [0.106, "0.106", "p = 0.106", 212], [null, "—", "p = {p}", null]];
+        const bad = rows42.filter(([p, f, fp, k]) => V.fmt("mcpt_p", p) !== f || V.fillP("p = {p}", p) !== fp || V.mcptBeat(p, 2000) !== k);
+        ok("p 值共用規則(§4.2):fmt / fillP / mcptBeat 逐列;n > 10,000、非整數、缺 n → 不講次數;門檻邊界跟傳進來的 alpha 走", bad.length === 0
+          && V.mcptBeat(0.016, 20000) === null && V.mcptBeat(0.016, 10000) === 160 && V.mcptBeat(0.016, null) === null && V.mcptBeat(0.016, 1.5) === null && V.mcptBeat(0.016, 0) === null
+          && V.fmt("mcpt_p", 0.0995, 0.1) === "0.0995" && V.fmt("mcpt_p", 0.0495, 0.1) === "0.050" && V.fillP("p = {p}", 0.0995, 0.1) === "p = 0.0995" && V.MCPT_ALPHA === 0.05, JSON.stringify(bad));
+      }
+      ok("先取到兩位再判正負(網頁 1e70bdf1):四捨五入成 0 的不帶 − / +,差取整成 0 也不上色", g.blaveVersions.fmt("sharpe", -0.004) === "0.00" && g.blaveVersions.fmt("sharpe", -0.006) === "\u22120.01"
+        && g.blaveVersions.fmt("ret", -0.004) === "0.00%" && JSON.stringify(g.blaveVersions.delta("sharpe", 1.001, 1.003)) === JSON.stringify({ text: "0.00", tone: "" }));
+      ok("摘要「初版」照畫(UI 不過濾;規則在 references/strategy-code.md 叫 agent 別寫)", rows[1].all((k) => k.className === "vmi-note")[0].textContent === "初版"
+        && ref.includes('never write "初版" / "initial version" — v1 is the initial version'));
+      ok("小標逐字「版本」/「Versions」", r.E["ver-menu"].kids[0].textContent === "版本" && en1.E["ver-menu"].kids[0].textContent === "Versions");
+      ok("日期時間只有一份格式(verDate 走 shlFmtTime;trMD 只在觸發鈕的 verDateDay、不再有 trStamp)", /shlFmtTime\(at, Date\.now\(\)\)/.test(fnSrc(verSrc, "verDate")) && /trMD\(/.test(fnSrc(verSrc, "verDateDay"))
+        && /verDateDay\(/.test(fnSrc(verSrc, "verPaintTrigger")) && !/trStamp|verDateShort|verDateLong/.test(verSrc) && (verSrc.match(/trMD\(/g) || []).length === 1);
     }
     // 一版 → 兩版:key 變了,回目前版、下次打開是比較列
     {
@@ -291,13 +435,13 @@ const constSrc = (src, name) => { const m = new RegExp("const " + name + " = [\\
       const v2 = { counter: 2, current: 2, items: [itE(1, "2026-09-20"), itE(2, "2026-09-27")] };
       const a = open("zh", v2, { end: "2026-09-28" }), w = wins(a)[0], row = rows(a)[0];
       ok("說明句:頁面終點較新 → 只有目前那一列多一句,是列內最後一個子元素(第一行 → 數字 → 說明句)", wins(a).length === 1 && row.kids.map((k) => k.className).join() === "vmi-top,vmi-stats,vmi-win" && rows(a)[1].kids.map((k) => k.className).join() === "vmi-top,vmi-stats");
-      ok("說明句:zh 逐字,兩個日期各包 .mono,非互動(span、沒有 role / title / aria-* / tabindex / 事件)", w.textContent === "這一版存的是回測到 09/27 的結果；頁面會跟著新資料更新，現在到 09/28。"
+      ok("說明句:zh 逐字,兩個日期各包 .mono,非互動(span、沒有 role / title / aria-* / tabindex / 事件)", w.textContent === "這一版存的是回測到 09/27 的結果。頁面會跟著新資料更新，現在到 09/28。"
         && w.kids.filter((k) => typeof k !== "string").map((k) => k.tagName + "." + k.className + "=" + k.textContent).join() === "span.mono=09/27,span.mono=09/28"
         && w.tagName === "span" && Object.keys(w.attrs).length === 0 && w.tabIndex === undefined && Object.keys(w.on).length === 0);
       ok("說明句:在 menuitem 裡面,併進那一列的可及名稱;數字照舊是存下來的那組", row.attrs.role === "menuitem" && row.textContent.endsWith("現在到 09/28。") && row.all((k) => k.className === "v mono")[0].textContent === "+12.00%");
       const e = open("en", v2, { end: "2026-09-28" });
       ok("說明句:en 逐字", wins(e)[0].textContent === "Saved with data through 09/27. The page keeps updating with new data, now through 09/28.");
-      ok("說明句:跨年帶年份", wins(open("zh", { counter: 1, current: 1, items: [itE(1, "2026-12-30")] }, { end: "2027-01-02" }))[0].textContent === "這一版存的是回測到 2026/12/30 的結果；頁面會跟著新資料更新，現在到 2027/01/02。");
+      ok("說明句:跨年帶年份", wins(open("zh", { counter: 1, current: 1, items: [itE(1, "2026-12-30")] }, { end: "2027-01-02" }))[0].textContent === "這一版存的是回測到 2026/12/30 的結果。頁面會跟著新資料更新，現在到 2027/01/02。");
       ok("說明句:同一天 / 頁面沒有回測 / 資料還在載入 / end 不是字串 → 不出", [open("zh", v2, { end: "2026-09-27" }), open("zh", v2, null), open("zh", v2, undefined), open("zh", v2, { end: "2026-09-28" }, { pending: true }), open("zh", v2, { end: 20260928 })].every((r) => wins(r).length === 0));
       const d = open("zh", Object.assign({}, v2, { drift: true }), { end: "2026-09-28" }, { amounts: { momo: 100 } });
       ok("說明句:同列有「檔案已改」→ 原因句 → 數字 → 說明句", rows(d)[0].kids.map((k) => k.className).join() === "vmi-top,vmi-warn,vmi-stats,vmi-win");
@@ -324,7 +468,7 @@ const constSrc = (src, name) => { const m = new RegExp("const " + name + " = [\\
         r.F.verRestoreAsk();
         const box = r.boxes[0];
         ok("還原確認框:標題 / 兩段改寫 / 另存那句每次都講(cf-note)/ 主鈕「還原」",
-          box.title === "還原成 v2" && box.lines.join("|") === "策略檔會換回 v2 的程式碼，v2 回到目前版本，不會多一個版號。|頁面先顯示 v2 存下的結果，同時用最新資料重跑一次回測，跑完數字會更新。v3 留在清單裡，之後還能回去。"
+          box.title === "還原成 v2" && box.lines.join("|") === "策略檔會換回 v2 的程式碼，v2 回到目前版本，不會多一個版號。|先顯示 v2 存下的結果，同時用最新資料重跑回測。v3 留在清單裡，之後還能回去。"
           && box.extra.className === "cf-note" && box.extra.textContent === "策略檔裡還沒回測過的修改，會先另存一份。" && box.ok === "還原" && box.env === undefined);
         box.onOk();
         ok("按下確認:送 version_restore {name, n}(不經 agent、不送聊天)", JSON.stringify(r.sent) === '[["version_restore",{"name":"momo","n":2}]]');
@@ -332,9 +476,9 @@ const constSrc = (src, name) => { const m = new RegExp("const " + name + " = [\\
         ok("當下:回到目前版畫法、觸發器「v2 目前」、時光機橫幅收起、重跑狀態列出來", r.S.open === null && r.S.data.current === 2 && r.E["ver-trig-n"].textContent === "v2" && r.E["ver-trig-l"].textContent === "目前"
           && r.E["ver-banner"].hidden === true && bar(r).hidden === false);
         ok("重跑狀態列:圓環 + 一句(v2 包粗體 mono),沒有鈕、不給百分比", bar(r).kids.length === 1 && bar(r).kids[0].kids[0].className === "spin16" && bar(r).kids[0].kids[0].attrs["aria-hidden"] === "true"
-          && bar(r).textContent === "已回到 v2，先顯示它當初存的結果；正在用最新資料重跑回測，跑完會更新。" && bar(r).kids[0].kids[1].kids.some((k) => k.tagName === "b" && k.className === "mono" && k.textContent === "v2"));
+          && bar(r).textContent === "已回到 v2，先顯示它當初存的結果。正在用最新資料重跑回測，跑完會更新。" && bar(r).kids[0].kids[1].kids.some((k) => k.tagName === "b" && k.className === "mono" && k.textContent === "v2"));
         ok("重跑中:說明句收起、送上雲端 / 拉回收起、轉出不算時光機、回測數字交給 versions.js 畫 blob", r.E["rp-desc"].hidden === true && r.E["rp-act"].hidden === true && r.F.verHidesAct() === true
-          && r.F.verHolds(r.B) === true && r.F.verShowTab("bt") === true && r.E["rp-nobt"].textContent === "回測重跑完就有進出場紀錄；參數掃描與樣本外驗證要再跑一次。");
+          && r.F.verHolds(r.B) === true && r.F.verShowTab("bt") === true && r.E["rp-nobt"].textContent === "回測重跑完就有進出場紀錄。參數掃描、樣本外驗證、成交測試要再跑一次。");
         ok("重跑中:比較框預設 A = 版號最大、不是目前的那一版(v3),B = 目前(v2)", (r.F.vcOpen(), r.E["vc-a"].value === "3" && r.E["vc-b"].value === "2"));
         ok("重跑中:選單裡 windowNote 不出、「目前」徽章掛在 v2", (r.B.data.stats = { end: "2099-01-01" }, r.F.verMenuOpen(false), r.E["ver-menu"].all((k) => k.className === "vmi-win").length === 0)
           && r.E["ver-menu"].all((k) => /vtag cur/.test(k.className)).length === 1 && menuItems(r.E["ver-menu"])[1].all((k) => /vtag cur/.test(k.className)).length === 1);
@@ -347,6 +491,8 @@ const constSrc = (src, name) => { const m = new RegExp("const " + name + " = [\\
         r.B.data.versions = it3();
         r.acks[0]({ ok: true, result: { n: 2, inplace: true, backed_up: false, rerun: "started" } }); await flush();
         ok("ack 成功才記 version_restore;畫面不動;開始算 2 分鐘", r.tracked.filter((x) => x === "version_restore").length === 1 && r.S.data.current === 2 && r.F.VO.get("local|momo").ackAt > 0);
+        // 0.1.23:側欄那一列的名字跟著版本走,還原不經回合 → ack 成功當下重讀側欄、重建列後接回選取(不等回合結束的 stratRefresh)
+        ok("ack 成功:重讀側欄(stratRefresh(false))並 stratSelect(name, true) 接回選取;ack 之前不動", JSON.stringify(r.refreshed) === '["list",["sel","momo",true]]' && /armed\(\); verSideRefresh\(side, name\); return;/.test(fnSrc(verSrc, "verDoRestore")));
         ok("重跑中有輪詢(這台電腦 2 秒)", r.F.VP.local && r.F.VP.local.name === "momo" && r.timers.some(([, ms]) => ms === 2000));
         ok("輪詢上限從 ack 起算,蓋過機器端最晚結束(restore 120 秒 + 重跑 15 分 + 餘裕)", r.F.VP.local.until - Date.now() > 18 * 60000);
         // 報告跟上:current 2 + rerun running → 疊層拿掉
@@ -364,6 +510,16 @@ const constSrc = (src, name) => { const m = new RegExp("const " + name + " = [\\
         }
         ok("完成:rerun 消失 → 狀態列收掉、讀屏唸完成句、輪詢停、說明句回來、送上雲端照常", bar(r).hidden === true && r.said.join() === "v2 的回測已用最新資料重跑完。" && r.F.VP.local === null
           && r.E["rp-desc"].hidden === false && r.F.verHidesAct() === false && r.F.verHolds(r.B) === false && r.E["rp-act"].hidden === false);
+        await flush();
+        ok("完成:輪詢看到結果而停下的那一刻再重讀一次側欄(頁首那條 verPollEnsure 與 verPollTick 自己那條都接;封頂的佔位不算)", JSON.stringify(r.refreshed) === '["list",["sel","momo",true],"list",["sel","momo",true]]'
+          && /verPollStop\(side\); verSideRefresh\(side, B\.name\); \} return; \}/.test(fnSrc(verSrc, "verPollEnsure")) && /&& !VP\[side\]\.capped\)/.test(fnSrc(verSrc, "verPollEnsure"))
+          && /verPollStop\(side\); verSideRefresh\(side, P\.name\);/.test(fnSrc(verSrc, "verPollTick")));
+        {   // 人已經切去別頁(#rp 藏著):側欄照重讀,但不 stratSelect 把人拉回策略頁
+          const h = rig("zh", "momo", it3({ current: 2, rerun: { n: 2, status: "running", at: 5 } }));
+          h.$("rp").hidden = true; h.B.data.versions = it3({ current: 2 }); h.env.window.blave.loadStrategy = async () => h.B.data;
+          await h.F.verPollTick("local", h.F.VP.local); await flush();
+          ok("完成時頁藏著:只重讀側欄、不接回選取(不拉回策略頁)", h.F.VP.local === null && JSON.stringify(h.refreshed) === '["list"]');
+        }
       }
       // 沒完成 + 再跑一次
       {
@@ -396,7 +552,12 @@ const constSrc = (src, name) => { const m = new RegExp("const " + name + " = [\\
         const r = await rolled({ ok: false, error: "ValueError: NO_VERSION: momo has no v2" });
         ok("回滾:焦點交給重新出現的「還原成這一版」(設計稽核 S1)", doc.activeElement === r.E["ver-restore"]);
         ok("NO_VERSION → 回滾到時光機看 v2(橫幅兩顆鈕)+ 原因行 rsErrGone;不記埋點", r.S.open === 2 && r.S.data.current === 3 && r.E["ver-banner"].hidden === false && bar(r).hidden === true
-          && errLine(r).hidden === false && errLine(r).textContent === "主機上已經沒有 v2（只保留最近 20 版），這一版只能看、不能還原。" && !r.tracked.includes("version_restore"));
+          && errLine(r).hidden === false && errLine(r).textContent === "主機上已經沒有 v2（只保留最近 30 版），這一版只能看、不能還原。" && !r.tracked.includes("version_restore"));
+        { const el = errLine(r), keep = r.S.err; r.S.err = { key: "busy.restore", v: 2 }; r.F.verPaintErr(r.S);
+          const fixed = el.all((k) => k.dataset.fix === "view").length; el.dataset.busy = "1";   // 真的 busyFixLink 會在這裡記 data-busy(假的只掛鈕)
+          r.S.err = keep; r.F.verPaintErr(r.S);
+          ok("稽核 v027-integ2:原因行從回合中那句(busy.restore)換成別的原因時拿掉 data-busy,回合結束不會把它一起收(同 b920ac9)",
+            fixed === 1 && !("busy" in el.dataset) && el.hidden === false && /v2/.test(el.textContent)); }
         r.F.verBack();
         ok("…離開時光機,原因行收掉", errLine(r).hidden === true);
       }
@@ -455,6 +616,8 @@ const constSrc = (src, name) => { const m = new RegExp("const " + name + " = [\\
         ok("雲端有金額又是舊 lib → 守門框先(分岔不需要新 lib)", cg.boxes[0].title === "這個策略正在下單");
         const cl = tm(rig("zh", "momo", it3(), null, { cloud: true }), 2); cl.F.verRestoreAsk(); cl.boxes[0].onOk();
         ok("雲端 inplace:true → 還原確認框 → 同一條指令(走 cloud 那一袋的 api)、輪詢 5 秒", cl.boxes[0].title === "還原成 v2" && cl.sent.length === 1 && cl.F.VP.cloud && cl.timers.some(([, ms]) => ms === 5000));
+        cl.acks[0]({ ok: true, result: { n: 2, inplace: true, rerun: "started" } }); await flush(); await flush();
+        ok("雲端 ack 成功:側欄清單在主行程那份狀態裡 → 叫 cloudRefresh、標 cloudDirty、立刻 trPoll 一輪;不碰這台電腦的 stratRefresh", JSON.stringify(cl.refreshed) === '["cloud","poll"]' && cl.env.ENV.cloudDirty === true);
         const lo = tm(rig("zh", "momo", it3({ inplace: undefined })), 2); lo.F.verRestoreAsk();
         ok("這台電腦不出更新框(lib 跟 app 同包)", lo.boxes[0].title === "還原成 v2" && lo.boxes[0].lines.length === 2);
       }
@@ -526,17 +689,18 @@ const constSrc = (src, name) => { const m = new RegExp("const " + name + " = [\\
         const btn = bar(r).kids[1]; btn.setAttribute("aria-disabled", "true");
         btn.click();
         const note = bar(r).kids[2];
-        ok("S8:回合中點「再跑一次」→ 不送指令,原因(turn.busy)寫在狀態列句子下方那一行", r.sent.length === 0 && note.id === "ver-rerun-busy" && note.hidden === false && note.className === "vb-err"
-          && note.textContent === zh["turn.busy"] && note.kids[0].className === "fault-mark");
+        ok("S8:回合中點「再跑一次」→ 不送指令,原因(busy.rerun)＋「查看」寫在狀態列句子下方那一行;記 lock_perf(busyHit rerun)", r.sent.length === 0 && note.id === "ver-rerun-busy" && note.hidden === false && note.className === "vb-err"
+          && note.kids[1].textContent === zh["busy.rerun"] && note.kids[0].className === "fault-mark" && note.kids[2].dataset.fix === "view" && r.hits.join() === "rerun");
         r.F.verBusy();
         ok("S8:回合結束(verBusy 解鎖)→ 那一行收掉", note.hidden === true);
-        ok("S8:「還原成這一版」回合中被點 → 原因寫進橫幅的原因行(同一條 recipe)", /S\.err = \{ key: "turn\.busy", v: S\.open \}; verPaintErr\(S\)/.test(verSrc));
+        ok("S8:「還原成這一版」碰這一支的回合中被點(Wei 11-03 縮到同一支)→ 原因 busy.restore 寫進橫幅的原因行(同一條 recipe)＋「查看」、記 lock_restore",
+          /S\.err = \{ key: "busy\.restore", v: S\.open, sid: verTurnOf\(rpBag\(\)\) \}; verPaintErr\(S\);[^\n]*\n\s*busyHit\("restore"\);/.test(verSrc) && /if \(S\.err\.key === "busy\.restore"\) \{[^\n]*busyFixLink\(el, "view"\); \}/.test(fnSrc(verSrc, "verPaintErr")));
       }
       ok("S3:沒完成那一列、回滾原因行的 fault 記號對齊首行中線(margin-top 8px),圓環維持 1px",
         /\.vr-t \.fault-mark, \.vb-err \.fault-mark \{ flex: none; margin-top: 8px; \}/.test(fs.readFileSync(path.join(R, "versions.css"), "utf8")) && /\.vr-t \.spin16 \{ flex: none; margin-top: 1px; \}/.test(fs.readFileSync(path.join(R, "versions.css"), "utf8")));
       ok("S6:守門框第 2 步改成用戶看得懂的字;給 agent 的分岔訊息照舊保留 state.json", zh["ver.guardS2"] === "新策略先跑一次回測和一次訊號，讓它算出現在該持有的部位"
         && en["ver.guardS2"] === "Backtest the new strategy and run one signal so it works out the position it should hold now" && zh["ver.msgFork"].includes("state.json"));
-      ok("選單小標新字", zh["ver.menuLbl"] === "版本（改過程式碼的回測各留一版）" && en["ver.menuLbl"] === "Versions (one per backtested code change)");
+      ok("選單小標只留「版本」(設計 strategy-versions-current:括號那句只有一版時已有引導句在講)", zh["ver.menuLbl"] === "版本" && en["ver.menuLbl"] === "Versions");
       ok("時光機凍結分頁那句新字(指向還原鈕)", zh["ver.frozenTab"] === "這一版沒留逐筆紀錄。還原成這一版會用最新資料重跑，跑完就有。");
       const appSrc = fs.readFileSync(path.join(R, "app.js"), "utf8"), hoSrc = fs.readFileSync(path.join(R, "handoff.js"), "utf8"), html = fs.readFileSync(path.join(R, "index.html"), "utf8");
       ok("接線:重畫報告的分頁由 rpTab 決定(重跑中不被拉到程式碼);hoPaint 問 verHidesAct;狀態列 role=status、跟橫幅同一槽",

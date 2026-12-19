@@ -68,14 +68,14 @@ function rptStoredSince(sinceMs, list) { const s = Math.floor(sinceMs / 1000) - 
 /* ── 純邏輯到此 ── */
 
 const RPT = { bags: { local: rptNewBag(), cloud: rptNewBag() }, data: { local: null, cloud: null }, failed: { local: false, cloud: false }, skel: { local: false, cloud: false },
-  seq: { local: 0, cloud: 0 }, readSeq: 0, docs: new Map(), pending: { local: null, cloud: null }, turnAt: null, cloudTurn: null, cloudRes: [], noNew: null, poll: null, sending: false, fail: false, opener: null, paintedEnv: null,
-  busyTold: false };   // 回合中點過停用的「新增報告」:那句「上一輪還在跑。」留到回合結束(rptSync 清)   // pending 每袋一份(雲端輪詢中送本機的不互蓋);fail = 上一次送出失敗:腳那一句留到下次送出 / 關框
+  seq: { local: 0, cloud: 0 }, readSeq: 0, docs: new Map(), pending: { local: null, cloud: null }, turnAt: null, cloudTurn: null, cloudRes: [], noNew: null, noNewSid: null, poll: null, sending: false, fail: false, opener: null, paintedEnv: null,
+  busyTold: false, mark: false };   // 回合中點過停用的「新增報告」:那句「上一輪還在跑。」留到回合結束(rptSync 清)   // pending 每袋一份(雲端輪詢中送本機的不互蓋);fail = 上一次送出失敗:腳那一句留到下次送出 / 關框
 const RPT_DOCS_MAX = 8;   // 讀過的本體留幾份(回清單再進同一份不重抓;換語言整組清掉——渲染出來的字是 i18n 過的)
 function rptNewBag() { return { open: false, reading: null, scroll: 0, row: null, shown: RPT_PAGE }; }
 const rptBag = (env) => RPT.bags[(env || libEnv()) === "cloud" ? "cloud" : "local"];
 const rptVisible = (env) => !$("rpt").hidden && libEnv() === env;
 function rptCtx(env) {
-  return { running: typeof running !== "undefined" && running === true, env, cloud: env === "cloud" ? libCloud() : null, pending: !!RPT.pending[env] };
+  return { running: false, env, cloud: env === "cloud" ? libCloud() : null, pending: !!RPT.pending[env] };   // 回合中不再擋〔問〕／新增報告:另開分頁送(csSendAway)
 }
 // 渲染器要的字串包(web REPORT_I18N 的 15 個 key):{where} 先代好再交進去,渲染器不改
 function rptI18n(env) {
@@ -87,8 +87,10 @@ function rptI18n(env) {
 
 /* ── 開 / 關 ──────────────────────────────────────────── */
 async function rptOpen() {
+  if (typeof udLeave === "function") udLeave();   // 資料頁與報告互斥(renderer/userdata.js)
   const B = rptBag();
-  if (typeof trLeave === "function") trLeave();
+  if (B.reading) { B.reading = null; ++RPT.readSeq; }   // 從別頁進來落清單;結果卡要開某一份的(results.js)接著自己 rptShowRead
+  if (typeof trLeave === "function") trLeave(libEnv());
   if (typeof libLeave === "function") libLeave();
   if (libEnv() === "local") { if (typeof stratSelect === "function") await stratSelect(null); }
   else if (typeof rpCloudSelect === "function") await rpCloudSelect(null);
@@ -97,30 +99,49 @@ async function rptOpen() {
   envShowMain();
   rptLoad(libEnv(), false);
   rptFocusHome();
-  if (libEnv() === "local") $("rpt-nav-new").hidden = true;   // 進來就看到了:記號收掉
+  rptMarkSet(false);   // 進來就看到了:記號收掉(本機與雲端的新報告共用這一個記號,哪一邊進來都收)
   libTrack("reports_list");
   return true;
 }
 // 焦點:進清單落在「新增報告」;那顆鈕停用時退到 #rpt-h;閱讀層在返回鈕
 function rptFocusHome() {
   const B = rptBag();
-  const h = B.reading ? $("rpt-back") : !$("rpt-ask").disabled ? $("rpt-ask") : $("rpt-h");   // 回合中的 aria-disabled 仍停得上去:落在它身上
+  const h = B.reading ? $("rpt-back") : $("rpt-fog-new") || (!$("rpt-ask").disabled ? $("rpt-ask") : $("rpt-h"));   // 回合中的 aria-disabled 仍停得上去:落在它身上
   if (h && h.offsetParent) h.focus();
 }
 // 選了策略 / 開自動下單 / 開策略庫:那一邊的報告收起來(中欄一次只有一個視圖)。trOpen 直接翻 DOM、不經 envShowMain,所以這裡自己收 #rpt
 function rptLeave(env) {
+  if (typeof udLeave === "function") udLeave();   // 資料頁(renderer/userdata.js)跟報告同一組互斥:離開報告的入口一律也收它
   const B = rptBag(env);
   if (!B.open) return;
   B.open = false; if (RPT.noNew === (env || libEnv())) RPT.noNew = null;
-  if (B === rptBag()) { $("rpt").hidden = true; $("rpt-nav").removeAttribute("aria-current"); }
+  if (B === rptBag()) $("rpt").hidden = true;
 }
 /* envShowMain(trade.js)的最後一步(libShowMain 之後):報告開著就蓋掉其餘視圖。gate = 雲端沒主機可看(開通頁),那時側欄入口也藏著 */
 function rptShowMain(gate) {
   const on = !gate && rptBag().open, was = !$("rpt").hidden;
-  if (on) { $("rp").hidden = true; $("tr").hidden = true; $("main-empty").hidden = true; $("lib").hidden = true; $("tr-nav").removeAttribute("aria-current"); $("lib-nav").removeAttribute("aria-current"); }
+  if (on) { $("rp").hidden = true; $("tr").hidden = true; $("po").hidden = true; $("main-empty").hidden = true; $("lib").hidden = true; $("tr-nav").removeAttribute("aria-current"); $("po-nav").removeAttribute("aria-current"); $("lib-nav").removeAttribute("aria-current"); }
   $("rpt").hidden = !on;
-  if (on) $("rpt-nav").setAttribute("aria-current", "page"); else $("rpt-nav").removeAttribute("aria-current");
   if (on && (!was || RPT.paintedEnv !== libEnv())) { rptPaint(); if (was) rptLoad(libEnv(), false); }   // 剛打開 / 切視角(兩邊都開著也要換成這一邊那袋)
+  if (typeof frLayout === "function") frLayout();   // 首開置中:envShowMain 兩個分支都以這支收尾,中欄排定了才判(renderer/firstrun.js,唯一一處判斷)
+}
+
+/* 新報告的記號(spec first-strategy-sidebar §A5):一個旗標,畫在左下第一格與選單「報告」那一列(app.js amFirstPaint)。何時亮、何時清照舊 */
+function rptMarkSet(on) {
+  if (RPT.mark === !!on) return;
+  RPT.mark = !!on;
+  if (typeof amFirstPaint === "function") amFirstPaint();
+}
+/* 左下選單「報告」(§A2):先判這個視角擋不擋,再判報告頁開沒開,命中就停。
+   擋著而且有一支等著送上雲端(「準備好了」,或主機還沒好時 hoAsk 先記下的那支):什麼都不做,切視角會讓 envSwitch 把它清掉。
+   其餘擋著的(雲端沒主機、沒登入、啟動中、讀不到)先切回這台電腦,切不了(框開著、組字中)就不動——直接 rptOpen 會把雲端那袋標成開著、
+   清掉點、多記一筆 reports_list,畫面卻不動 */
+async function rptMenuGo() {
+  const gate = typeof envGated === "function" ? envGated() : null;
+  if (gate && typeof hoPendingId === "function" && hoPendingId()) return;
+  if (gate) { if (!envSwitchGuarded("local")) return; }
+  else if (rptBag().open) { sideReclick(() => rptLeave(), rptBag().reading ? rptBack : null); return; }   // 閱讀層先回清單;清單再按 = 回首頁
+  if (await rptOpen()) trackFeature("side_menu_rpt");
 }
 
 /* ── 資料 ─────────────────────────────────────────────── */
@@ -144,7 +165,7 @@ async function rptLoad(env, force) {
   if (r && Array.isArray(r.reports) && (env === "local" || r.code === "OK")) RPT.data[env] = rptSort(r.reports, env);
   else RPT.failed[env] = true;   // 手上有舊清單就照畫舊的;沒有才畫「讀不到」
   if (!rptVisible(env) || rptBag(env).reading) return true;
-  if (prev !== JSON.stringify(RPT.data[env]) || RPT.failed[env]) rptPaintList(); else rptPaintTools();   // 沒變就不重畫列(捲動、焦點都留著)
+  if (prev !== JSON.stringify(RPT.data[env]) || RPT.failed[env]) rptPaintList(); else rptPaintHead();   // 沒變就不重畫列(捲動、焦點都留著)
   return true;
 }
 // 登入 / 登出 / 換帳號(app.js 在 hasToken 翻轉的地方叫):雲端那一袋是這個帳號的,作廢;開著就立刻重問
@@ -158,8 +179,8 @@ function rptInvalidate() {
 }
 // 回合開始 / 結束(running 變了):工具列的鈕與那一行就地重畫;新增報告框開著也跟著
 function rptSync() {
-  if (!(typeof running !== "undefined" && running === true)) RPT.busyTold = false;   // 清在這裡、不在 rptPaintTools:忙碌中也會重畫
-  if (!$("rpt").hidden && !rptBag().reading) rptPaintTools();
+  if (!csAnyTurn()) RPT.busyTold = false;   // 清在這裡、不在 rptPaintTools:忙碌中也會重畫
+  if (!$("rpt").hidden && !rptBag().reading) rptPaintHead();
   if (!$("rpn-scrim").hidden) rptNewPaint();
 }
 // 換語言(app.js applyStatic):清單 / 閱讀頁都是 t() 現組的字;讀過的本體整組丟掉重畫
@@ -186,19 +207,21 @@ const rptListShown = (env) => rptVisible(env) && !rptBag(env).reading;
 function rptTurnEnd(rt) {
   const ct = RPT.cloudTurn;
   RPT.cloudTurn = null;
+  // 框送出的那份只由送出那一條的結束收(對話分頁並行:別條先結束不算「這一輪沒寫出報告」)
+  const mine = (q) => !!q && (!q.sid || q.sid === sessionId);
   if (ct && ct.touched && !RPT.pending.cloud) RPT.pending.cloud = { env: "cloud", since: ct.at, auto: true };
   if (rt && ct && RPT.pending.cloud) RPT.cloudRes.push({ rt, at: ct.at });
-  if (RPT.pending.cloud && !RPT.poll) rptCloudPollStart(RPT.pending.cloud);   // 已在輪詢就不重開 10 分鐘窗(用戶接著聊天,每一輪都會到這裡)
-  const p = RPT.pending.local, since = RPT.turnAt;
+  if (mine(RPT.pending.cloud) && !RPT.poll) rptCloudPollStart(RPT.pending.cloud);   // 已在輪詢就不重開 10 分鐘窗(用戶接著聊天,每一輪都會到這裡)
+  const p = mine(RPT.pending.local) ? RPT.pending.local : null, since = RPT.turnAt;
   RPT.turnAt = null;
   if (!p && since == null) return Promise.resolve([]);
-  if (p) { RPT.pending.local = null; rptPaintTools(); }
+  if (p) { RPT.pending.local = null; rptPaintHead(); }
   return rptLoad("local", true).then((applied) => {
     if (!applied) return [];   // 被更新的一趟蓋過:那一趟自己會畫,這裡不拿舊資料下結論
     const fresh = p ? rptNewEntries(p.before, RPT.data.local) : rptWrittenSince(since, RPT.data.local);
-    if (!fresh.length) { if (p) { RPT.noNew = "local"; rptSync(); } return []; }   // 「沒多出報告」的灰字只回應框送出的那一輪;一般對話沒寫報告是常態
+    if (!fresh.length) { if (p) { RPT.noNew = "local"; RPT.noNewSid = p.sid || null; rptSync(); } return []; }   // 「沒多出報告」的灰字只回應框送出的那一輪;一般對話沒寫報告是常態
     RPT.noNew = null;
-    if (!rptListShown("local")) $("rpt-nav-new").hidden = false;
+    if (!rptListShown("local")) rptMarkSet(true);
     rptSync();
     return fresh.map((r) => resReportItem(r, "local", rptKey(r)));
   });
@@ -226,7 +249,7 @@ async function rptCloudPollTick() {
       const to = (at === null ? null : waiting.filter((x) => x.at <= at).pop()) || waiting[0];
       if (to) resAdd(to.rt, [resReportItem(r, "cloud", rptKey(r))]);
     });
-    if (!rptListShown("cloud")) $("rpt-nav-new").hidden = false;
+    if (!rptListShown("cloud")) rptMarkSet(true);
     rptSync();
     return;
   }
@@ -243,12 +266,49 @@ function rptPaint() {
   if (reading) { $("rpt-rows").textContent = ""; $("rpt-state").hidden = true; $("rpt-state").textContent = ""; rptFetch(env, B.reading); }
   else { $("rpt-read").textContent = ""; rptPaintList(); $("rpt-body").scrollTop = B.scroll || 0; }
 }
+/* 空清單的 Setup fog:請求回來、確定是空,而且現在按得下去才上霧。agent 寫作中、主機停了／逾時沒有第一步可做、重讀失敗,照舊一行字(canon › Setup fog › 不用);
+   訊息槽有「這一輪沒有產出新報告」時也是:狀態句與引導不並存(文案密度 #5) */
+function rptFogOn(env) {
+  const data = RPT.data[env];
+  if (!data || data.length || RPT.noNew === env || RPT.failed[env]) return false;
+  const st = rptAskState(rptCtx(env));
+  return st === "free" || st === "busy";
+}
+// 狀態變了要不要換霧／字:工具列就地重畫不動列,霧上霧下那一刻才重畫清單
+function rptPaintHead() {
+  if (rptFogOn(libEnv()) !== !!$("rpt-fog-new")) rptPaintList(); else rptPaintTools();
+}
+// 回合中同工具列那顆:aria-disabled + title,點了才把那句寫進 rpt-msg
+function rptFogBtnSync(b, st) {
+  if (st === "busy") { b.setAttribute("aria-disabled", "true"); b.title = t("turn.busy"); }
+  else { b.removeAttribute("aria-disabled"); b.removeAttribute("title"); b.removeAttribute("aria-describedby"); }
+}
+function rptFog(st) {
+  const fog = libEl("div", "fog rpt-fog"), under = libEl("div", "fog-under"), card = libEl("div", "fog-card");
+  under.setAttribute("aria-hidden", "true"); under.inert = true;
+  [["rpt.fogRow.a", "2026-01-05 09:00", "performance"], ["rpt.fogRow.b", "2026-01-02 14:30", "morning"], ["rpt.fogRow.c", "2025-12-29 08:45", "research"]].forEach(([k, stamp, type]) => {
+    const r = libEl("div", "rpt-row"), m = libEl("div", "m");
+    m.append(libEl("span", "mono", stamp), " · " + t(rptTypeKey(type)));
+    r.append(libEl("div", "t", t(k)), m); under.appendChild(r);
+  });
+  const b = libEl("button", "btn-fill", t("rpt.ask")); b.type = "button"; b.id = "rpt-fog-new";
+  rptFogBtnSync(b, st);
+  b.addEventListener("click", () => {
+    if (b.getAttribute("aria-disabled") === "true") { rptBusyTell(); b.setAttribute("aria-describedby", "rpt-msg"); return; }
+    libTrack("rpt_fog_new"); rptNewOpen(b);
+  });
+  card.append(libEl("p", "", t("rpt.fogNew")), b);
+  fog.append(under, card);
+  return fog;
+}
 // 回傳訊息槽有沒有字:有字時空狀態不畫引導(一個容器一個訊息槽)
 function rptPaintTools() {
   const env = libEnv(), data = RPT.data[env], n = data ? data.length : 0, count = $("rpt-count");
   count.textContent = t(n === 1 ? "rpt.count.one" : "rpt.count.other", { n: String(n) });
   count.classList.toggle("is-zero", n === 0);   // 0 份藏字留位
   const st = rptAskState(rptCtx(env)), ask = $("rpt-ask");
+  ask.hidden = rptFogOn(env);   // 同一個動作只出現一次(canon › Setup fog)
+  const fogBtn = $("rpt-fog-new"); if (fogBtn) rptFogBtnSync(fogBtn, st);
   // 回合中「點了才講」(同策略庫主鈕、策略版本):aria-disabled + title,點了才把那句寫進 rpt-msg;其餘停用態照舊原生 disabled + 常駐句
   ask.disabled = st !== "free" && st !== "busy";
   if (st === "busy") { ask.setAttribute("aria-disabled", "true"); ask.title = t("turn.busy"); }
@@ -256,22 +316,25 @@ function rptPaintTools() {
   $("rpt-ask-t").textContent = t(st === "pending" ? "rpt.asking" : "rpt.ask");
   $("rpt-ask").querySelector("svg").hidden = st === "pending";   // 「agent 寫作中…」不是動作,＋ icon 收掉
   const msg = $("rpt-msg");
+  // 送出的那一條知道是哪一條(這台電腦):右邊可能已換到別的分頁,給〔查看〕切回那一條,句子不再講「右邊的對話」(QA 0159 R5-7)
+  const noNewSid = env === "local" && typeof busyView === "function" ? RPT.noNewSid || null : null;
   let text = null, err = false;
   if (st === "pending") text = t("rpt.note.pending");
   else if (st === "busy") text = RPT.busyTold ? t("turn.busy") : null;
   else if (st === "stopped" || st === "stale") text = t(st === "stopped" ? "ho.gate.stopped" : "ho.gate.stale");
-  else if (RPT.noNew === env) { text = t("rpt.err.noNew"); err = true; }
+  else if (RPT.noNew === env) { text = t(noNewSid ? "rpt.err.noNewView" : "rpt.err.noNew"); err = true; }
   msg.textContent = ""; msg.className = "rpt-msg" + (err ? " err" : ""); msg.hidden = !text && st !== "busy";
   // 忙碌態訊息槽空著也不藏、先掛好 role=status:帶著內容才出現的 live region 讀屏常常不唸
   if (st === "busy") msg.setAttribute("role", "status"); else msg.removeAttribute("role");
   if (!text) return false;
   if (err) { const m = libEl("span", "fault-mark"); m.setAttribute("aria-hidden", "true"); msg.appendChild(m); }   // 灰記號:不是錯誤,是「沒發生」
   msg.appendChild(libEl("span", "", text));
+  if (err && noNewSid) { const go = libEl("button", "btn-quiet", t("busy.fix.view")); go.type = "button"; go.addEventListener("click", () => { trackFeature("rpt_nonew_view"); busyView(noNewSid); }); msg.append(" ", go); }
   return true;
 }
 // 回合中點了「新增報告」:把那句寫進工具列下的訊息槽(role=status 唸一次),鈕 describedby 指過去
 function rptBusyTell() {
-  RPT.busyTold = true;
+  RPT.busyTold = true; busyHit("send");
   rptPaintTools();
   $("rpt-ask").setAttribute("aria-describedby", "rpt-msg");
 }
@@ -288,6 +351,7 @@ function rptRow(r, current) {
 }
 function rptPaintList() {
   const env = libEnv(), B = rptBag(env), rows = $("rpt-rows"), state = $("rpt-state");
+  const fogFocus = document.activeElement && document.activeElement.id === "rpt-fog-new";
   rows.textContent = ""; state.hidden = true; state.textContent = ""; state.className = "rpt-state";
   const said = rptPaintTools();
   const data = RPT.data[env];
@@ -301,7 +365,12 @@ function rptPaintList() {
     }
     return;
   }
-  if (!data.length) {   // 空狀態(§1.4):置中、不在中間再放一顆鈕(填充動作是右上那顆);訊息槽有字時只剩名詞句
+  if (rptFogOn(env)) {
+    rows.appendChild(rptFog(rptAskState(rptCtx(env))));
+    if (fogFocus) $("rpt-fog-new").focus();
+    return;
+  }
+  if (!data.length) {   // 等得到東西、沒有第一步可做(寫作中、主機停了):置中一行;訊息槽有字時只剩名詞句
     state.hidden = false; state.className = "rpt-state rpt-empty";
     state.appendChild(libEl("p", "l1", t("rpt.empty")));
     if (!said) state.appendChild(libEl("p", "l2", t("rpt.emptyHint")));
@@ -332,6 +401,7 @@ function rptShowRead(id) {
   const B = rptBag();
   if (!B.reading) B.scroll = $("rpt-body").scrollTop;
   B.row = id; B.reading = id;
+  rptMarkSet(false);
   rptPaint(); $("rpt-body").scrollTop = 0;
   $("rpt-back").focus();
 }
@@ -386,7 +456,7 @@ function rptRender(env, doc, host) {
     e.append(m, libEl("span", "", t("rpt.readErr"))); box.appendChild(e); host.appendChild(box);
   }
 }
-/* 晨報 v2 與新聞管道的用量(product-telemetry 登記表):只在讀本機報告時從報告本身推——雲端的產出量在雲端 runs.jsonl。
+/* 晨報 v2 與新聞管道的用量(語意在 api/openclaw/desktop_telemetry_registry.json):只在讀本機報告時從報告本身推——雲端的產出量在雲端 runs.jsonl。
    id 是 recipe id + 日期(lib/report_bricks.build),v1 與 v2 同 id,所以 morning_* 只說「讀了一份內建範本晨報」、分不出版本;
    自組配方的 id 是任意 slug、跟 agent 自己 write_report 的分不開,不送。讀取時送 = 產出量的下界 */
 function rptTrackKind(rep) {
@@ -430,8 +500,14 @@ function rptNewPaint() {
   $("rpn-honest").textContent = t("rpt.new.honest");
   if (RPT.sending) return;
   const st = rptAskState(rptCtx(env));
-  $("rpn-send").disabled = st !== "free";
+  rptNewSendSync(st);
   $("rpn-msg").textContent = st === "busy" ? t("turn.busy") : st === "stopped" ? t("ho.gate.stopped") : st === "stale" ? t("ho.gate.stale") : st === "pending" ? t("rpt.note.pending") : RPT.fail ? t("modal.sendFailed") : "";
+}
+// 描述欄空著不能按,原因是說明句(canon 文案密度 #5);閘門的原因在 foot-msg,不掛
+function rptNewSendSync(st) {
+  const send = $("rpn-send"), blank = !$("rpn-desc").value.trim();
+  send.disabled = st !== "free" || blank;
+  if (st === "free" && blank) send.setAttribute("aria-describedby", "rpn-honest"); else send.removeAttribute("aria-describedby");
 }
 // 送出中:三顆都停用(送出後撤不回,取消沒有意義;首次裝引擎可能等一分鐘,不能讓人按了沒反應)
 function rptNewLock(on) { ["rpn-send", "rpn-cancel", "rpn-close"].forEach((id) => { $(id).disabled = on; }); }
@@ -450,6 +526,7 @@ function rptFillTpl(key) {
   d.value = t(key);
   d.style.height = "auto";
   d.style.height = Math.min(d.scrollHeight + d.offsetHeight - d.clientHeight, window.innerHeight * 0.5) + "px";
+  rptNewSendSync(rptAskState(rptCtx(libEnv())));
   d.focus();
 }
 // 送出(同策略庫 libSend):描述空著 → 焦點回欄、不送;閘門沒開 → 只更新那一句;成功(跑起來)才關框、記 pending、reports_ask(不在對話貼回音:鈕態＋訊息槽已講進度)
@@ -465,16 +542,16 @@ async function rptSend() {
   const fm = $("rpn-msg"), busy = libEl("span", "cf-busy"), sp = libEl("span", "spin16"); sp.setAttribute("aria-hidden", "true");
   busy.append(sp, t("rpt.new.sending")); fm.textContent = ""; fm.appendChild(busy);
   if (typeof paneSt !== "undefined" && paneSt.chat.off) paneToggle("chat", false);   // 聊天欄收著就先展開:過程在那裡回報
-  if (csTitle) csStartNew();
   const before = new Set((RPT.data[env] || []).map(rptKey));
   let ok = false;
-  try { ok = await submitMessage(msg, { note: rptNote(desc) }); } catch (_) { ok = false; }
+  let at = null;
+  try { const sp = csSendAway(msg, { note: rptNote(desc), src: "form" }); at = CS.away; ok = await sp; } catch (_) { ok = false; }
   RPT.sending = false;
   rptNewLock(false);
   if (!ok) { RPT.fail = true; rptNewPaint(); return; }   // 框留著、欄位不清、鈕回復,腳放那一句:讓人原樣重送
   fm.textContent = "";
   // 先記 pending、畫成原生 disabled 再關框:回合中鈕只是 aria-disabled,先關會把焦點還給它,緊接著停用焦點就掉到 body
-  RPT.pending[env] = { env, before }; RPT.noNew = null;
+  RPT.pending[env] = { env, before, sid: at && at.sid }; RPT.noNew = null;
   rptSync();
   rptNewClose();
   d.value = ""; d.style.height = "";
@@ -484,7 +561,6 @@ async function rptSend() {
 /* ── 接線(這支比 app.js 先載:只用 getElementById,不碰 app.js 的全域;handler 裡的才在點擊時取)── */
 (function rptWire() {
   const g = (id) => document.getElementById(id);
-  g("rpt-nav").addEventListener("click", () => { if (!rptBag().open) rptOpen(); else sideReclick(() => rptLeave()); });   // 再點一次 = 回 welcome;展開層蓋著時先收展開層(trade.js sideReclick)
   g("rpt-back").addEventListener("click", rptBack);
   g("rpt-ask").addEventListener("click", () => { if (g("rpt-ask").getAttribute("aria-disabled") === "true") { rptBusyTell(); return; } rptNewOpen(g("rpt-ask")); });
   g("rpt-rows").addEventListener("click", (e) => {   // 列會重畫:委派
@@ -494,6 +570,7 @@ async function rptSend() {
   ["click", "auxclick"].forEach((ev) => g("rpt-read").addEventListener(ev, rptExtLink));
   g("rpt-body").addEventListener("scroll", () => { const B = rptBag(); if (!B.reading) B.scroll = g("rpt-body").scrollTop; });
   g("rpn-modal").addEventListener("submit", (e) => { e.preventDefault(); rptSend(); });   // CSP form-action 'none':原生送出一律擋
+  g("rpn-desc").addEventListener("input", () => { if (!RPT.sending) rptNewSendSync(rptAskState(rptCtx(libEnv()))); });
   g("rpn-cancel").addEventListener("click", () => rptNewClose());
   g("rpn-close").addEventListener("click", () => rptNewClose());
   g("rpn-scrim").addEventListener("mousedown", (e) => { if (e.target === g("rpn-scrim")) rptNewClose(); });

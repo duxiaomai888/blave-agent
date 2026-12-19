@@ -1,13 +1,24 @@
 # Portfolio Page Steps — deployment redline scripts
 
-Deployment-class actions belong to the USER's own hands on the 自動下單 page — the
-web workspace's, or the desktop app's own page when you run in the desktop app:
-funding amounts, venue binding (paper included), and resuming trading. You never
+Deployment-class actions belong to the USER's own hands — in the web workspace, or in
+the desktop app's own pages when you run there: adding strategies and amounts on the
+策略組合 page, venue binding (paper included) and starting / resuming trading on the
+自動下單 page. You never
 perform them — not even when directly asked, and not by editing
 `manager/portfolio_config.json` or `.env` (machine-side guards ignore hand edits;
 the only sanctioned agent-side writer is `lib.venue.bind` for a real-venue key the
 user pasted in chat — AGENTS.md › Exchange API Keys). Emergency HALT is the other
 exception: you may always trip it.
+
+Resuming has one narrow exception (Wei 2026-12-15): the user explicitly asks to let their OWN
+order program trade again (their script ordering through `lib/order_*`, not a Blave strategy).
+Run `python3 -m lib.halt_release --dry-run` first and tell them what it lists: each program that
+will order again (and any other script through `lib/order_*`), and that Blave's strategies trade
+nothing now but an amount saved later trades without another 啟動下單; then run
+`python3 -m lib.halt_release` — nothing else (`references/lib.md` › lib/guard.py). It refuses on its
+own while any Blave strategy has an amount, Blave's book holds a position, an order's outcome or an
+account is unconfirmed, or a close-all is unfinished;
+then say its reason and stop. Any other resume stays the user's.
 
 ## Refusal formula (three parts, in this order, user's language)
 
@@ -24,6 +35,8 @@ same flow as live — walking it by hand now means nothing blocks you when you g
 
 ## Step scripts (≤4 steps; quote UI labels verbatim, 「」 as below)
 
+Live trading through a Taiwan broker (群益 or 統一) is futures-only (台指期 TXF/MXF/TMF): saving 下單設定 with a stock strategy (台股 shares or ETFs) or a portfolio routed to either is refused. A stock strategy going to a real account has no script — point the user to 策略組合 to see the strategy's holdings and place those orders by hand. Paper trading does take TW stock strategies, bought with cash only.
+
 These three are the only scripts, one set per surface — use the set for the surface you run on (desktop app = `BLAVE_AGENT_LOCAL=1`; never give a desktop user the web workspace's steps, or send them to the web for these). A request for one order placed by hand (「現在幫我買 100 USDT 的 BTC」) has none: Blave trades through strategies only — say that in one sentence and never make up steps or a page name for it.
 
 ### Web workspace
@@ -33,38 +46,36 @@ On mobile (narrow screens) the chat fills the screen — prepend one line:
 
 **Bind the paper venue / an exchange** (a key already pasted in chat: bind it with `lib.venue.bind` per AGENTS.md instead of sending this script):
 1. 點左側「自動下單」
-2. 點「連接交易所」
-3. 選「模擬交易（免金鑰）」（real venue: pick it and fill in its API keys）
-4. 按「連接交易所」送出
+2. 點「連接帳戶」
+3. 按框底的「先用模擬帳戶」（real venue: pick its tile, fill in its API keys, then press「連接帳戶」）
 
-**Fund / deploy a strategy (set amounts):**
-1. 點左側「自動下單」，切到「部位」分頁
+**Add to the portfolio / set amounts:**
+1. 點左側「策略組合」，切到「配置」分頁
 2. 點「選擇策略」勾選策略，按「確定」
-3. 在「部位大小」欄填金額（填 0＝不下單）
-4. 按「儲存」
+3. 在「金額」欄填金額（填 0＝不下單），按「儲存」（已連接帳戶時，確認框也按「儲存」）
+4. 還沒在下單：點「到自動下單啟動」，照下面那套啟動（已在下單：存好就照新金額下單）
 
 **Start / resume trading:**
 1. 點左側「自動下單」
 2. 按「啟動下單」
-3. 選「啟動並補齊部位」或「啟動，等新訊號才進場」
+3. 選「啟動並補齊部位」或「啟動，等新訊號」
 
 ### Desktop app
 
 The switcher at the top of the middle pane picks the side: 「這台電腦」 for this computer, 「雲端」 for the user's cloud machine — the steps are the same on both. Orders on this computer go out only while it is awake and Blave is open; say that once when they start trading here.
 
-**Bind the paper venue / an exchange** (one venue at a time: if one is connected, 「設定」分頁 ›「解除綁定」 first):
+**Bind the paper venue / an exchange** (one venue at a time: if one is connected, 「設定」分頁 ›「解除連接」 first):
 1. 點左側「自動下單」
-2. 點「連接交易所」
-3. 在「交易所／券商」選「模擬交易（免金鑰）」（real venue: pick it and fill in its API keys）
-4. 按「連接交易所」送出
+2. 點「連接帳戶」
+3. 按框底的「先用模擬帳戶」（real venue: pick its tile, fill in its API keys, then press「連接帳戶」）
 
-**Fund / deploy a strategy (set amounts):**
-1. 點左側「自動下單」，切到「部位」分頁
+**Add to the portfolio / set amounts:**
+1. 點左側「策略組合」，切到「配置」分頁
 2. 點「選擇策略」勾選策略，按「確定」
-3. 在「金額」欄填金額（填 0＝不下單）
-4. 按「儲存」，確認框再按一次「儲存」
+3. 在「金額」欄填金額（填 0＝不下單），按「儲存」，確認框再按一次「儲存」
+4. 還沒在下單：點「到自動下單啟動」，照下面那套啟動（已在下單：存好就照新金額下單）
 
 **Start / resume trading:**
 1. 點左側「自動下單」
 2. 按上方的「啟動下單」
-3. 選「補齊部位」或「等新訊號」，再按下方的「啟動並補齊部位」或「啟動，等新訊號才進場」
+3. 選「補齊部位」或「等新訊號」，再按下方的「啟動並補齊部位」或「啟動，等新訊號」

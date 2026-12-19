@@ -5,6 +5,7 @@
 // IdP 帳戶面(mail.google.com 等)agent 導覽由 policy.agent() 擋(B-P1-1),OAuth 子視窗與用戶不受影響。
 // 跑法:node tests/check_shell_browser_oauth_popup.js(找不到 Electron 只跑靜態+stub 段)
 const path = require("path"), fs = require("fs"), os = require("os");
+const BT = require("./_browser_turn");
 const SHELL = path.join(__dirname, "..", "shell");
 const GATE = require("./_electron_gate");
 let red = 0; const ok = (n, c, d) => { console.log((c ? "PASS  " : "FAIL  ") + n + (c ? "" : "  " + JSON.stringify(d))); if (!c) red++; };
@@ -81,7 +82,7 @@ if (!process.versions.electron) {
     const bin = GATE.bin(SHELL);
     if (!bin) { process.exit(red ? 1 : 0); }
     const r = require("child_process").spawnSync(bin, [__filename], { stdio: "inherit" });
-    process.exit(red || r.status ? 1 : 0);
+    process.exit(red || r.status !== 0 ? 1 : 0);   // 被訊號結束時 status 是 null,也算紅
   })();
   return;
 }
@@ -116,7 +117,7 @@ app.whenReady().then(async () => {
   ses.setCertificateVerifyProc((_req2, cb) => cb(0));   // 只在測試裡:放行自簽
   await ses.setProxy({ proxyRules: "http=127.0.0.1:" + srv.address().port, proxyBypassRules: "<-loopback>" });
   const B = require(path.join(SHELL, "browser")).createBrowser({ electron, stateDir: path.join(tmp, "snaps"), getWin: () => win, uiLang: () => "en", track: () => {}, version: "test" });
-  await B.beginTurn(win, "desktop-oauth");
+  await BT.begin(B, win, "desktop-oauth");
   const ctx = { live: () => true };
   const call = async (n, a) => JSON.parse((await B._call(n, a || {}, ctx)).content[0].text);
 
@@ -184,6 +185,11 @@ app.whenReady().then(async () => {
   const v = win.contentView.children.find((c) => c.webContents && c.webContents.getURL().includes("site.test"));
   // 模擬 agent 窗口:直接標 agentActive 做不到(內部 Map),改走「沒接手+沒 agent 窗」=deny 已驗;
   // agent 分支的擋單由靜態斷言釘(by === "user" 才進 oauth)
+  // 先關分頁、等 webContents 真的銷毀才 app.exit:還在載的分頁不能留到結束途中才載入失敗
+  const pages = electron.webContents.getAllWebContents().filter((x) => x !== win.webContents && !x.isDestroyed());
+  B._oauth.close(); for (const tab of B._tabs.all()) B._tabs.close(tab.id);
+  await Promise.race([Promise.all(pages.map((x) => (x.isDestroyed() ? 0 : new Promise((r) => x.once("destroyed", r))))), sleep(5000)]);
+  ok("收尾:分頁的 webContents 都關掉了", pages.every((x) => x.isDestroyed()));
   console.log(red ? `\n${red} FAILED` : "\nALL PASS");
   app.exit(red ? 1 : 0);
 });

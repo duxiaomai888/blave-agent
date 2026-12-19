@@ -206,6 +206,7 @@ function createBrowser(o) {
     // 空文件(下面的 priming)的事件不算這一格的載入:只認網址(空文件的 did-stop-loading 可能在 priming 收掉之後才到),分頁物件的其他事件照常
     const priming = (u) => u === "about:blank" || (!!v.priming && !u);
     wc.setWindowOpenHandler(({ url }) => {
+      if (views.get(t.id) !== v) return { action: "deny" };   // 這一格已經關了(close 延到下一輪):不開任何東西
       // 稽核 S7:頁面自己開的 popup(不在 agent 動作窗口內、也不是用戶在操作)一律不開,不能拿來佔滿 8 格
       const by = agentActive(wc.id) ? "agent" : t.userControl ? "user" : null;
       // OAuth 例外(Wei 實測 Google 登入沒反應):白名單身分提供者放行成受控視窗(oauth.js,
@@ -269,7 +270,7 @@ function createBrowser(o) {
       if (t.status === "loading" || t.status === "ready") { emit("page_fail", { id: t.id, reason }); tabs.failed(t.id, reason); }
     });
     wc.on("render-process-gone", () => { if (t.status === "loading" || t.status === "ready") { emit("page_fail", { id: t.id, reason: "network" }); tabs.failed(t.id, "network"); } });
-    // 接手:用戶在展開的那一頁點或打字(agent 自己的輸入 300ms 內不算)
+    // 接手:用戶在展開的那一頁點或打字(agent 自己的輸入 600ms 內不算)
     wc.on("input-event", (_e, inp) => {
       if (v.agentInputting || Date.now() - v.agentInputAt < 600) return;
       if (inp.type !== "mouseMove") { v.userInputAt = Date.now(); v.userInputs = (v.userInputs || 0) + 1; }   // 用戶 3 秒內碰過這一頁 → 讀取帶不跟著捲;計數給 autoHandback 比前後
@@ -287,12 +288,13 @@ function createBrowser(o) {
     // 空文件的那幾個事件不算這一格的載入(v.priming);空文件約 40ms,最多等 1.5 秒
     v.priming = true;
     const primed = () => {
-      if (views.get(t.id) !== v) return;   // 等的期間被關掉了
+      if (views.get(t.id) !== v || wc.isDestroyed()) return;   // 等的期間被關掉了;app 結束、視窗關掉時分頁不經 destroyView 就死
       v.priming = false;
       try { wc.loadURL(t.url).catch(() => { /* did-fail-load 會處理 */ }); } catch (_) { tabs.failed(t.id, "network"); }
     };
+    // 空文件還沒載完就被關:loadURL 在銷毀途中才失敗,這時掛 debugger 會 CHECK、整個 app SIGTRAP(attach 本身也擋已銷毀的)
     v.primed = new Promise((res) => { setTimeout(res, 1500); try { wc.loadURL("about:blank").then(res, res); } catch (_) { res(); } })
-      .then(() => v.page.attach().catch(() => {})).then(primed);
+      .then(() => (views.get(t.id) === v ? v.page.attach().catch(() => {}) : null)).then(primed);
   }
   /* 還在載、但已經讀得到的頁提早算好(partial)。只管 agent 自己開的一般頁:搜尋分頁(可能是驗證頁)、用戶的頁、
      用戶接手中的頁、agent 不能去的網址都不量——那些頁不在這裡跑任何東西 */
@@ -323,7 +325,9 @@ function createBrowser(o) {
     if (expanded === t.id) expanded = null;
     v.page.detach();
     try { if (win && !win.isDestroyed()) win.contentView.removeChildView(v.view); } catch (_) { /* 已移除 */ }
-    try { v.wc.close(); } catch (_) { /* 已關 */ }
+    // close 延到下一輪:這裡常是從這一格自己的事件裡被叫到(did-fail-load → tabs.failed)。app 正在結束時 Electron 的 close
+    // 會同步刪掉 webContents,Chromium 還在通知觀察者 → CHECK 失敗、整個 app SIGTRAP
+    setImmediate(() => { try { if (!v.wc.isDestroyed()) v.wc.close(); } catch (_) { /* 已關 */ } });
     if (t.status === "discarded") emit("page_discarded", { id: t.id, snapshot_id: t.snapshotId || null });
   }
 
@@ -335,6 +339,9 @@ function createBrowser(o) {
   }
   function handback(id, auto) {
     const t = tabs.get(id); if (!t) return;
+    // 搜尋驗證接手中按「交還」:不在這裡收手——交給 handVerify 那一段強制重判;過了它自己自動交還,還在驗證頁就當按早了、
+    // 卡與「你在操作」都留著繼續等(verify.js waitVerify)。這顆鈕在 0.1.20 是卡上主鈕,誤按不能把這次搜尋變成「不搜尋」
+    if (auto !== true && t.need && t.need.kind === "captcha") { t.userDone = "done"; return; }
     t.userControl = false;
     if (t.need) { t.userDone = "done"; t.need = null; }
     emit("handback", auto === true ? { id, auto: true } : { id });
@@ -353,11 +360,13 @@ function createBrowser(o) {
     if (f.desc.tag === "iframe" || f.desc.opaque || gate.sensitiveField(f.desc)) return false;
     return open();
   }
-  async function autoHandback(c) {
+  // since = 送出當下每一頁的輸入計數(beginTurn 記的):送出到 agent 第一次用瀏覽器之間可能隔幾分鐘,這段時間他又碰過的那頁還是他的
+  async function autoHandback(c, since) {
     for (const t of tabs.reachable()) {
       if (t.by !== "agent" || !t.userControl) continue;
       const v = views.get(t.id); if (!v) continue;
       const touched = v.userInputs || 0;
+      if (since && since.has(t.id) && since.get(t.id) !== touched) continue;
       if (!(await handable(t))) continue;
       // 等焦點的這段時間他又在這一頁動手了(輸入計數變了)→ 這一輪還是他的
       if (cur === c && t.userControl && (v.userInputs || 0) === touched) handback(t.id, true);
@@ -445,7 +454,7 @@ function createBrowser(o) {
   const ERR = (error, message, extra) => R(Object.assign({ ok: false, error, message }, extra || {}), error !== "needs_user" && error !== "still_waiting");
   const MSG = {
     not_found: "no such tab; call browser_tabs to see the tabs you can use",
-    user_in_control: "the user is operating this tab: you cannot read or act on it until they hand it back. Tell the user exactly this in your reply and give no other reason: 「這一頁你正在操作。弄好之後按瀏覽器標題旁的『好了，交還 agent』，或聊天裡那一頁的『交還 agent』，也可以直接回我一句話，我就接著讀。」 (English UI: \"You're in control of this page. When you're done, press 'Done, hand back to agent' next to the Browser title, or 'Hand back' on that page in the chat, or just reply here, and I'll pick it up.\") The tab is still open and nothing was lost. Work on another tab meanwhile; use this one after they hand it back",
+    user_in_control: "the user is operating this tab: you cannot read or act on it until they hand it back. Tell the user exactly this in your reply and give no other reason: 「這一頁你正在操作。弄好之後按聊天裡那一頁的『交還 agent』，或請求卡上的『好了，交還 agent』，也可以直接回我一句話，我就接著讀。」 (English UI: \"You're in control of this page. When you're done, press 'Hand back' on that page in the chat, or 'Done, hand back to agent' on the request card, or just reply here, and I'll pick it up.\") The tab is still open and nothing was lost. Work on another tab meanwhile; use this one after they hand it back",
     stale_ref: "the ref is out of date; call browser_snapshot again",
     obscured: "the element is covered by another element (often a cookie banner or popup); close that first",
     browser_off: "the user turned the built-in browser off",
@@ -557,14 +566,14 @@ function createBrowser(o) {
 
   /* 人在不在:視窗在畫面上(沒縮到 Dock、沒藏起來),而且這一輪不是從雲端視角送出的。不在就不問,直接走退路 */
   function present() {
-    if (!cur || cur.noUser) return false;
+    if (!cur || cur.noUser || cur.noVerify) return false;
     if (o.userPresent) return !!o.userPresent();
     const w = o.getWin && o.getWin();
     try { return !!w && !w.isDestroyed() && w.isVisible() && !w.isMinimized(); } catch (_) { return false; }
   }
   /* 搜尋分頁落在驗證頁:標成「要你操作」交給用戶,等它離開。這裡不對那一頁做任何事(verify.js 檔頭的紅線)。
-     回 verify.waitVerify 的結果。這一輪怎麼收場記在 c.verifyEnd(稽核 P2-4,分開記):"declined" 用戶跳過(按出口 / 交還後還在驗證頁 /
-     關掉那一格)、"timeout" 逾時、"absent" 人不在——記了就不再問,回的值讓 searchOnce 對模型講對的原因;
+     回 verify.waitVerify 的結果。這一輪怎麼收場記在 c.verifyEnd(稽核 P2-4,分開記):"declined" 用戶跳過(按出口 / 關掉那一格;
+     按「交還」不算——還在驗證頁就照等)、"timeout" 逾時、"absent" 人不在——記了就不再問,回的值讓 searchOnce 對模型講對的原因;
      "closed"(引擎斷線、回合結束、分頁壞掉)不是用戶的決定,不記,下一次搜尋照樣問 */
   async function handVerify(t, engine, c, asked, deadline, here) {
     t.verify = engine;
@@ -580,7 +589,7 @@ function createBrowser(o) {
     let got = await VF.waitVerify({
       now: () => Date.now(), sleep, deadline,
       alive: () => cur === c && here() && views.get(t.id) === v && t.status !== "closed" && t.status !== "failed",
-      present, choice: () => t.userDone || null, touchedAt: () => (t.userControl ? t.touchedAt || 0 : 0),
+      present, choice: () => t.userDone || null, consume: () => { t.userDone = null; }, touchedAt: () => (t.userControl ? t.touchedAt || 0 : 0),
       loading: () => t.status === "loading",
       // 只在「導覽走了、載完了、網址是這個引擎的搜尋頁」之後才看一次頁面(跟每一張搜尋結果頁同一支只讀的判別);網址還是驗證頁時什麼都不跑。
       // force(用戶按了交還):同一次導覽判過「還沒過」也再判一次——那一次可能是頁面還沒長好
@@ -599,7 +608,7 @@ function createBrowser(o) {
       if (t.status === "closed") { got = "exit"; c.verifyEnd = "declined"; }   // 他把驗證頁那一格關掉了 = 這次不做
     } else {
       c.verifyEnd = got === "timeout" ? "timeout" : got === "absent" ? "absent" : "declined";
-      if (got === "exit" || got === "gave_up") t.userControl = false;   // 按了出口 / 交還:那一格還給 agent(逾時的話用戶可能還在操作,留給他——稽核 B3)
+      if (got === "exit") t.userControl = false;   // 按了出口:那一格還給 agent(逾時的話用戶可能還在操作,留給他——稽核 B3)
     }
     return got;
   }
@@ -974,7 +983,8 @@ function createBrowser(o) {
   async function waitNav(v) { await sleep(300); const end = Date.now() + 8000; while (Date.now() < end && v.wc.isLoading()) await sleep(200); }
 
   async function call(name, args, ctx) {
-    if (!cur || !ctx.live()) return ERR("browser_off", "this turn has ended");
+    // 經 MCP 進來的已經在 acquire 拿過租約(mcp.js 在計時之前叫)
+    if (!cur || !ctx.live() || (ctx.turnId !== undefined && cur.turnKey !== ctx.turnId)) return ERR("browser_off", "this turn has ended");
     if (!prefs.enabled) return ERR("browser_off", MSG.browser_off);
     firstUse();
     if (name === "browser_search") return doSearch(args, ctx);
@@ -1058,6 +1068,61 @@ function createBrowser(o) {
     if (name === "browser_capture") return doCapture(t, v, args);
     if (["browser_click", "browser_fill", "browser_type", "browser_press", "browser_scroll", "browser_back"].includes(name)) return doAct(name, t, v, args);
     return ERR("invalid_args", "unknown tool");
+  }
+
+  /* 租約(0.1.37 對話分頁並行):瀏覽器只有一個,同時只給一輪用。每一輪開跑都照樣掛 MCP、各一顆 token(pend),
+     **第一次呼叫瀏覽器工具時**才拿租約、這一輪結束才還——大部分回合不碰瀏覽器,開跑就佔會擋住別條。
+     拿到租約那一刻才設 cur、開新一輪的分頁 scope、自動交還、看報告資料夾(以前在 beginTurn 做的那幾件)。
+     別條拿著時原地等(FIFO),第一次等時告訴主行程(onWait:那個分頁的狀態列換字);等滿 LEASE_WAIT_MS 回 browser_busy。
+     LEASE_WAIT_MS + 最長的工具上限(搜尋 SEARCH_HARD_MAX_MS)要短於引擎那端的 600 秒(mcpcode BROWSER_TOOL_TIMEOUT_MS) */
+  const LEASE_WAIT_MS = o.leaseWaitMs || 240000;   // o.leaseWaitMs 只給測試縮短
+  const pend = new Map();   // turnKey → { sessionId, turnKey, noUser, userSent, waitSaid, inputs }
+  const leaseQ = [];        // [{ key, resolve, timer, connected }]
+  let curReady = null, lastKey = 0;
+  function activate(p) {
+    pend.delete(p.turnKey);
+    // seen / readText:外送檢查用(policy.exfilRisk)——這一輪開過的網域、讀過的字
+    // noUser:這一輪是從雲端視角送出的(畫面上不是這台電腦的對話)→ 遇到驗證頁不問,直接走退路
+    // noVerify:新增報告框送出的回合——人在,但看的是報告頁,不是瀏覽器(QA 0.1.59 R3-14:等驗證等了 3.5 分鐘、報告頁卡在寫作中)→ 遇到驗證頁同樣不問
+    const c = cur = { sessionId: p.sessionId, turnKey: p.turnKey, used: false, captchas: 0, skipGoogle: false, verifyEnd: null, noUser: p.noUser, noVerify: p.noVerify, sources: [], seen: new Set(), readText: "" };
+    tabs.newTurn(p.sessionId);
+    for (const v of views.values()) v.pace.newTurn();   // 跨回合重置:每回合第一動作完整效果(canon 第 9 條)
+    watchReports(c);
+    // userSent:這一輪是用戶在這台電腦的聊天送出的(main.js send-message)。沒帶的、從雲端視角送的都不交還
+    curReady = (p.userSent && !c.noUser ? autoHandback(c, p.inputs) : Promise.resolve()).catch(() => {});
+    return curReady;
+  }
+  const BUSY_MSG = "the built-in browser is being used by another conversation on this computer and did not free up in time. Do not call it again right away";
+  /* 回 null = 這一輪拿著租約了;回一個工具結果 = 拿不到(這一輪已結束、等太久) */
+  async function acquire(key, ctx) {
+    if (cur && cur.turnKey === key) { if (curReady) await curReady; return null; }
+    const p = pend.get(key);
+    if (!p) return ERR("browser_off", "this turn has ended");
+    if (!cur && !leaseQ.length) { await activate(p); return null; }
+    if (!p.waitSaid) { p.waitSaid = true; if (o.onWait) { try { o.onWait(p.sessionId); } catch (_) { /* 主行程那邊壞掉不擋等待 */ } } }
+    const got = await new Promise((resolve) => {
+      const w = { key, resolve, connected: ctx && ctx.connected ? ctx.connected : () => true,
+        timer: setTimeout(() => { const i = leaseQ.indexOf(w); if (i >= 0) leaseQ.splice(i, 1); resolve("busy"); }, LEASE_WAIT_MS) };
+      leaseQ.push(w);
+    });
+    if (got === "busy") { if (o.onBusy) { try { o.onBusy(p.sessionId); } catch (_) { /* 同上 */ } } return ERR("browser_busy", BUSY_MSG); }
+    if (got !== "ok") return ERR("browser_off", "this turn has ended");
+    if (curReady) await curReady;
+    return null;
+  }
+  /* 租約空出來:依序找下一個還在等、那一輪也還在的,把同一輪排著的呼叫一起放行 */
+  function grantNext() {
+    while (!cur && leaseQ.length) {
+      const w = leaseQ.shift(); clearTimeout(w.timer);
+      const p = pend.get(w.key);
+      if (!p || !w.connected()) { w.resolve("off"); continue; }
+      activate(p);
+      for (let i = leaseQ.length - 1; i >= 0; i--) if (leaseQ[i].key === w.key) { const x = leaseQ.splice(i, 1)[0]; clearTimeout(x.timer); x.resolve("ok"); }
+      w.resolve("ok");
+    }
+  }
+  function dropTurnWaits(key) {
+    for (let i = leaseQ.length - 1; i >= 0; i--) if (leaseQ[i].key === key) { const x = leaseQ.splice(i, 1)[0]; clearTimeout(x.timer); x.resolve("off"); }
   }
 
   /* 「匯整成報告」只在這一輪真的有報告寫進 workspace/reports/ 時才顯示(canon 設計系統 第 1 條):
@@ -1189,6 +1254,37 @@ function createBrowser(o) {
     width: (t, v) => pineLayout.width(t, v), widen: (t, v, w) => pineLayout.widen(t, v, w), narrow: (t, v) => pineLayout.narrow(t, v),
   });
 
+  /* 拿著租約的那一輪收尾:記下這一輪的分頁與來源(重開 app 時重建聊天區塊)、發 turn_sources */
+  function endLeaseTurn(c) {
+    try { sweepCites(o.reportsDir, c.cites); } catch (_) { /* 清不掉:留著,不擋回合收尾 */ }
+    if (!c.used) return;
+    const favOf = (u) => { try { return favCache.get(new URL(u).host) || null; } catch (_) { return null; } };
+    // 這一輪開的(關掉的只留讀過的),加上前面回合留下來、這一輪讀過的分頁(稽核 P2-7:只記這一輪開的,重開 app 時那一輪的格子是空的、
+    // 整頁快照也不升級)。前面回合的分頁這一輪只操作沒讀:不進格子,跟即時的瀏覽卡一樣
+    const readNow = (t) => t.readTurn === c.turnKey;
+    const rows = tabs.inTurn().filter((t) => (t.turn === tabs.turn() && t.status !== "closed") || readNow(t)).map((t) => ({ id: t.id, url: C.scrub(t.url, 2000), title: C.scrub(t.title, 300), status: t.status === "blocked" ? "blocked" : t.status === "failed" ? "failed" : readNow(t) ? "done" : "open", snapshot_id: t.snapshotId || null, search: !!t.isSearch }));
+    const sources = c.sources.slice();
+    // ts = agent 第一次用瀏覽器的時間,不是回合開始:回合開始比 runtime 寫進逐字稿的那句用戶訊息早,
+    // 重開對話時區塊會排到那句的上面
+    snaps.logTurn(c.sessionId, { ts: (c.usedAt || c.turnKey) / 1000, end: Date.now() / 1000, tabs: rows, sources });
+    const withFav = (a) => a.map((r) => { const f = favOf(r.url); return Object.assign({}, r, { fav: f ? f.data : null, plate: !!(f && f.plate) }); });
+    emit("turn_sources", { session_id: c.sessionId, sources: withFav(sources), tabs: withFav(rows) });
+    for (const t of tabs.reachable()) { if (t.need && !t.userDone) { t.need = null; emit("need_clear", { id: t.id }); } }
+    // 驗證頁那一格:回合結束就沒有 agent 在等它了,「你在操作／交還 agent」收掉(e2e 0.1.8 #198)。頁面留著,用戶照樣可以繼續按;
+    // 那一格仍然是驗證頁(t.verify 不清),agent 的工具照樣碰不到
+    for (const t of tabs.reachable()) { if (t.verify && t.userControl) { t.userControl = false; emit("handback", { id: t.id, auto: true }); } }
+    // 快照圖升級成整頁版(beyond-viewport 只在這裡做:一輪一次;操作中存的是視口版,見 captureSnapshotImage)
+    (async () => {
+      for (const r of rows) {
+        if (!r.snapshot_id) continue;
+        const v = views.get(r.id); if (!v || !shootable(tabs.get(r.id))) continue;   // 讀過之後被用戶接手的頁:快照留著 agent 讀的那一版,不再拍
+        const image = await withMask(v, () => captureSnapshotImage(v, true), true);
+        if (image) snaps.updateImage(c.sessionId, r.snapshot_id, image);
+        if (expanded !== r.id) parkEmulate(v);   // 整頁擷取的 unEmulate 也清掉 park override,補回去(不然頁面回到 0 寬行動版)
+      }
+    })().catch(() => {});
+  }
+
   // ── 對外 ──
   return {
     PARTITION,
@@ -1197,52 +1293,26 @@ function createBrowser(o) {
     /** 回合開始:設定開著才回 { url, token };主行程把它寫進單次設定檔 / Codex 環境。 */
     async beginTurn(w, sessionId, opts) {
       if (!prefs.enabled) return null;
-      win = w;
-      if (!mcp) { mcp = createMcpServer({ tools: TOOLS, call, instructions: INSTRUCTIONS, version: o.version, maxMs: (name) => (name === "browser_search" ? SEARCH_HARD_MAX_MS : 0) }); await mcp.start(); }
-      const turnKey = Date.now();
-      // seen / readText:外送檢查用(policy.exfilRisk)——這一輪開過的網域、讀過的字
-      // noUser:這一輪是從雲端視角送出的(畫面上不是這台電腦的對話)→ 遇到驗證頁不問,直接走退路
-      cur = { sessionId, turnKey, used: false, captchas: 0, skipGoogle: false, verifyEnd: null, noUser: !!(opts && opts.noUser), sources: [], seen: new Set(), readText: "" };
-      tabs.newTurn(sessionId);
-      // userSent:這一輪是用戶在這台電腦的聊天送出的(main.js send-message)。沒帶的、從雲端視角送的都不交還
-      if (opts && opts.userSent === true && !cur.noUser) await autoHandback(cur);
-      for (const v of views.values()) v.pace.newTurn();   // 跨回合重置:每回合第一動作完整效果(canon 第 9 條)
-      watchReports(cur);
-      return { url: mcp.url(), token: mcp.beginTurn(turnKey) };
+      win = w || win;
+      if (!mcp) { mcp = createMcpServer({ tools: TOOLS, call, acquire, instructions: INSTRUCTIONS, version: o.version, maxMs: (name) => (name === "browser_search" ? SEARCH_HARD_MAX_MS : 0) }); await mcp.start(); }
+      // turnKey 也是這一輪的開始時間(logTurn 的 ts 退路):兩輪同一毫秒開跑時往後推一毫秒,不撞號
+      const turnKey = lastKey = Math.max(Date.now(), lastKey + 1);
+      // 租約不在這裡拿(見 acquire):這裡只記下這一輪,第一次呼叫瀏覽器工具時才變成 cur
+      pend.set(turnKey, { sessionId, turnKey, noUser: !!(opts && opts.noUser), noVerify: !!(opts && opts.noVerify), userSent: !!(opts && opts.userSent === true), waitSaid: false,
+        inputs: new Map([...views].map(([id, v]) => [id, v.userInputs || 0])) });   // 送出當下的輸入計數(autoHandback 比對)
+      return { url: mcp.url(), token: mcp.beginTurn(turnKey), key: turnKey };
     },
-    /** 回合結束:作廢 token、把這一輪的分頁與來源記下來(重開 app 時重建聊天區塊)、發 turn_sources。 */
-    endTurn() {
-      if (mcp) mcp.endTurn();
+    /** 回合結束(key = beginTurn 回的那一輪):作廢那一輪的 token;拿著租約的那一輪另外記下分頁與來源(endLeaseTurn)、
+        還租約、交給下一個在等的。沒帶 key 不做事 */
+    endTurn(key) {
+      if (key === undefined || key === null) return;
+      if (mcp) mcp.endTurn(key);
+      pend.delete(key); dropTurnWaits(key);
+      const k = key;
+      if (!cur || cur.turnKey !== k) return;
       if (reportWatch) { try { reportWatch.close(); } catch (_) { /* 已關 */ } reportWatch = null; }
-      if (!cur) return;
-      const c = cur; cur = null;
-      try { sweepCites(o.reportsDir, c.cites); } catch (_) { /* 清不掉:留著,不擋回合收尾 */ }
-      if (!c.used) return;
-      const favOf = (u) => { try { return favCache.get(new URL(u).host) || null; } catch (_) { return null; } };
-      // 這一輪開的(關掉的只留讀過的),加上前面回合留下來、這一輪讀過的分頁(稽核 P2-7:只記這一輪開的,重開 app 時那一輪的格子是空的、
-      // 整頁快照也不升級)。前面回合的分頁這一輪只操作沒讀:不進格子,跟即時的瀏覽卡一樣
-      const readNow = (t) => t.readTurn === c.turnKey;
-      const rows = tabs.inTurn().filter((t) => (t.turn === tabs.turn() && t.status !== "closed") || readNow(t)).map((t) => ({ id: t.id, url: C.scrub(t.url, 2000), title: C.scrub(t.title, 300), status: t.status === "blocked" ? "blocked" : t.status === "failed" ? "failed" : readNow(t) ? "done" : "open", snapshot_id: t.snapshotId || null, search: !!t.isSearch }));
-      const sources = c.sources.slice();
-      // ts = agent 第一次用瀏覽器的時間,不是回合開始:回合開始比 runtime 寫進逐字稿的那句用戶訊息早,
-      // 重開對話時區塊會排到那句的上面
-      snaps.logTurn(c.sessionId, { ts: (c.usedAt || c.turnKey) / 1000, end: Date.now() / 1000, tabs: rows, sources });
-      const withFav = (a) => a.map((r) => { const f = favOf(r.url); return Object.assign({}, r, { fav: f ? f.data : null, plate: !!(f && f.plate) }); });
-      emit("turn_sources", { session_id: c.sessionId, sources: withFav(sources), tabs: withFav(rows) });
-      for (const t of tabs.reachable()) { if (t.need && !t.userDone) { t.need = null; emit("need_clear", { id: t.id }); } }
-      // 驗證頁那一格:回合結束就沒有 agent 在等它了,「你在操作／交還 agent」收掉(e2e 0.1.8 #198)。頁面留著,用戶照樣可以繼續按;
-      // 那一格仍然是驗證頁(t.verify 不清),agent 的工具照樣碰不到
-      for (const t of tabs.reachable()) { if (t.verify && t.userControl) { t.userControl = false; emit("handback", { id: t.id, auto: true }); } }
-      // 快照圖升級成整頁版(beyond-viewport 只在這裡做:一輪一次;操作中存的是視口版,見 captureSnapshotImage)
-      (async () => {
-        for (const r of rows) {
-          if (!r.snapshot_id) continue;
-          const v = views.get(r.id); if (!v || !shootable(tabs.get(r.id))) continue;   // 讀過之後被用戶接手的頁:快照留著 agent 讀的那一版,不再拍
-          const image = await withMask(v, () => captureSnapshotImage(v, true), true);
-          if (image) snaps.updateImage(c.sessionId, r.snapshot_id, image);
-          if (expanded !== r.id) parkEmulate(v);   // 整頁擷取的 unEmulate 也清掉 park override,補回去(不然頁面回到 0 寬行動版)
-        }
-      })().catch(() => {});
+      const c = cur; cur = null; curReady = null;
+      try { endLeaseTurn(c); } finally { grantNext(); }
     },
     active: () => !!cur,
     // ── renderer 的 IPC(main.js 用 fromOurPage 的 handle() 註冊)──
@@ -1321,13 +1391,16 @@ function createBrowser(o) {
     prefs: () => ({ enabled: !!prefs.enabled }),
     setPrefs(p) { if (p && typeof p.enabled === "boolean") prefs.enabled = p.enabled; if (o.savePrefs) o.savePrefs(prefs); return { enabled: prefs.enabled }; },
     async clearData() {
+      const wcs = [...views.values()].map((v) => v.wc);
       for (const t of tabs.all()) tabs.close(t.id);
+      // 分頁的 close 延到下一輪:等頁面真的銷毀才清,不然清到一半頁面還能寫 cookie / storage
+      await Promise.race([Promise.all(wcs.map((w) => (w.isDestroyed() ? 0 : new Promise((r) => w.once("destroyed", r))))), sleep(3000)]);
       oauth.close();   // 清瀏覽資料連登入視窗一起收(它的 cookie 就在這個 partition)
       await session().clearStorageData(); await session().clearCache(); snaps.clearAll();
       favCache.clear(); favTried.clear();   // 看過哪些網站也是瀏覽資料
       return true;
     },
-    _tabs: tabs, _call: call, _cur: () => cur, _oauth: oauth, _verifying: (alias) => verifying(tabs.byAlias(alias)),   // 測試用
+    _tabs: tabs, _call: call, _acquire: acquire, _cur: () => cur, _oauth: oauth, _verifying: (alias) => verifying(tabs.byAlias(alias)),   // 測試用
     _agentActive: (id) => { const v = views.get(id); return !!v && agentActive(v.wc.id); },
     _imageSize: (b) => imageSize(b), _needsPlate: (d) => needsPlate(d),
     _viewBounds: (id) => { const v = views.get(id); return v ? v.view.getBounds() : null; },

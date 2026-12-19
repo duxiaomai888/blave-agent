@@ -1,4 +1,4 @@
-import contextlib, hashlib, json, logging, math, os, shutil, time
+import contextlib, hashlib, io, json, logging, math, os, re, shutil, sys, tempfile, time
 from pathlib import Path
 try:
     import fcntl
@@ -10,23 +10,44 @@ except ImportError:
     msvcrt = None
 import numpy as np
 import pandas as pd
-from dotenv import dotenv_values
+try:
+    from lib.accounts import platform_env
+except ImportError:  # half-updated workspace (lib/accounts.py not landed): the old lib's .env entry
+    def platform_env():
+        from lib.venue_wiring import read_env
+        return {k: v for k, v in read_env().items() if str(k).lower().startswith("blave_")}
 from lib.execute import update_state, load_state, save_state
+try:
+    from lib.winreplace import atomic_replace
+except ImportError:  # half-updated workspace (lib/winreplace.py not landed): plain replace
+    atomic_replace = os.replace
+try:
+    from lib.winreplace import load_json
+except ImportError:  # half-updated workspace (lib/winreplace.py without load_json): no read retry
+    def load_json(path, **open_kw):
+        with open(path, **open_kw) as f:
+            return json.load(f)
 from lib.analysis import plot_pnl, plot_pnl_portfolio, precise_pnl, compute_stats, count_trades
+try:
+    from lib.analysis import count_round_trips
+except ImportError:  # half-updated workspace (lib/analysis.py older than this runner): same definition
+    def count_round_trips(position):
+        side = np.sign(np.round(np.nan_to_num(np.asarray(position, dtype=float)), 4))
+        return int(np.count_nonzero((side[:-1] != 0) & (side[1:] != side[:-1])))
 
 _REPO_ROOT = Path(__file__).parent.parent
 
 # Per-event trade log cap for a single backtest — mirrors api/openclaw/agent_strategies.py's
 # TRADES_MAX_COUNT. Bounding it here too (source) rather than only on the api side means a
-# live-mode strategy that rewrites its full trades history every scheduler tick can't grow
+# live strategy's performance refresh (which rewrites its full trades history) can't grow
 # past what the api will accept anyway, and it stops one dense strategy's (pre-truncation)
 # trades array from blowing the api's overall report body-size check for everyone else.
 TRADES_MAX_COUNT = 10000
 
 # Caps for the PLOT_SERIES → stats.json `panes` output — mirrored server-side in
 # api/openclaw/agent_strategies.py. Bounded at the source for the same reason as
-# TRADES_MAX_COUNT above: live mode rewrites stats.json every tick, so an unbounded
-# declaration would inflate every report, not just one backtest.
+# TRADES_MAX_COUNT above: a performance refresh rewrites a live strategy's stats.json, so
+# an unbounded declaration would inflate every report, not just one backtest.
 PANES_MAX_SERIES = 4
 PANES_MAX_POINTS = 20000
 PANES_NAME_MAX   = 64
@@ -44,9 +65,41 @@ CANDLES_MAX_COUNT = 20000
 # workspace pulls chunk-by-chunk (api/openclaw/agent_chart_data.py). Caps mirrored there.
 CHART_CHUNK_BARS = 20000
 CHART_MAX_CHUNKS = 50
-CHART_LIVE_REFRESH_MIN_AGE = 86400  # live-tick rebuild throttle: at most once a day per strategy
+# Bars under 5 minutes: both readers stop loading at 500,000 bars (shell/renderer/report-trades.js
+# SUB5_MAX_BARS, web workspace.html EXEC_SUB5_MAX_BARS — the third copy, another repo). The stats
+# tail plus a partial newest chunk get there within 26 chunks; older ones were written and
+# uploaded but never shown. tests/check_chart_export.py pins this to the shell's constant.
+CHART_SUB5_MAX_CHUNKS = 26
+CHART_LIVE_REFRESH_MIN_AGE = 86400  # performance-refresh rebuild throttle: at most once a day per strategy
+
+# BLAVE_STATS_REFRESH=1 on a live run (BLAVE_MODE=live, or live inferred from the 下單設定):
+# recompute the performance and rewrite stats.json — the workspace's 更新績效 button and the
+# runtime's pre-report sweep (runtime/command_listener `stats_refresh`). A live tick itself
+# writes state.json only: the performance block (PnL, stats, trades, panes, candles, a ~6 MB
+# stats.json) was 65–90% of every tick's CPU and the reconciler needs none of it. The refresh
+# is a live run in every other respect (same data path, quiet, no version, MCPT + Generated
+# At carried over) and never writes state.json: it is not aligned to a bar close and has no
+# freshness gate (manager/wait_for_bar.py has) — the scheduled tick alone owns the target.
+STATS_REFRESH_ENV = 'BLAVE_STATS_REFRESH'
+# With BLAVE_QUIET=1: lib.iterate put a version back inside an agent turn and the reply reports it,
+# so its redrawn chart goes into the chat (and Telegram) like any backtest's.
+PUSH_CHART_ENV = 'BLAVE_PUSH_CHART'
+# The user's language for the chat chart's heading, set by the runtime per turn ('zh' / 'en'). Unset (an
+# older runtime, the user's own agent over SSH) → Chinese, like the Telegram lines below.
+UI_LANG_ENV = 'BLAVE_UI_LANG'
 
 
+
+# 成交測試 tab: the same position / weights filled k bars later and at a higher per-side cost,
+# through this backtest's own precise_pnl arrays. Computed only when the user asks (the tab's
+# button: runtime stats_refresh with exec_test → EXEC_TEST_ENV "1"), so an agent backtest does
+# not pay for it; see _exec_test_wanted. A run that does not compute it keeps the previous block
+# while the code is the same (code_hash) — its Sharpe may have moved since, and the page marks
+# that stale by comparing lag["0"] with the new Sharpe Ratio.
+EXEC_TEST_KEY = 'exec_test'
+EXEC_TEST_ENV = 'BLAVE_EXEC_TEST'
+EXEC_TEST_LAGS = (0, 1, 2, 3, 5, 10)
+EXEC_TEST_EXTRA_PCT = ('0.01', '0.02', '0.05', '0.1', '0.2', '0.5')
 
 # MCPT (Monte Carlo Permutation Test) fields in stats.json — written automatically by every
 # Type A backtest (see _auto_mcpt) and by lib.validation.write_mcpt_to_stats after a manual
@@ -111,6 +164,16 @@ def _try_lock(fd):
         return False
 
 
+def _iterate(fn, *args):
+    """lib/iterate's per-turn counters (AGENTS.md › Iteration Brakes). A workspace without lib/iterate.py
+    (half-updated) counts nothing; IterateRefused, a SystemExit, is the one thing that stops a run."""
+    try:
+        from lib import iterate
+    except ImportError:
+        return None
+    return getattr(iterate, fn)(*args)
+
+
 def _hold_backtest_lock(name, out_dir, wait_s=0.0):
     if name in _held_backtest_locks:
         return
@@ -129,7 +192,8 @@ def _hold_backtest_lock(name, out_dir, wait_s=0.0):
         raise SystemExit(
             f"❌ A backtest of {name} is already running (PID {holder.get('pid', '?')}, "
             f"started {holder.get('started', '?')}). Not starting a second one — wait for that run to "
-            f"finish and read its result; do not kill it, and do not delete stats.json or versions/.")
+            f"finish; do not kill it, and do not delete stats.json or versions/. If you changed the strategy "
+            f"file after it started, its result is not for your code: run the backtest again once it ends.")
     _held_backtest_locks[name] = fd
     try:
         _write_json_atomic(out_dir / BACKTEST_HOLDER,
@@ -141,20 +205,19 @@ def _hold_backtest_lock(name, out_dir, wait_s=0.0):
 def _carry_over(out_dir, mode):
     """Keys to carry from the existing stats.json into the one about to be rewritten.
 
-    A live / cron tick (mode != 'backtest') rewrites stats.json every bar with the SAME
-    code and parameters, so the MCPT fields computed on them are still valid, and the
-    last explicit backtest's 'Generated At' still marks when the parameters last changed
-    — both are read off the existing file and kept. An explicit backtest returns {} so
-    the old MCPT keys are DROPPED (parameters may have changed) — the backtest then runs
-    MCPT afresh itself (_auto_mcpt) and 'Generated At' is stamped fresh by the caller. A
-    missing / unreadable / keyless old file is simply "nothing to carry" — never fatal, a
-    tick must not die on it.
+    A performance refresh (mode != 'backtest' with STATS_REFRESH_ENV; a live tick itself
+    no longer writes stats.json) rewrites the file with the SAME code and parameters, so
+    the MCPT fields computed on them are still valid, and the last explicit backtest's
+    'Generated At' still marks when the parameters last changed — both are read off the
+    existing file and kept. An explicit backtest returns {} so the old MCPT keys are
+    DROPPED (parameters may have changed) — the backtest then runs MCPT afresh itself
+    (_auto_mcpt) and 'Generated At' is stamped fresh by the caller. A missing / unreadable
+    / keyless old file is simply "nothing to carry" — never fatal.
     """
     if mode == 'backtest':
         return {}
     try:
-        with open(Path(out_dir) / 'stats.json', encoding='utf-8') as f:
-            old = json.load(f)
+        old = load_json(Path(out_dir) / 'stats.json', encoding='utf-8')
         return {k: old[k] for k in MCPT_KEYS + (GENERATED_AT_KEY,) if k in old}
     except Exception as e:  # absent on first tick, or a half-written file — carry nothing
         logging.debug("stats.json carry-over skipped: %s", e)
@@ -163,16 +226,20 @@ def _carry_over(out_dir, mode):
 
 def _write_json_atomic(path, obj, indent=2):
     """JSON via tmp + os.replace (same pattern as lib.param_scan.write_scan): these files
-    are rewritten while the reporter reads them — stats.json every bar in live mode, the
+    are rewritten while the reporter reads them — stats.json on a performance refresh, the
     versions index while a backtest mints into it — and a reader landing mid-write would
     otherwise see a truncated file and drop keys for good (MCPT / Generated At carry-over,
     or the whole version list)."""
+    _write_atomic(path, lambda f: json.dump(obj, f, indent=indent))
+
+
+def _write_atomic(path, write):
     path = Path(path)
     tmp  = path.with_name(path.name + '.tmp')
     try:
         with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(obj, f, indent=indent)
-        os.replace(tmp, path)
+            write(f)
+        atomic_replace(tmp, path)
     except Exception:
         try:
             os.remove(tmp)
@@ -181,8 +248,108 @@ def _write_json_atomic(path, obj, indent=2):
         raise
 
 
+# Backtest preview: the target a live tick would hold if it ran on a backtest / performance
+# refresh's last row (Type C: typec_live_state; Type A: the last signal) plus the code_hash it was
+# computed with and that row's close(s). The page shows it while a strategy has no live state.json
+# yet, and the save dialog turns it into shares (runtime/portfolio_reporter.backtest_previews);
+# nothing trades on it.
+BACKTEST_STATE_FILE = 'backtest_state.json'
+
+
+def _utcnow():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _preview_row_is_live(config, src0, fetch_trims, data):
+    """Is the backtest's last row the one a live tick would compute right now? Not when
+    align_feed cut the fetch's tail (live waits for that row — fetch_trims None = not recorded,
+    same), or the scheduler would not compute on this data yet (lib.bar_ready.computes_now: a
+    member one bar behind inside its grace, a member with no data at all). A member stuck for
+    days is no reason: live computes without it too, and both rows carry it as NaN."""
+    if src0 is None or fetch_trims is None or fetch_trims:
+        return False
+    from lib.bar_ready import computes_now, expected_closed_bar_open
+    from lib.data import tw_not_trading
+    interval, now = config.get('INTERVAL', '1h'), _utcnow()
+    inactive = (tw_not_trading(data[0].columns, expected_closed_bar_open(interval, now).strftime('%Y-%m-%d'))
+                if isinstance(data, tuple) else ())
+    return bool(computes_now(data, interval, now, inactive))
+
+
+def _typec_preview(weights, price_df, config, src0, fetch_trims, data):
+    """The Type C preview (typec_live_state + code_hash + `closes`, the last row's close per
+    held symbol), or None when that row is not the live one (_preview_row_is_live)."""
+    try:
+        if not _preview_row_is_live(config, src0, fetch_trims, data):
+            return None
+        from lib.strategy import code_hash
+        out = typec_live_state(weights, price_df, market=config.get('MARKET', 'swap'))
+        last = price_df['close'].iloc[-1]
+        closes = {}
+        for col, px in zip(price_df['close'].columns, last.to_numpy(dtype=float)):
+            sym = str(col).replace('-', '').upper()
+            if out['weights'].get(sym) and math.isfinite(px) and px > 0:
+                closes[sym] = float(px)
+        out['closes'] = closes
+    except Exception as e:
+        logging.warning("backtest preview skipped: %s", e)
+        return None
+    out['code_hash'] = code_hash(src0)
+    return out
+
+
+def _typea_preview(signals, df, config, src0, fetch_trims, data):
+    """The Type A preview: the position a live tick would write from the last bar (the same
+    ffill as the live path, before clamp_spot — live clamps the NET spot target in
+    lib/portfolio), that bar's label and close, and code_hash. None when the row is not the live
+    one (_preview_row_is_live)."""
+    try:
+        if df.empty or not _preview_row_is_live(config, src0, fetch_trims, data):
+            return None
+        from lib.strategy import code_hash
+        pos = float(signals.reindex(df.index).ffill().fillna(0).iloc[-1])
+        close = float(df['Close'].iloc[-1])
+        if not (math.isfinite(pos) and math.isfinite(close) and close > 0):
+            return None
+        return {'type': 'signal', 'symbol': config.get('SYMBOL', ''),
+                'market': config.get('MARKET', 'swap'), 'position': pos,
+                'bar_at': int(pd.Timestamp(df.index[-1]).timestamp()), 'close': close,
+                'updated_at': int(time.time()), 'code_hash': code_hash(src0)}
+    except Exception as e:
+        logging.warning("backtest preview skipped: %s", e)
+        return None
+
+
+def _write_preview(out_dir, preview, src0):
+    """backtest_state.json ← preview. None (this run's last row is not the live one) removes an
+    older file of other code; one of the same code stays — an earlier bar of this strategy, which
+    the save dialog still prices from and the reporter marks `latest: false` (a Taiwan daily
+    re-run during the session is never computable, and would otherwise wipe the only preview).
+    Never fails the run."""
+    path = Path(out_dir) / BACKTEST_STATE_FILE
+    try:
+        if preview is not None:
+            _write_json_atomic(path, preview)
+            return
+        from lib.strategy import hash_matches
+        try:
+            with open(path, encoding='utf-8') as f:
+                kept = json.load(f).get('code_hash')
+        except (OSError, ValueError, AttributeError):
+            kept = None
+        if src0 is None or not hash_matches(src0, kept):
+            path.unlink(missing_ok=True)
+    except Exception as e:
+        logging.warning("backtest preview not written: %s", e)
+
+
 def _write_stats(out_dir, stats):
-    return _write_json_atomic(Path(out_dir) / 'stats.json', stats)
+    # indent=2 / json.dump run the pure-Python encoder; compact json.dumps takes the C one. One
+    # top-level key per line keeps `grep '"Benchmark Return'` / `head` to a line, not the curve.
+    # dumps({k: v})[1:-1] rather than dumps(k) so non-str keys coerce exactly as json.dump does.
+    body = '{\n' + ',\n'.join(json.dumps({k: v})[1:-1] for k, v in stats.items()) + '\n}\n'
+    return _write_atomic(Path(out_dir) / 'stats.json', lambda f: f.write(body))
 
 
 def _mcpt_n_effective(n_perm, bars):
@@ -280,6 +447,110 @@ def _auto_mcpt(config, close_v, pos, index, fee, n_trades):
         return {}
 
 
+def _round4(x):
+    x = float(x)
+    return None if math.isnan(x) or math.isinf(x) else round(x, 4)
+
+
+def _lagged(w_curr, exec_shifted, k):
+    """w_curr held k bars later. Bars precise_pnl prices at the signal bar's close
+    (exec_shifted: settlement / exec_at_close) keep their own weight: a TAIFEX contract is
+    settled at 13:30 however late the bot is, so a lag must never carry a position across
+    the unadjusted roll gap. Cost of the one rule: a settlement bar's intraday leg stays
+    flat too (one w_curr per bar cannot hold 0 overnight and a position intraday)."""
+    if k == 0:
+        return w_curr
+    out = np.zeros_like(w_curr)
+    out[k:] = w_curr[:-k]
+    out[exec_shifted] = w_curr[exec_shifted]
+    return out
+
+
+def _exec_cell(close_v, open_v, w_curr, exec_shifted, fee, index):
+    w_prev = np.zeros_like(w_curr)
+    w_prev[1:] = w_curr[:-1]        # = the backtest's w_prev: pos[t-2] == w_curr[t-1]
+    pf_ret, _, delta_w, _ = precise_pnl(close_v, open_v, w_curr, w_prev, exec_shifted, fee)
+    sharpe, _, _, mdd, ann = compute_stats(pf_ret, index)
+    return [_round4(sharpe), _round4(ann * 100), _round4(-abs(mdd) * 100)], pf_ret, delta_w
+
+
+def _exec_test(close_v, open_v, w_curr, exec_shifted, fee, index):
+    """stats.json `exec_test` from the arrays the backtest just passed to precise_pnl, so
+    lag["0"] is the backtest's own Sharpe / MDD bit for bit. Never raises: the tab is an
+    extra, not part of the backtest."""
+    try:
+        lag = {str(k): _exec_cell(close_v, open_v, _lagged(w_curr, exec_shifted, k),
+                                  exec_shifted, fee, index)[0] for k in EXEC_TEST_LAGS}
+        close_fill = _exec_cell(close_v, open_v, w_curr, np.ones_like(exec_shifted), fee, index)[0]
+        free, gross, delta_w = _exec_cell(close_v, open_v, w_curr, exec_shifted, 0.0, index)
+        cost = {'free': free}
+        for x in EXEC_TEST_EXTRA_PCT:
+            cost[x] = _exec_cell(close_v, open_v, w_curr, exec_shifted, fee + float(x) / 100, index)[0]
+        abs_dw = np.abs(np.nan_to_num(delta_w))
+        if abs_dw.ndim > 1:
+            abs_dw = abs_dw.sum(axis=1)
+        sum_dw, gross_sum = float(abs_dw.sum()), float(np.nan_to_num(gross).sum())
+        years = (index[-1] - index[0]).days / 365.25 if len(index) > 1 else 0.0
+        return {
+            'lag': lag,
+            'close_fill': close_fill,
+            'cost': cost,
+            'fee_per_side_pct': _round4(fee * 100),
+            'breakeven_pct_per_side': _round4(gross_sum / sum_dw * 100)
+                                      if sum_dw > 0 and gross_sum > 0 else None,
+            'turnover_per_year': _round4(sum_dw / years) if years > 0 else None,
+            'position_changes': int(np.count_nonzero(np.round(abs_dw, 4))),
+        }
+    except Exception as e:
+        logging.warning("exec_test skipped (backtest stats still written without it): %s", e)
+        return None
+
+
+def _exec_test_wanted(mode, refresh):
+    """Spec lag-test-tab §4: only a performance refresh computes the grid — the live refresh
+    (`refresh`) or the undeployed strategy's quiet backtest (BLAVE_QUIET=1) — and only when the
+    runtime asked ("1") or said nothing: an old runtime never sets EXEC_TEST_ENV and its 更新績效
+    must still fill the tab. A current runtime sets "0" on every other strategy subprocess."""
+    if not (refresh or (mode == 'backtest' and os.environ.get('BLAVE_QUIET') == '1')):
+        return False
+    return os.environ.get(EXEC_TEST_ENV) in (None, '1')
+
+
+def _exec_test_stamped(grid, src0):
+    """The freshly computed block plus the code_hash it was computed on (what _exec_test_kept
+    compares); no source to hash → no code_hash, and the next run that skips the grid drops it."""
+    if grid and src0 is not None:
+        from lib.strategy import code_hash
+        grid['code_hash'] = code_hash(src0)
+    return grid
+
+
+def _exec_test_kept(out_dir, src0):
+    """The previous stats.json's exec_test when it was computed on this very code, else None.
+    Not _carry_over: that drops everything on a backtest, and the undeployed refresh IS one."""
+    if src0 is None:
+        return None
+    try:
+        old = load_json(Path(out_dir) / 'stats.json', encoding='utf-8').get(EXEC_TEST_KEY)
+    except Exception as e:  # no file yet, or a half-written one — nothing to keep
+        logging.debug("exec_test carry-over skipped: %s", e)
+        return None
+    from lib.strategy import hash_matches
+    if isinstance(old, dict) and hash_matches(src0, old.get('code_hash')):
+        return old
+    return None
+
+
+def _keep_exec_test(stats, out_dir, src0):
+    """Not computed this run, or the requested compute failed: keep the same-code block from the
+    file about to be replaced. Read under the results lock, right before the write — read any
+    earlier and a refresh that landed meanwhile (MCPT takes tens of seconds) is written back over."""
+    if EXEC_TEST_KEY not in stats:
+        kept = _exec_test_kept(out_dir, src0)
+        if kept:
+            stats[EXEC_TEST_KEY] = kept
+
+
 def _build_levels(raw):
     """opts["levels"] → stats.json panes[].levels (horizontal threshold lines).
 
@@ -348,23 +619,36 @@ def _build_panes(plot_series, df, max_points=PANES_MAX_POINTS):
         else:
             continue
         values = series.to_numpy()
-        # Capped: walk back from the end and stop at the cap instead of formatting years
-        # of 1m bars only to keep the tail. Per-element float() because values may be object.
-        if max_points:
-            rows = zip(values[::-1], df.index[::-1])
-        else:
-            rows = zip(values, df.index)
-        points = []
-        for v, t in rows:
+        fast = None
+        if not max_points and values.dtype.kind in 'biufO':  # datetimes/complex: numpy would cast what float() refuses
+            # full history (the chart export): column-wise when the whole series converts —
+            # numpy's object→float is the same float() per element; one that doesn't
+            # (a stray string) goes the per-element way below
             try:
-                fv = float(v)
+                fast = np.asarray(values, dtype=float)
             except (TypeError, ValueError):
-                continue
-            if not math.isfinite(fv):
-                continue
-            points.append([int(t.timestamp()), round(fv, 6)])
-            if max_points and len(points) == max_points:
-                break
+                fast = None
+        if fast is not None:
+            keep = np.flatnonzero(np.isfinite(fast))
+            points = [[t, round(v, 6)] for t, v in zip(_index_ts(df.index[keep]), fast[keep].tolist())]
+        else:
+            # Capped: walk back from the end and stop at the cap instead of formatting years
+            # of 1m bars only to keep the tail. Per-element float() because values may be object.
+            if max_points:
+                rows = zip(values[::-1], df.index[::-1])
+            else:
+                rows = zip(values, df.index)
+            points = []
+            for v, t in rows:
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(fv):
+                    continue
+                points.append([int(t.timestamp()), round(fv, 6)])
+                if max_points and len(points) == max_points:
+                    break
         if not points:
             continue
         if max_points:
@@ -403,34 +687,54 @@ def _build_candles(df, max_count=CANDLES_MAX_COUNT):
         vol = df['Volume'].to_numpy(dtype=float) if 'Volume' in df.columns else None
     except (TypeError, ValueError):
         return []  # non-numeric column — no candles rather than a crashed run
+    good = np.isfinite(o) & (o > 0) & np.isfinite(h) & (h > 0) \
+        & np.isfinite(l) & (l > 0) & np.isfinite(c) & (c > 0)
+    if vol is not None:
+        good &= np.isfinite(vol)
+    keep = np.flatnonzero(good)
     if max_count:  # tail — same convention as trades/panes; select it before formatting
-        good = np.isfinite(o) & (o > 0) & np.isfinite(h) & (h > 0) \
-            & np.isfinite(l) & (l > 0) & np.isfinite(c) & (c > 0)
-        if vol is not None:
-            good &= np.isfinite(vol)
-        keep = np.flatnonzero(good)[-max_count:]
+        keep = keep[-max_count:]
         return [[int(t.timestamp()),
                  round(float(o[i]), 6), round(float(h[i]), 6),
                  round(float(l[i]), 6), round(float(c[i]), 6),
                  None if vol is None else float(vol[i])]
                 for i, t in zip(keep, df.index[keep])]
-    candles = []
-    for i, t in enumerate(df.index):
-        bar = (float(o[i]), float(h[i]), float(l[i]), float(c[i]))
-        if not all(math.isfinite(x) and x > 0 for x in bar):
-            continue
-        if vol is None:
-            v = None
-        else:
-            v = float(vol[i])
-            if not math.isfinite(v):
-                continue
-        candles.append([int(t.timestamp()),
-                        round(bar[0], 6), round(bar[1], 6), round(bar[2], 6), round(bar[3], 6),
-                        v])
-    if max_count and len(candles) > max_count:
-        candles = candles[-max_count:]  # tail — same convention as trades/panes
-    return candles
+    # full history (the chart export): column-wise, whole numbers without '.0'
+    ts = _index_ts(df.index[keep])
+    vols = [None] * len(keep) if vol is None else _chart_nums(vol[keep], None)
+    return [list(r) for r in zip(ts, *(_chart_nums(a[keep]) for a in (o, h, l, c)), vols)]
+
+
+def _chart_sub5(interval):
+    from lib.data import _is_sub_5min
+    try:
+        return bool(_is_sub_5min(interval))
+    except (TypeError, ValueError):  # '1M' and the like: not a sub-5-minute bar
+        return False
+
+
+def _index_ts(index):
+    """[int(t.timestamp()) for t in index] without a Timestamp per bar (whole-second
+    DatetimeIndex); anything else goes the per-bar way, so the result is the same."""
+    if isinstance(index, pd.DatetimeIndex):
+        denom = {'s': 1, 'ms': 10**3, 'us': 10**6, 'ns': 10**9}.get(getattr(index, 'unit', 'ns'))
+        v = index.asi8
+        if denom and not (v % denom).any():
+            return (v // denom).tolist()
+    return [int(t.timestamp()) for t in index]
+
+
+def _chart_nums(a, digits=6):
+    """Candle values for the full-history chart: round(x, digits) as before, but a whole number
+    written without '.0' (TW futures and stock prices, lot volumes: ~20% of a chunk)."""
+    whole = (np.floor(a) == a) & (np.abs(a) < 2**53)
+    if whole.all():
+        return a.astype(np.int64).tolist()
+    whole = whole.tolist()
+    vals = a.tolist()
+    if digits is None:
+        return [int(x) if w else x for x, w in zip(vals, whole)]
+    return [int(x) if w else round(x, digits) for x, w in zip(vals, whole)]
 
 
 def _slice_ts(rows, t0, t1, key):
@@ -455,7 +759,8 @@ def _write_chart_dir(out_dir, df, candles, panes, trades, symbol, interval):
     Same element schemas as stats.json's candles / panes[].points / trades, but untruncated
     and split into CHART_CHUNK_BARS-bar chunks (by df.index position, so a pane point or
     trade on a bar whose candle was skipped still lands in exactly one chunk). More than
-    CHART_MAX_CHUNKS → keep the newest and flag manifest.truncated. Built in chart.tmp/
+    CHART_MAX_CHUNKS (CHART_SUB5_MAX_CHUNKS under 5-minute bars) → keep the newest and flag
+    manifest.truncated. Built in chart.tmp/
     and swapped in whole (the reporter never sees a half-written set; per-chunk sha1 in
     the manifest lets it detect a swap that raced its read). Hash = the chunk content, so
     re-running an identical backtest is a no-op for the uploader.
@@ -466,7 +771,7 @@ def _write_chart_dir(out_dir, df, candles, panes, trades, symbol, interval):
         return None
     n = len(df)
     n_chunks = -(-n // CHART_CHUNK_BARS)
-    first = max(0, n_chunks - CHART_MAX_CHUNKS)
+    first = max(0, n_chunks - (CHART_SUB5_MAX_CHUNKS if _chart_sub5(interval) else CHART_MAX_CHUNKS))
     truncated = first > 0
     _sweep_chart_leftovers(out_dir)
     # per writer: a live tick may rebuild chart/ while a BLAVE_MODE=backtest run does too
@@ -543,11 +848,12 @@ def _sweep_chart_leftovers(out_dir):
 
 
 def _chart_refresh_due(out_dir, tail_first_ts, tail_last_ts):
-    """Live tick: should chart/ be rebuilt? stats.json's candle tail keeps advancing while
-    chart/ stays frozen at backtest time; once the tail's first bar has moved past the last
-    chunk's t1 minus half the tail window, the two would soon stop overlapping and the
-    workspace would show a gap scrolling left. Rebuild then (or when no usable manifest),
-    throttled by the manifest's mtime so a short-window strategy can't rebuild every tick.
+    """Performance refresh of a live strategy: should chart/ be rebuilt? stats.json's candle
+    tail advances on every refresh while chart/ stays frozen at backtest time; once the
+    tail's first bar has moved past the last chunk's t1 minus half the tail window, the two
+    would soon stop overlapping and the workspace would show a gap scrolling left. Rebuild
+    then (or when no usable manifest), throttled by the manifest's mtime so a short-window
+    strategy can't rebuild on every refresh.
     """
     path = out_dir / 'chart' / 'manifest.json'
     try:
@@ -578,25 +884,87 @@ def _version_fields(stats):
     }
 
 
-def _same_code_version(idx, items, digest):
+def _same_code_version(idx, items, src):
     """Which stored version this code already is, or None (canon §2, same code mints nothing).
     `current` first: a pre-rule history can hold the same hash several times (a re-run with no
     edit used to mint again — v3 and v6 identical), and after restoring v3 its own re-run must
     stay on v3, not jump to v6. Otherwise the highest-numbered match."""
+    from lib.strategy import hash_matches
     cur = idx.get('current')
     for i in items:
-        if i.get('n') == cur and i.get('code_hash') == digest:
+        if i.get('n') == cur and hash_matches(src, i.get('code_hash')):
             return cur
-    hits = [i.get('n') for i in items if i.get('code_hash') == digest and isinstance(i.get('n'), int)]
+    hits = [i.get('n') for i in items if hash_matches(src, i.get('code_hash')) and isinstance(i.get('n'), int)]
     return max(hits) if hits else None
+
+
+class VersionIndexUnreadable(RuntimeError):
+    pass
+
+
+_BLOB_ONLY_KEYS = ('v', 'strategy', 'code', 'daily_dates', 'daily_returns', 'base', 'guide')
+
+
+def _index_readable_or_raise(name):
+    """Under the results lock, before stats.json is written: an index the mint will not be able
+    to read fails the backtest with nothing written, not new numbers beside the old version's
+    marker (canon §5). Broken or absent is the mint's to rebuild."""
+    from lib.strategy import versions_dir
+    try:
+        load_json(versions_dir(name) / 'index.json', encoding='utf-8')
+    except (FileNotFoundError, ValueError):
+        pass
+    except OSError as e:
+        raise VersionIndexUnreadable(
+            f"{versions_dir(name) / 'index.json'} could not be read ({type(e).__name__}) — nothing "
+            f"written; run the backtest again") from e
+
+
+def _index_for_mint(vdir):
+    """versions/index.json for the mint's read-modify-write. Still locked after the retries →
+    VersionIndexUnreadable (the backtest fails and can be run again). Not JSON / not an object
+    → set aside as index.json.corrupt and rebuilt from the v<N>.json blobs on disk, the counter
+    continuing from the highest N: never a counter back at 1 writing over a stored version."""
+    path = vdir / 'index.json'
+    try:
+        idx = load_json(path, encoding='utf-8')
+    except FileNotFoundError:
+        idx = None
+    except ValueError:
+        idx = False
+    except OSError as e:
+        raise VersionIndexUnreadable(
+            f"{path} could not be read ({type(e).__name__}) — no version minted; run the backtest "
+            f"again") from e
+    if isinstance(idx, dict):
+        return idx
+    if idx is not None:
+        atomic_replace(path, vdir / 'index.json.corrupt')
+    blobs = {}
+    for f in vdir.glob('v*.json'):
+        m = re.fullmatch(r'v(\d+)\.json', f.name)
+        if m:
+            blobs[int(m.group(1))] = f
+    if not blobs:
+        return {}
+    items = []
+    for n in sorted(blobs):
+        try:
+            blob = load_json(blobs[n], encoding='utf-8')
+        except (OSError, ValueError):
+            continue
+        if isinstance(blob, dict) and blob.get('n') == n:
+            items.append({k: v for k, v in blob.items() if k not in _BLOB_ONLY_KEYS})
+    top = max(blobs)
+    return {'v': 1, 'counter': top, 'current': items[-1]['n'] if items else None, 'items': items}
 
 
 def _mint_version(config, stats, mode, src=None):
     """Freeze this backtest as strategies/<name>/versions/v<N>.json and refresh index.json
     (.claude/docs/strategy-versions.md). Returns the version number this run belongs to, or None.
 
-    BACKTEST ONLY. run() is also the live/cron tick, which rewrites stats.json every bar
-    with the same code — minting there would give a deployed 1h strategy 24 versions a day
+    BACKTEST ONLY. run() is also the live/cron tick and the performance refresh, both on
+    the same code — minting there would give a deployed 1h strategy 24 versions a day
     and push every real one out of the 20-version window within a day.
 
     `src` is the file's bytes as run() read them when it started — not re-read here: the
@@ -617,7 +985,7 @@ def _mint_version(config, stats, mode, src=None):
             logging.warning("version not minted: no __file__ in config — call run(locals(), …)")
             return None
         src = Path(src_path).read_bytes()
-    from lib.strategy import VERSIONS_KEEP, code_hash, load_index, versions_dir, versions_lock
+    from lib.strategy import GUIDE_PENDING, VERSIONS_KEEP, code_hash, take_guide, versions_dir, versions_lock
     name = config['STRATEGY_NAME']
     vdir = versions_dir(name)
     os.makedirs(vdir, exist_ok=True)
@@ -626,14 +994,18 @@ def _mint_version(config, stats, mode, src=None):
     digest = code_hash(src)
 
     with versions_lock(name):
-        idx   = load_index(name) or {}
+        idx   = _index_for_mint(Path(vdir))
         items = [i for i in (idx.get('items') or []) if isinstance(i, dict)]
-        same  = _same_code_version(idx, items, digest)
+        same  = _same_code_version(idx, items, src)
         if same is not None:
             if idx.get('current') != same or idx.get('last_note') != note:
                 _write_json_atomic(vdir / 'index.json',
                                    {'v': 1, 'counter': idx.get('counter') or same, 'current': same,
                                     'last_note': note, 'items': items})
+            try:
+                os.remove(vdir / GUIDE_PENDING)   # nothing new to describe
+            except OSError:
+                pass
             n = same
         else:
             n = int(idx.get('counter') or 0) + 1
@@ -644,18 +1016,23 @@ def _mint_version(config, stats, mode, src=None):
             entry_note = '' if note and note == idx.get('last_note') else note
             at     = int(stats.get(GENERATED_AT_KEY) or time.time())
             entry  = {'n': n, 'at': at, 'note': entry_note, 'code_hash': digest, **_version_fields(stats)}
+            # The version this edit started from (`current`, not n-1: restore v5, edit → base 5).
+            # Blob only, with the guide written against it — canon §9 keeps index.json small.
+            base = idx.get('current') if any(i.get('n') == idx.get('current') for i in items) else None
+            guide = take_guide(vdir, src, base)
+            extra = {k: v for k, v in (('base', base), ('guide', guide)) if v}
 
             # Compact (indent=None): the daily curve is thousands of numbers and this blob is
             # uploaded as-is.
             _write_json_atomic(vdir / f'v{n}.json',
-                               {'v': 1, 'strategy': name, **entry,
+                               {'v': 1, 'strategy': name, **entry, **extra,
                                 'code':          src.decode('utf-8', 'replace'),
                                 'daily_dates':   stats.get('daily_dates') or [],
                                 'daily_returns': stats.get('daily_returns') or []},
                                indent=None)
 
             items.append(entry)
-            for old in items[:-VERSIONS_KEEP]:  # canon §8: keep 20; the api sweeps its own copy
+            for old in items[:-VERSIONS_KEEP]:  # canon §8: keep VERSIONS_KEEP; the api sweeps its own copy
                 try:
                     os.remove(vdir / f"v{old.get('n')}.json")
                 except OSError:
@@ -687,12 +1064,12 @@ def _superseded(config, src0):
         # was still importing — same ghost as below
         return bool(config.get('__file__'))
     expect = os.environ.get('BLAVE_EXPECT_CODE_HASH')
-    if expect:
-        from lib.strategy import code_hash
-        if code_hash(src0) != expect:
-            return True
+    from lib.strategy import code_hash, hash_matches
+    if expect and not hash_matches(src0, expect):
+        return True
     try:
-        return Path(config['__file__']).read_bytes() != src0
+        # a rename landing mid-run is not an edit: same code, same numbers
+        return code_hash(Path(config['__file__']).read_bytes()) != code_hash(src0)
     except OSError:
         return True
 
@@ -718,10 +1095,19 @@ def _results_lock(name):
         cm.__exit__(None, None, None)
 
 
-def _discard_superseded(strategy_name):
-    logging.warning("backtest discarded: strategy file changed while it ran (superseded)")
-    print(f"  ⚠️ Backtest discarded — {strategy_name}'s strategy file changed while it ran; "
+def _discard_superseded(strategy_name, what='Backtest'):
+    logging.warning("%s discarded: strategy file changed while it ran (superseded)", what.lower())
+    print(f"  ⚠️ {what} discarded — {strategy_name}'s strategy file changed while it ran; "
           f"nothing was written. Re-run it.")
+
+
+def _results_lock_for(mode, refresh, strategy_name, out_dir):
+    """The write-tail lock (_results_lock) for a backtest always; for a performance refresh
+    only when versions/ already exists — the lock file would create the folder, and restore()
+    (the writer the lock guards against) can only touch a strategy that has versions."""
+    if mode == 'backtest' or (refresh and (Path(out_dir) / 'versions').is_dir()):
+        return _results_lock(strategy_name)
+    return contextlib.nullcontext()
 
 
 def _clear_rerun(strategy_name):
@@ -731,6 +1117,67 @@ def _clear_rerun(strategy_name):
     try:
         os.remove(versions_dir(strategy_name) / 'rerun.json')
     except OSError:
+        pass
+
+
+LIBRARY_PICKS = _REPO_ROOT / 'state' / 'library_picks.json'   # = shell/main.js LIB_PICKS_FILE
+LIBRARY_PICK_TTL_S = 24 * 3600
+
+
+def _claim_library_pick(strategy_name, out_dir, src):
+    """A desktop 策略庫 pick (shell/main.js libraryDownload records sha256(code) → listing id) gets
+    its source.json on its first backtest, so it counts as a library install whatever the agent
+    skipped (references/marketplace.md › Desktop-downloaded picks). Byte-identical code only, and
+    only while every version under this name is that code: a re-install over the user's own
+    strategy of the same name, a fork (its own STRATEGY_NAME, so other bytes) and a bundle's split
+    files never match. A matched record is used up whether or not it labels anything."""
+    if not src or (Path(out_dir) / 'source.json').exists():
+        return
+    try:
+        picks = load_json(LIBRARY_PICKS, encoding='utf-8')
+    except (OSError, ValueError):
+        return
+    digest = hashlib.sha256(src).hexdigest()
+    pick = picks.get(digest) if isinstance(picks, dict) else None
+    if not isinstance(pick, dict):
+        return
+    try:
+        del picks[digest]
+        _write_json_atomic(LIBRARY_PICKS, picks)
+    except OSError:
+        return   # not used up → not claimed: one record must never label two strategies
+    sid, at = pick.get('id'), pick.get('at')
+    if not (type(sid) is int and 0 < sid < 10 ** 10 and isinstance(at, (int, float))
+            and 0 <= time.time() - at / 1000 <= LIBRARY_PICK_TTL_S):
+        return
+    from lib.strategy import hash_matches, load_index
+    items = [i for i in ((load_index(strategy_name) or {}).get('items') or []) if isinstance(i, dict)]
+    if items and all(hash_matches(src, i.get('code_hash')) for i in items):
+        _write_json_atomic(Path(out_dir) / 'source.json', {'marketplace_id': sid}, indent=None)
+
+
+FEED_WAIT_ENV = 'BLAVE_FEED_WAIT_FILE'   # = manager/wait_for_bar FEED_WAIT_ENV
+
+
+def _note_feed_wait(e):
+    """A live run refused by align_feed (FeedNotPublished): tell manager/wait_for_bar, which set
+    FEED_WAIT_ENV, so it waits for the row like its own freshness check does instead of
+    reporting a failed run. The exception still propagates."""
+    path = os.environ.get(FEED_WAIT_ENV)
+    if not path:
+        return
+    try:
+        from lib.data import FeedNotPublished
+    except ImportError:
+        return
+    if not isinstance(e, FeedNotPublished):
+        return
+    try:
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump({'source': str(e.source), 'need': pd.Timestamp(e.need).isoformat(),
+                       'due_at': pd.Timestamp(e.due_at).isoformat(),
+                       'last_bar': pd.Timestamp(e.last_bar).isoformat()}, f)
+    except (OSError, TypeError, ValueError):
         pass
 
 
@@ -746,7 +1193,7 @@ def _drift_flag(config, mode):
     backtests the funded original side by side with its fork, and a gate there breaks it."""
     if mode == 'backtest' or not config.get('__file__'):
         return
-    from lib.strategy import code_hash, load_index, versions_dir
+    from lib.strategy import code_hash, hash_matches, load_index, versions_dir
     name  = config['STRATEGY_NAME']
     idx   = load_index(name) or {}
     items = [i for i in (idx.get('items') or []) if isinstance(i, dict)]
@@ -754,16 +1201,17 @@ def _drift_flag(config, mode):
         return  # never versioned on this machine (older config) — nothing to compare against
     # the version `current` points at, not the last entry: after a restore they differ
     current = next((i for i in items if i.get('n') == idx.get('current')), items[-1])
-    digest  = code_hash(Path(config['__file__']).read_bytes())
+    src     = Path(config['__file__']).read_bytes()
+    digest  = code_hash(src)
     path    = versions_dir(name) / 'drift.json'
-    if digest != current.get('code_hash'):
+    if not hash_matches(src, current.get('code_hash')):
         # a restore may have written the file after the index was read above: read it again
         # before flagging, or the flag lands after restore removed it
         idx2  = load_index(name) or {}
         items2 = [i for i in (idx2.get('items') or []) if isinstance(i, dict)]
         if items2:
             current = next((i for i in items2 if i.get('n') == idx2.get('current')), items2[-1])
-    if digest == current.get('code_hash'):
+    if hash_matches(src, current.get('code_hash')):
         try:
             os.remove(path)
         except OSError:
@@ -775,6 +1223,13 @@ def _drift_flag(config, mode):
                 return
     except (OSError, ValueError):
         pass
+    from lib.strategy import rekey_current
+    if rekey_current(name, src):   # renamed in chat, current minted before the name stopped counting
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return
     _write_json_atomic(path, {'code_hash': digest, 'version': current.get('n'),
                               'at': int(time.time())})
 
@@ -810,6 +1265,115 @@ def _send_best_effort(send_fn, arg):
         print(f"⚠️ Telegram send failed, nothing was delivered: {e}")
 
 
+# ── The chart that goes into the chat (spec clarify-form-v2-2026-12-16 A) ─────
+# A second drawing of pnl.png with a three-line heading: version and status, total return against
+# buy-and-hold, the strategy code. pnl.png itself keeps the plain title — it is also the web's
+# backtest-tab picture and the listing image.
+
+def _chart_zh():
+    lang = (os.environ.get(UI_LANG_ENV) or '').strip().lower()
+    return not lang or lang.startswith(('zh', 'cn'))
+
+
+def _pct_text(x):
+    """126.4 → '126%', 12345 → '12,345%', −3.6 → '−4%' (a real minus); −0.4 → '0%'."""
+    r = int(round(float(x)))
+    return f"{'−' if r < 0 else ''}{abs(r):,}%"
+
+
+def _finite(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def _short_symbol(sym):
+    s = str(sym or '')
+    return s[:-4].rstrip('-_/') if s.upper().endswith('USDT') and len(s) > 4 else s
+
+
+def _version_counter(name):
+    """index.json's counter before this run mints; 0 when there are no versions yet. None when it cannot
+    be told: an unreadable index beside stored v*.json blobs (_index_for_mint rebuilds from them and
+    the same code gets its old number back) — the heading then says no check status."""
+    try:
+        from lib.strategy import load_index, versions_dir
+        idx = load_index(name)
+        if idx is None:
+            return None if any(Path(versions_dir(name)).glob('v*.json')) else 0
+        c = idx.get('counter')
+        return int(c) if c is not None else 0
+    except Exception:
+        return None
+
+
+def _chart_version_state(name, out_dir, src, ver, counter0):
+    """What the heading's first line says (A3), checked in order: 'kept' (lib.iterate's closing rerun,
+    PUSH_CHART_ENV), 'plain' (a library install nobody edited: source.json and every version this
+    code), 'new' (this run minted it — _mint_version returns the old number for unchanged code, so the
+    counter is compared), 'plain' (a re-run of a version that may well have been checked).
+    None: no version number → no first line."""
+    if ver is None:
+        return None
+    if os.environ.get(PUSH_CHART_ENV) == '1':
+        return 'kept'
+    try:
+        if src and (Path(out_dir) / 'source.json').exists():
+            from lib.strategy import hash_matches, load_index
+            items = [i for i in ((load_index(name) or {}).get('items') or []) if isinstance(i, dict)]
+            if items and all(hash_matches(src, i.get('code_hash')) for i in items):
+                return 'plain'
+    except Exception as e:
+        logging.warning("library check for the chart heading skipped: %s", e)
+    return 'new' if counter0 is not None and ver > counter0 else 'plain'
+
+
+def _chart_headline(stats, ver, state, title, zh=None):
+    """(line 1 or None, line 2 or None, line 3) for lib.analysis plot_pnl(headline=…). stats is this
+    run's stats.json dict: the [%] keys are percents on both types (Type C's total_ret is a fraction)."""
+    zh = _chart_zh() if zh is None else zh
+    first = None
+    if ver is not None and state:
+        first = {'kept':  (f"留下第 {ver} 版", f"Kept v{ver}"),
+                 'new':   (f"第 {ver} 版，還沒檢查完", f"v{ver}, checks not finished"),
+                 'plain': (f"第 {ver} 版", f"v{ver}")}[state][0 if zh else 1]
+    second = None
+    ret = stats.get('Total Return [%]')
+    if _finite(ret):
+        second = (f"總報酬 {_pct_text(ret)}" if zh else f"Return {_pct_text(ret)}")
+        bh = stats.get('benchmark_bh')
+        if 'Benchmark Return [%]' in stats:
+            b = stats.get('Benchmark Return [%]')
+            if _finite(b):
+                second += (f"，單純持有 {_pct_text(b)}" if zh else f", buy and hold {_pct_text(b)}")
+        elif isinstance(bh, dict) and _finite(bh.get('ret_pct')):
+            sym = _short_symbol(bh.get('symbol'))
+            b = (sym + ' ' if sym else '') + _pct_text(bh['ret_pct'])
+            second += (f"，單純持有 {b}" if zh else f", buy and hold {b}")
+        elif _finite(stats.get('benchmark_strategy_ret_pct')):
+            b = _pct_text(stats['benchmark_strategy_ret_pct'])
+            second += (f"，贏過 {b} 的隨機組合" if zh else f", beat {b} of random portfolios")
+    return (first, second, str(title))
+
+
+def _chat_chart(saved, draw, lines_fn):
+    """(path to push, temp dir to remove or None). draw(path, headline) redraws the chart with the
+    heading into a temp folder — same file name, so the .png mime (lib.notify) and every reader of
+    the name stay as they are. Any failure → the saved pnl.png goes out as before."""
+    tmp = None
+    try:
+        lines = lines_fn()
+        tmp = tempfile.mkdtemp(prefix='blave-chart-')
+        path = os.path.join(tmp, 'pnl.png')
+        with contextlib.redirect_stdout(io.StringIO()):   # its "Chart saved: <temp>" is not for the agent
+            draw(path, lines)
+        if os.path.getsize(path) > 0:
+            return path, tmp
+    except Exception as e:  # half-updated lib.analysis without headline=, a font error, a full disk
+        logging.warning("chat chart heading skipped: %s", e)
+    if tmp:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return saved, None
+
+
 # ── Look-ahead (truncation-invariance) check — every backtest ─────────────────
 # A causal strategy gives the same position at bar t whether or not bars after t exist.
 # MCPT cannot see a look-ahead (it permutes returns under a fixed position), so this is the
@@ -828,6 +1392,14 @@ LOOKAHEAD_BUDGET_S = 30.0      # stop adding cuts past this; the verdict says ho
 # random pool reached such a cut by luck.
 LOOKAHEAD_RTOL     = 1e-6
 LOOKAHEAD_ATOL     = 1e-9
+# OOS dedicated machine only (coord sets these; nothing in the fleet does): the daily re-run of a
+# listed strategy draws its cuts from the bars since the listing date first, more of them and on a
+# longer budget, and writes the verdict where coord's collect step can read it.
+LOOKAHEAD_FROM_ENV      = 'BLAVE_LOOKAHEAD_FROM'      # YYYY-MM-DD listing date
+LOOKAHEAD_FROM_CUTS     = 20
+LOOKAHEAD_FROM_BUDGET_S = 120.0
+LOOKAHEAD_VERDICT_ENV   = 'BLAVE_LOOKAHEAD_VERDICT'   # verdict file path (relative = workspace root)
+SKIP_MCPT_ENV           = 'BLAVE_SKIP_MCPT'           # '1': no automatic MCPT on this backtest
 _LOOKAHEAD_PATTERNS = (
     ('shift(-',             'negative shift reads a later bar'),
     ('bfill',               'backward fill copies a later value onto earlier bars'),
@@ -870,18 +1442,28 @@ def _cut_for(idx, cut, ref):
     return max(c for c, _ in cands)
 
 
+USERDATA_SOURCE = 'userdata'   # _feed_source's key for fetch_userdata: indexed by known_at already
+
+
 def _cut_by_availability(obj, cut, source):
     """A recorded lib.data feed (a FEED_TIMING source) cut to the rows PUBLISHED by `cut`
     rather than the rows STAMPED before it: a row stamped D 00:00 but published D 20:00 did
     not exist at a D 10:00 cut, so a strategy that let a D 09:00 bar read it shows up as a
     look-ahead. `cut` is the first removed bar's label = the last kept bar's close; a naive
     cut takes the later of its UTC / feed-tz readings (cutting late hides, never invents).
+    The user's own data (USERDATA_SOURCE) is cut the same way by its known_at index — not by
+    _cut_for, which would pick the Taipei reading for naive UTC daily bars and invent a leak.
     None when the frame's times cannot be computed — the caller falls back to stamps."""
     try:
-        from lib.data import FEED_TIMING, feed_available_at
-        avail = feed_available_at(obj, source)
+        if source == USERDATA_SOURCE:
+            avail, tz = obj.index, obj.index.tz
+            if tz is None:
+                return None
+        else:
+            from lib.data import FEED_TIMING, feed_available_at
+            avail, tz = feed_available_at(obj, source), FEED_TIMING[source]['tz']
         if cut.tz is None:
-            at = max(cut.tz_localize('UTC'), cut.tz_localize(FEED_TIMING[source]['tz']))
+            at = max(cut.tz_localize('UTC'), cut.tz_localize(tz))
         else:
             at = cut
         return obj.loc[np.asarray(avail <= at)].copy()
@@ -916,7 +1498,10 @@ def _truncate(obj, cut, ref=None, source=None):
 
 
 def _feed_source(fetcher_name):
-    """lib.data fetcher name → its FEED_TIMING key, or None for price / snapshot fetchers."""
+    """lib.data fetcher name → its FEED_TIMING key (USERDATA_SOURCE for fetch_userdata), or None
+    for price / snapshot fetchers."""
+    if fetcher_name == 'fetch_userdata':
+        return USERDATA_SOURCE
     try:
         from lib.data import FEED_TIMING
     except ImportError:
@@ -931,12 +1516,66 @@ class _Raised:
         self.exc = exc
 
 
+def _counted_fetchers():
+    """The public lib.data fetchers a strategy's data may come from (quality_check's two lists,
+    fetch_* only), or None on a lib without them — the no-lib-data check is then off.
+    fetch_userdata is not one: the user's own numbers are never trading prices, so they neither
+    count as lib data nor join the price pool the nomatch check compares against."""
+    try:
+        from lib.quality_check import _DESKTOP_PUBLIC_DATA, _BLAVE_DATA
+    except ImportError:
+        return None
+    return frozenset(n for n in _DESKTOP_PUBLIC_DATA | _BLAVE_DATA
+                     if n.startswith('fetch_') and n not in _NOT_PRICE_SOURCES)
+
+
+_NOT_PRICE_SOURCES = frozenset({'fetch_userdata'})
+
+
+_LIB_DATA_FILE = os.path.realpath(_REPO_ROOT / 'lib' / 'data.py')
+
+
+def _official_fetcher(fn):
+    """Defined in the workspace's own lib/data.py — not a function a strategy put in its place."""
+    try:
+        return (getattr(fn, '__module__', None) == 'lib.data'
+                and os.path.realpath(fn.__code__.co_filename) == _LIB_DATA_FILE)
+    except (AttributeError, TypeError, OSError):
+        return False
+
+
+def _has_rows(x):
+    if isinstance(x, (pd.DataFrame, pd.Series)):
+        return len(x) > 0
+    if isinstance(x, dict):
+        x = list(x.values())
+    if isinstance(x, (list, tuple)):
+        return any(len(v) > 0 if isinstance(v, (pd.DataFrame, pd.Series)) else v is not None for v in x)
+    return x is not None
+
+
+def _symbol_hint(args, kwargs):
+    v = args[0] if args else kwargs.get('symbol', kwargs.get('stock_id'))
+    return _norm_symbol(v) if isinstance(v, str) else None
+
+
+def _norm_symbol(s):
+    return re.sub(r'[^A-Z0-9]', '', str(s).upper())
+
+
 class _FetchRecorder:
     """Wraps every lib.data fetch_* for the duration of one fetch_data call — and the
     strategy module's own global of the same function, for a top-level
     `from lib.data import fetch_kline`. Records (call → copy of result) on the real run;
     replays truncated copies during the look-ahead check. Top-level calls only: a fetcher
-    calling another fetcher is recorded once, as the outer call."""
+    calling another fetcher is recorded once, as the outer call.
+
+    While recording it also notes whether fetch_data got any data from lib (got_lib): a call
+    counts when it is a public fetcher of the official lib/data.py and returned something
+    non-empty (a BatchIncomplete with a non-empty .partial too). Aliases the wrapping above
+    does not reach (`fetch_kline as get_k`, functools.partial, a helper module in the
+    strategy's folder) are counted through a pass-through wrapper that records nothing, so
+    the look-ahead replay sees exactly what it saw before."""
 
     def __init__(self, config):
         import threading
@@ -944,6 +1583,26 @@ class _FetchRecorder:
         self.records = {}
         self.usable  = True
         self._depth  = threading.local()
+        self.counted = _counted_fetchers()
+        self.got_lib = False
+        self.lib_calls = []   # (record key or None, symbol hint, BatchIncomplete.partial or None)
+
+    def _note(self, name, fn, out, key, args, kwargs, raised=False):
+        try:
+            if self.counted is None or name not in self.counted or not _official_fetcher(fn):
+                return
+            partial = None
+            if raised:
+                import lib.data as D
+                if not (isinstance(out, getattr(D, 'BatchIncomplete', ())) and _has_rows(getattr(out, 'partial', None))):
+                    return
+                partial = out.partial
+            elif not _has_rows(out):
+                return
+            self.got_lib = True
+            self.lib_calls.append((key, _symbol_hint(args, kwargs), partial))
+        except Exception as e:   # bookkeeping only: never in the way of the fetch
+            logging.warning("lib data note skipped: %s", e)
 
     @staticmethod
     def _key(name, args, kwargs):
@@ -981,18 +1640,84 @@ class _FetchRecorder:
                 except Exception as e:
                     # a symbol the real run skipped on error must be skipped the same way
                     if depth == 0:
-                        self.records[self._key(name, args, kwargs)] = _Raised(e)
+                        key = self._key(name, args, kwargs)
+                        self.records[key] = _Raised(e)
+                        self._note(name, fn, e, key, args, kwargs, raised=True)
                     raise
                 finally:
                     self._depth.n = depth
                 if depth == 0:
+                    key = self._key(name, args, kwargs)
                     try:
-                        self.records[self._key(name, args, kwargs)] = _truncate(out, None)
+                        self.records[key] = _truncate(out, None)
                     except Exception:
                         self.usable = False
+                        key = None
+                    self._note(name, fn, out, key, args, kwargs)
                 return out
             return wrapper
-        return self._patched(make)
+
+        def counter(name, fn):
+            # Leaves _depth alone: the call goes straight through, so a composite fetcher's inner calls are
+            # recorded at depth 0 exactly as without this wrapper (the look-ahead replay must not change).
+            def wrapper(*args, **kwargs):
+                top = getattr(self._depth, 'n', 0) == 0
+                try:
+                    out = fn(*args, **kwargs)
+                except Exception as e:
+                    if top:
+                        self._note(name, fn, e, None, args, kwargs, raised=True)
+                    raise
+                if top:
+                    self._note(name, fn, out, None, args, kwargs)
+                return out
+            return wrapper
+
+        @contextlib.contextmanager
+        def cm():
+            import lib.data as D
+            originals = {id(f): (n, f) for n, f in vars(D).items() if n.startswith('fetch_') and callable(f)}
+            with self._patched(make):
+                swapped = self._swap_aliases(originals, counter)
+                try:
+                    yield
+                finally:
+                    for d, k, old, new in reversed(swapped):
+                        if d.get(k) is new:
+                            d[k] = old
+        return cm()
+
+    def _swap_aliases(self, originals, counter):
+        """Point the strategy's other names for a lib fetcher at a counting wrapper: its module
+        globals and every module loaded from its folder. Returns (dict, key, old, new) to undo."""
+        import functools
+        spaces = [self.config]
+        folder = _REPO_ROOT / 'strategies' / str(self.config.get('STRATEGY_NAME') or '')
+        try:
+            folder = os.path.realpath(folder) + os.sep
+            for m in list(sys.modules.values()):
+                f = getattr(m, '__file__', None)
+                if f and os.path.realpath(f).startswith(folder) and vars(m) is not self.config:
+                    spaces.append(vars(m))
+        except Exception as e:
+            logging.warning("lib data alias scan skipped: %s", e)
+        swapped = []
+        for d in spaces:
+            for k, v in list(d.items()):
+                try:
+                    if isinstance(v, functools.partial) and id(v.func) in originals:
+                        n, f = originals[id(v.func)]
+                        new = functools.partial(counter(n, f), *v.args, **(v.keywords or {}))
+                    elif callable(v) and id(v) in originals and originals[id(v)][1] is v:
+                        n, f = originals[id(v)]
+                        new = counter(n, f)
+                    else:
+                        continue
+                    d[k] = new
+                    swapped.append((d, k, v, new))
+                except Exception as e:
+                    logging.warning("lib data alias %s skipped: %s", k, e)
+        return swapped
 
     def replaying(self, cut, ref=None):
         import contextlib
@@ -1025,6 +1750,161 @@ class _FetchRecorder:
             finally:
                 requests.Session.request = orig
         return cm()
+
+
+NO_LIB_DATA_LINE = ("⚠️ No lib data: fetch_data did not get any data from a successful lib.data fetch call — "
+                    "if you wrote this strategy, fetch the bars with lib/data.py (references/strategy-code.md › "
+                    "Data a strategy may use); if the user gave you the data, tell them what it means for live trading.")
+NOMATCH_LINE = "⚠️ Data check: some trading prices are not in the lib data this run fetched."
+# references/strategy-code.md › User data: the agent adds a sentence to the report for each
+USERDATA_ASSUMED_LINE = ("ℹ️ User data assumed: {name} rows {start}–{end} are counted as known the day after "
+                         "their date (filled in later; the real time is not known).")
+USERDATA_FORCED_LINE = ("ℹ️ User data forced: {name} rows {start}–{end} were added although they did not match "
+                        "the existing values.")
+NOMATCH_PER_SYMBOL = 200
+NOMATCH_TOTAL = 2000
+
+
+def _userdata_lines(data_mod):
+    """After compute: which of the user's assumed / forced rows this backtest's bars actually used
+    (lib.data.align_userdata notes them) → one fixed line each, with the data set's name and span."""
+    used = getattr(data_mod, '_userdata_used', None) if data_mod is not None else None
+    if data_mod is not None:
+        data_mod._userdata_used = None
+    if not used:
+        return
+    for flag, line in (('assumed', USERDATA_ASSUMED_LINE), ('forced', USERDATA_FORCED_LINE)):
+        for data_id, days in sorted(used.get(flag, {}).items()):
+            if not days:
+                continue
+            name = data_id
+            try:
+                from lib.userdata import read_meta
+                name = read_meta(data_id).get('name') or data_id
+            except Exception as e:
+                logging.warning("user data name not read: %s", e)
+            ds = sorted(days)
+            print(f"  {line.format(name=name, start=ds[0].replace('-', '/'), end=ds[-1].replace('-', '/'))}")
+
+
+def _flag_backtest(why):
+    """One bt_flagged event for this backtest (lib/iterate's turn ledger; the runtime sends it at turn end)."""
+    try:
+        _iterate('flag_backtest', why)
+    except Exception as e:   # an older lib/iterate, or the ledger unwritable: measurement only
+        logging.warning("bt_flagged %s not recorded: %s", why, e)
+
+
+def _sig10(a):
+    """Rounded to 10 significant digits: the same price parsed or copied twice compares equal. A strategy that
+    casts prices to float32 no longer matches lib's float64 and is counted nomatch (known false positive)."""
+    a = np.asarray(a, dtype=float)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        mag = np.floor(np.log10(np.abs(a)))
+    scale = 10.0 ** (9 - np.clip(np.where(np.isfinite(mag), mag, 0.0), -290, 290))
+    return np.round(a * scale) / scale
+
+
+def _priced(a):
+    a = np.asarray(a, dtype=float).ravel()
+    return a[np.isfinite(a) & (a > 0)]
+
+
+def _lib_closes(obj, hint, out, depth=0):
+    """Close prices in one lib return → out {normalised symbol or None: [arrays]}: a 'Close'
+    column (any MultiIndex level), a dict's 'Close' key (a wide table: one column per symbol),
+    a dict keyed by symbol (fetch_kline_batch)."""
+    if depth > 3:
+        return
+    if isinstance(obj, pd.DataFrame):
+        cols = obj.columns
+        if isinstance(cols, pd.MultiIndex):
+            for lvl in range(cols.nlevels):
+                for v in cols.get_level_values(lvl).unique():
+                    if str(v).lower() != 'close':
+                        continue
+                    sub = obj.xs(v, axis=1, level=lvl)
+                    if isinstance(sub, pd.Series):
+                        out.setdefault(hint, []).append(sub.values)
+                    else:
+                        for c in sub.columns:
+                            out.setdefault(_norm_symbol(c), []).append(sub[c].values)
+            return
+        for c in cols:
+            if str(c).lower() == 'close':
+                col = obj[c]
+                out.setdefault(hint, []).append((col.iloc[:, 0] if isinstance(col, pd.DataFrame) else col).values)
+        return
+    if isinstance(obj, pd.Series):
+        if str(obj.name).lower() == 'close':
+            out.setdefault(hint, []).append(obj.values)
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if str(k).lower() == 'close' and isinstance(v, pd.DataFrame):
+                for c in v.columns:
+                    out.setdefault(_norm_symbol(c), []).append(v[c].values)
+            elif str(k).lower() == 'close' and isinstance(v, pd.Series):
+                out.setdefault(hint, []).append(v.values)
+            else:
+                _lib_closes(v, _norm_symbol(k) if isinstance(k, str) else hint, out, depth + 1)
+        return
+    if isinstance(obj, (list, tuple)):
+        for v in obj:
+            _lib_closes(v, hint, out, depth + 1)
+
+
+def _trading_closes(data, result):
+    """What the backtest books PnL on: Type A → {None: data['Close']}; Type C → {symbol: price_df['close'][symbol]}."""
+    if isinstance(result, pd.Series) or (isinstance(result, tuple) and result and isinstance(result[0], pd.Series)):
+        if isinstance(data, pd.DataFrame) and 'Close' in data.columns:
+            col = data['Close']
+            return {None: (col.iloc[:, 0] if isinstance(col, pd.DataFrame) else col).values}
+        return {}
+    if isinstance(result, tuple) and len(result) >= 2 and isinstance(result[1], pd.DataFrame) \
+            and isinstance(result[1].columns, pd.MultiIndex) and 'close' in result[1].columns.get_level_values(0):
+        close = result[1]['close']
+        return {_norm_symbol(c): close[c].values for c in close.columns}
+    return {}
+
+
+def _sample(a, n):
+    return a[np.unique(np.linspace(0, len(a) - 1, n).astype(int))] if len(a) > n else a
+
+
+def _prices_off_lib(recorder, data, result):
+    """True when a sampled trading price is not among the same symbol's lib closes this run fetched;
+    None when nothing could be compared (no lib Close found, no symbol with a same-name lib column)."""
+    lib = {}
+    for key, hint, partial in recorder.lib_calls:
+        rec = partial if partial is not None else recorder.records.get(key) if key is not None else None
+        if rec is not None and not isinstance(rec, _Raised):
+            _lib_closes(rec, hint, lib)
+    if not lib:
+        return None
+    trade = _trading_closes(data, result)
+    if None in trade:   # Type A, one symbol: every lib Close this run fetched
+        pool = {None: [a for arrs in lib.values() for a in arrs]}
+    else:
+        pool = lib
+    judged = [k for k in sorted(trade, key=str) if pool.get(k)]
+    if not judged:
+        return None
+    per = max(1, min(NOMATCH_PER_SYMBOL, NOMATCH_TOTAL // len(judged)))
+    left = NOMATCH_TOTAL
+    for k in judged:
+        if left <= 0:
+            break
+        want = _sig10(_sample(_priced(trade[k]), min(per, left)))
+        left -= len(want)
+        found = np.zeros(len(want), dtype=bool)
+        for arr in pool[k]:
+            found |= np.isin(want, _sig10(_priced(arr)))
+            if found.all():
+                break
+        if not found.all():
+            return True
+    return False
 
 
 def _lookahead_positions(result, warmup):
@@ -1182,6 +2062,33 @@ def _lookahead_skip_mask(result, data, index):
     return skip
 
 
+_NEWER_LIB_RE = re.compile(r"(\w+)\(\) got an unexpected keyword argument '(\w+)'")
+
+
+def _raise_if_newer_lib(e):
+    """A lib function called with an argument it does not take: a typo, or a strategy written on
+    a newer lib — one sentence that names the arguments it does take, not a traceback (a live
+    tick's output reaches the user through manager/alert_failure.py)."""
+    import difflib, inspect
+    m = _NEWER_LIB_RE.search(str(e))
+    fn = m and next((f for name, mod in list(sys.modules.items()) if name.startswith('lib.')
+                     for f in (vars(mod).get(m.group(1)),) if callable(f)), None)   # not getattr: lib.data's module __getattr__ raises
+    if not fn:
+        return
+    try:
+        params = [p for p in inspect.signature(fn).parameters if p not in ('args', 'kwargs')]
+    except (TypeError, ValueError):
+        params = []
+    close = difflib.get_close_matches(m.group(2), params, n=1)
+    raise SystemExit(
+        f"❌ {m.group(1)}() has no argument {m.group(2)}= in this machine's lib — a typo, or a strategy "
+        f"written on a newer lib."
+        + (f" Did you mean {close[0]}=?" if close else "")
+        + (f" It takes: {', '.join(params)}." if params else "")
+        + " Your own strategy: fix the name. A strategy from elsewhere (library, another machine) that "
+          "uses it as written: update first (say 「更新」 / press Update), then run it again.") from e
+
+
 def _lookahead_source_hints(config):
     """Lines of the strategy file that match a known look-ahead pattern — attached to a
     refusal only (never a finding on their own: `shift(-1)` in a comment is harmless)."""
@@ -1202,7 +2109,8 @@ def _lookahead_source_hints(config):
     return hints[:8]
 
 
-def _lookahead_check(config, fetch_data_fn, compute_fn, hdrs, data, result, recorder, compute_s=0.0):
+def _lookahead_check(config, fetch_data_fn, compute_fn, hdrs, data, result, recorder, compute_s=0.0,
+                     meta=None):
     """Truncation-invariance verdict for this backtest:
       ('pass', detail) | ('partial', detail) | ('skip', reason) |
       ('leak', (cut, ts, col, full_v, part_v, how, missing)) — `missing`: columns of the full
@@ -1213,11 +2121,20 @@ def _lookahead_check(config, fetch_data_fn, compute_fn, hdrs, data, result, reco
     output. A mode is used only if its untruncated replay reproduces the real result
     exactly — that control is what separates a look-ahead from a nondeterministic strategy
     or a fetch_data the replay cannot stand in for. Checker trouble never refuses a
-    backtest ('skip'); only a reproduced, cut-dependent difference does ('leak')."""
+    backtest ('skip'); only a reproduced, cut-dependent difference does ('leak').
+    `meta` (a dict) receives 'cuts': how many truncated runs completed."""
     import contextlib, io
-    if compute_s > 2 * LOOKAHEAD_BUDGET_S:
+    meta = {} if meta is None else meta
+    meta['cuts'] = 0
+    since, budget, n_cuts = None, LOOKAHEAD_BUDGET_S, LOOKAHEAD_CUTS
+    if os.environ.get(LOOKAHEAD_FROM_ENV):
+        since = pd.Timestamp(os.environ[LOOKAHEAD_FROM_ENV])   # malformed → 'skip' (checker error)
+        if since is pd.NaT:
+            raise ValueError(f'{LOOKAHEAD_FROM_ENV} is not a date')
+        budget, n_cuts = LOOKAHEAD_FROM_BUDGET_S, LOOKAHEAD_FROM_CUTS
+    if compute_s > 2 * budget:
         return 'skip', (f'compute_signals took {compute_s:.0f}s — the check re-runs it at least '
-                        f'twice, over the {LOOKAHEAD_BUDGET_S:.0f}s budget')
+                        f'twice, over the {budget:.0f}s budget')
     warmup = int(config.get('WARMUP', 0) or 0)
     full   = _lookahead_positions(result, warmup)
     if full is None or len(full) == 0:
@@ -1282,13 +2199,20 @@ def _lookahead_check(config, fetch_data_fn, compute_fn, hdrs, data, result, reco
         # fixed cuts, and a leak that shows only on the newest bar needs this one
         always = fixed + ([n - 1] if not skip[n - 2] and n - 1 not in fixed else [])
         rng  = np.random.default_rng(LOOKAHEAD_SEED)
-        pool = [n - 1] + list(rng.permutation(np.arange(lo, n - 1)))
-        cuts = fixed + [k for k in pool if not skip[k - 1] and k not in fixed][:LOOKAHEAD_CUTS]
+        if since is not None:
+            if index.tz is not None:
+                since = since.tz_localize(index.tz) if since.tz is None else since.tz_convert(index.tz)
+            k0 = min(max(lo, int(index.searchsorted(since))), n - 1)
+            pool = ([n - 1] + list(rng.permutation(np.arange(k0, n - 1)))
+                    + list(rng.permutation(np.arange(lo, k0))))
+        else:
+            pool = [n - 1] + list(rng.permutation(np.arange(lo, n - 1)))
+        cuts = fixed + [k for k in pool if not skip[k - 1] and k not in fixed][:n_cuts]
         if not cuts:
             return 'skip', 'every candidate cut sits on a settlement bar'
         ran, errors, fixed_ran, fixed_dropped, fixed_err = 0, [], 0, 0, []
         for k in cuts:
-            if k not in always and ran and time.monotonic() - started > LOOKAHEAD_BUDGET_S:
+            if k not in always and ran and time.monotonic() - started > budget:
                 break
             cut = index[k]
             err = None
@@ -1306,6 +2230,7 @@ def _lookahead_check(config, fetch_data_fn, compute_fn, hdrs, data, result, reco
                     fixed_err.append(err)
                 continue
             ran += 1
+            meta['cuts'] = ran
             missing = (list(full.columns.difference(part.columns, sort=False))
                        if isinstance(full, pd.DataFrame) and isinstance(part, pd.DataFrame) else [])
             if k in fixed:
@@ -1340,11 +2265,14 @@ def _enforce_lookahead(config, fetch_data_fn, compute_fn, hdrs, data, result, re
     stats.json / version / chart is written — same shape as the settlement-mask guard): the
     numbers of a strategy that reads the future are fiction, and a version frozen from them
     would be the one that gets deployed. Anything short of a proven difference only warns."""
+    meta = {}
     try:
         verdict, info = _lookahead_check(config, fetch_data_fn, compute_fn, hdrs, data,
-                                         result, recorder, compute_s)
+                                         result, recorder, compute_s, meta)
     except Exception as e:  # the checker itself broke — never take the backtest down with it
         verdict, info = 'skip', f'checker error: {e}'
+    _write_lookahead_verdict('fail' if verdict == 'leak' else verdict,
+                             cuts=meta.get('cuts', 0), compute_s=compute_s)
     if verdict == 'pass':
         logging.info("look-ahead check passed: %s", info)
         print(f"  Look-ahead check: passed ({info})")
@@ -1390,6 +2318,26 @@ def _enforce_lookahead(config, fetch_data_fn, compute_fn, hdrs, data, result, re
     msg = '\n'.join(lines)
     logging.error(msg)
     raise SystemExit(msg)
+
+
+def _write_lookahead_verdict(verdict, cuts=0, compute_s=None, guard=None):
+    """OOS dedicated machine: the look-ahead verdict (pass / partial / skip / fail) or a guard's
+    refusal (guard_refused) as JSON at $BLAVE_LOOKAHEAD_VERDICT — printed lines are all a fleet
+    run gets. Fixed fields only, no free text: coord's collect step parses this file."""
+    path = os.environ.get(LOOKAHEAD_VERDICT_ENV)
+    if not path:
+        return
+    path = Path(path)
+    if not path.is_absolute():
+        path = _REPO_ROOT / path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_json_atomic(path, {
+        'verdict':   verdict,
+        'guard':     guard,
+        'cuts':      int(cuts),
+        'compute_s': None if compute_s is None else round(float(compute_s), 3),
+        'from':      os.environ.get(LOOKAHEAD_FROM_ENV) or None,
+    })
 
 
 def _refuse_zero_trades_c(name):
@@ -1438,6 +2386,34 @@ def _weight_row_warnings(weights, index):
     return out
 
 
+def _dead_member_warnings(close_df, interval):
+    """UNIVERSE members that stopped trading before the data ends (lib.bar_ready.dead_members,
+    the rule the scheduler stops waiting by). Warned, not refused: their last price is held flat
+    from then on, so compute_signals can still give them weight — live, an order for a delisted id."""
+    from lib.bar_ready import dead_members, interval_to_timedelta, naive_utc
+    from lib.data import tw_not_trading
+    try:
+        last = close_df.apply(lambda col: col.last_valid_index()).dropna()
+        if len(last) < 2:
+            return []
+        try:
+            td = interval_to_timedelta(interval or '')
+        except ValueError:
+            td = None
+        latest = {str(k): naive_utc(v) for k, v in last.items()}
+        dead = dead_members(latest, tw_not_trading(latest), td)
+    except Exception as e:  # a warning must never take the backtest down
+        logging.info("delisted-member check skipped: %s", e)
+        return []
+    if not dead:
+        return []
+    shown = ', '.join(f"{k} (last {latest[k]:%Y-%m-%d})" for k in dead[:10]) + (' …' if len(dead) > 10 else '')
+    return [f"{len(dead)} UNIVERSE symbol(s) stopped trading before the data ends (delisted or suspended): "
+            f"{shown} — their last price is held flat after that, so they can still be ranked and weighted, "
+            f"and live that weight becomes an order for a symbol that no longer trades. Remove the "
+            f"delisted ones from UNIVERSE."]
+
+
 def typec_live_state(weights, price_df, now=None, market='swap'):
     """The state.json a Type C live tick writes (lib.portfolio.aggregate_portfolio
     reads it): {'type': 'portfolio', 'weights': {SYMBOL: w}, 'rebalance_at',
@@ -1469,6 +2445,382 @@ def typec_live_state(weights, price_df, now=None, market='swap'):
             'updated_at': int(now if now is not None else time.time())}
 
 
+_TW_STOCK_RE = re.compile(r"^\d{4,6}[A-Z]?(?:\.TWO?)?$")
+TW_CLOSE_FIELDS = ('raw_closes', 'raw_close_dates', 'raw_closes_est', 'raw_close_want')
+# the price lookup is display-only and runs after the tick's state.json is saved, in a child
+# process killed after this many seconds — lib.data's batch fetch retries for minutes and its
+# thread pools are joined at interpreter exit, so a thread could not bound the tick
+TW_CLOSE_BUDGET_S = 10
+# "module:function" the child calls with (codes, start, end, headers)
+TW_CLOSE_FETCH = 'lib.data:fetch_twstock_price_batch'
+# and with (code, schema, headers) → [date, close] for an intraday Type A: the bar paper fills at
+TW_INTRADAY_FETCH = 'lib.paper_data:tw_intraday_close'
+# a close still short of its round's date (that day's bar not in yet) is retried each tick for
+# this long, then kept as an estimate
+TW_CLOSE_WANT_DAYS = 7
+
+
+def tw_carry_closes(prev, targets, end_date):
+    """The Taiwan-stock sizing closes this tick can carry without any I/O, and what is left
+    to price. The portfolio page (shell trade.js trTwLots, runtime portfolio_reporter.tw_lots)
+    turns them into whole lots. Returns (fields, need): fields = {raw_closes: {SYM: px},
+    raw_close_dates: {SYM: date}, raw_closes_est: [SYM], raw_close_want: {SYM: date}} (only the
+    non-empty ones), need = {SYM: (want date, estimate)}.
+
+    A symbol is priced once, at the close of the round its target changed (want = that round's
+    Taipei date), and carried while the target holds — a daily re-price would move the shares
+    every day and ask for orders nobody needs. A close dated before its want (that day's bar was
+    not in yet) is carried as an estimate and asked for again until the want-day close arrives
+    or TW_CLOSE_WANT_DAYS pass. A state from before these fields (same target, no close) is
+    priced at the latest close and stays an estimate."""
+    prev = prev if isinstance(prev, dict) else {}
+    if isinstance(prev.get('weights'), dict):
+        before = {str(k).replace('-', '').upper(): v for k, v in prev['weights'].items()}
+    elif prev.get('symbol'):
+        before = {str(prev['symbol']).replace('-', '').upper(): prev.get('position', 0)}
+    else:
+        before = {}
+    get = lambda k: prev.get(k) if isinstance(prev.get(k), dict) else {}
+    old_px, old_dt, old_want = get('raw_closes'), get('raw_close_dates'), get('raw_close_want')
+    old_est = prev.get('raw_closes_est') if isinstance(prev.get('raw_closes_est'), list) else []
+    old_est = {x for x in old_est if isinstance(x, str)}
+    closes, dates, est, want, need = {}, {}, set(), {}, {}
+    for sym, tgt in targets.items():
+        try:
+            tgt = float(tgt)
+        except (TypeError, ValueError):
+            continue
+        if not _TW_STOCK_RE.match(sym) or not math.isfinite(tgt) or tgt == 0:
+            continue
+        try:
+            same = sym in before and abs(float(before[sym]) - tgt) <= 1e-9
+        except (TypeError, ValueError):
+            same = False
+        if not same:
+            need[sym] = (end_date, False)
+            continue
+        px, dt = old_px.get(sym), old_dt.get(sym)
+        if not (isinstance(px, (int, float)) and not isinstance(px, bool) and math.isfinite(px)
+                and px > 0 and isinstance(dt, str)):
+            need[sym] = (end_date, True)
+            continue
+        closes[sym], dates[sym] = float(px), dt
+        w = old_want.get(sym)
+        if isinstance(w, str) and dt < w:
+            est.add(sym)
+            if (pd.Timestamp(end_date) - pd.Timestamp(w)).days <= TW_CLOSE_WANT_DAYS:
+                want[sym] = w
+                need[sym] = (w, False)
+        elif sym in old_est and not isinstance(w, str):
+            est.add(sym)
+    fields = {}
+    if closes:
+        fields['raw_closes'], fields['raw_close_dates'] = closes, dates
+    if est:
+        fields['raw_closes_est'] = sorted(est)
+    if want:
+        fields['raw_close_want'] = want
+    return fields, need
+
+
+# The child: {groups: {day: [code]}, hdrs, fn, paths, budget_s} on stdin → one "TWCLOSE {day:
+# {code: [date, close]}}" line, the last raw close on or before each day. It ends itself with
+# os._exit — on success, on error, and from a timer just past the parent's budget — so neither
+# lib.data's thread pools (joined at a normal exit) nor a killed parent leave it running.
+_TW_CLOSE_CHILD = r"""
+import json, os, sys
+try:
+    p = json.load(sys.stdin)
+    import threading
+    t = threading.Timer(float(p['budget_s']) + 2, os._exit, (0,))
+    t.daemon = True
+    t.start()
+    sys.path[:0] = p['paths'] + [os.getcwd()]
+    import importlib, math
+    import pandas as pd
+    m, a = p['fn'].split(':')
+    f = getattr(importlib.import_module(m), a)
+    out = {}
+    intraday = p.get('intraday') or {}
+    if intraday:
+        m, a = p['ifn'].split(':')
+        fi = getattr(importlib.import_module(m), a)
+    for day, codes in p['groups'].items():
+        res = out.setdefault(day, {})
+        daily = []
+        for code in codes:
+            try:
+                if code not in intraday:
+                    raise LookupError
+                d, px = fi(code, intraday[code], p['hdrs'])
+                if d <= day and math.isfinite(px) and px > 0:
+                    res[code] = [d, float(px)]
+                    continue
+            except Exception:
+                pass
+            daily.append(code)   # no intraday bar: the daily close, an estimate until its day lands
+        if not daily:
+            continue
+        start = (pd.Timestamp(day) - pd.Timedelta(days=14)).strftime('%Y-%m-%d')
+        got = f(list(daily), start, day, p['hdrs']) or {}
+        for code in daily:
+            try:
+                df = got.get(code)
+                c = df['Close'][df['Close'] > 0].dropna()
+                if getattr(c.index, 'tz', None) is not None:
+                    c.index = c.index.tz_convert('Asia/Taipei').tz_localize(None)
+                c = c[c.index <= pd.Timestamp(day)]   # never a close after the round's own day
+                px = float(c.iloc[-1])
+                if math.isfinite(px) and px > 0:
+                    res[code] = [pd.Timestamp(c.index[-1]).strftime('%Y-%m-%d'), px]
+            except Exception:
+                pass
+    sys.stdout.write('\nTWCLOSE ' + json.dumps(out) + '\n')
+    sys.stdout.flush()
+finally:
+    os._exit(0)
+"""
+
+
+def _tw_fetch_child(groups, hdrs, budget_s, intraday=None):
+    """{day: {code: [date, close]}} from a child process, or None when it failed or ran past
+    budget_s (then it is killed — that pid only). Headers go over stdin, never argv.
+    intraday = {code: schema}: those codes at their latest unadjusted bar (TW_INTRADAY_FETCH)."""
+    import subprocess, sys
+    payload = json.dumps({'groups': groups, 'hdrs': hdrs, 'fn': TW_CLOSE_FETCH, 'budget_s': budget_s,
+                          'intraday': intraday or {}, 'ifn': TW_INTRADAY_FETCH,
+                          'paths': [str(Path(__file__).resolve().parent.parent)]})
+    # -E, not -I: -I also drops the user site, and a cloud machine's pandas may live there
+    # (pip3 at provisioning on a PEP 668 image, or the agent's own --user installs)
+    proc = subprocess.Popen([sys.executable, '-E', '-c', _TW_CLOSE_CHILD], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    try:
+        out, _ = proc.communicate(payload.encode(), timeout=budget_s)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        logging.warning("Taiwan target close: lookup over %ss, killed (retried next tick)", budget_s)
+        return None
+    for line in reversed(out.decode('utf-8', 'replace').splitlines()):
+        if line.startswith('TWCLOSE '):
+            return json.loads(line[8:])
+    logging.warning("Taiwan target close not recorded (exit %s, retried next tick)", proc.returncode)
+    return None
+
+
+def tw_fetch_closes(fields, need, hdrs, budget_s=None, schema=None):
+    """fields (tw_carry_closes) with the `need` symbols priced from the unadjusted daily close
+    (fetch_twstock_price_batch, as a broker app shows, with its CDN / no-key fallback and month
+    cache). The strategy's own close cannot be used: lib.data's dividend adjustment is anchored
+    at the fetch window's start (2330 on 2026-10-16: 2420 from a 10-day window, 2755.89 from
+    2020). schema (an intraday Type A, paper_data.tw_intraday_schema): its latest unadjusted
+    bar instead — the bar paper fills at (lib/paper_data._tw_stock_price), so mid-session the
+    page does not size at the day before's close; that bar unreadable → the daily close.
+    A close dated before its want is recorded as an estimate with raw_close_want, asked
+    for again next tick. None = nothing new (failed or over the budget) — the next tick
+    retries; the caller has already saved the state without it."""
+    budget_s = TW_CLOSE_BUDGET_S if budget_s is None else budget_s
+    groups = {}
+    for sym, (day, _e) in need.items():
+        groups.setdefault(day, {})[re.sub(r'\.TWO?$', '', sym)] = sym
+    intraday = {c: schema for codes in groups.values() for c in codes} if schema else None
+    got = _tw_fetch_child({d: sorted(c) for d, c in groups.items()}, hdrs, budget_s, intraday)
+    if not got:
+        return None
+    out = {k: dict(v) if isinstance(v, dict) else list(v) for k, v in fields.items()}
+    closes, dates = out.setdefault('raw_closes', {}), out.setdefault('raw_close_dates', {})
+    est, want = set(out.get('raw_closes_est', [])), out.setdefault('raw_close_want', {})
+    changed = False
+    for day, codes in groups.items():
+        for code, sym in codes.items():
+            try:
+                d, px = got[day][code]
+                d, px = str(d), float(px)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not (math.isfinite(px) and px > 0) or d > day:
+                continue
+            if sym in closes and dates.get(sym, '') >= d:
+                continue   # the bar asked for is still not in: keep what is carried
+            closes[sym], dates[sym], changed = px, d, True
+            if need[sym][1]:   # a pre-field state: no round to wait for, an estimate for good
+                est.add(sym)
+            elif d < day:
+                est.add(sym)
+                want[sym] = day
+            else:
+                want.pop(sym, None)
+                est.discard(sym)
+    if not changed:
+        return None
+    out['raw_closes_est'] = sorted(est)
+    return {k: v for k, v in out.items() if v}
+
+
+def _preview_raw_closes(preview, hdrs):
+    """preview + raw_closes {SYM: unadjusted close} for its Taiwan stocks, the close paper fills
+    at: the save dialog sizes shares from it. The preview's own close is the strategy's adjusted
+    one, anchored at the fetch window's start (tw_fetch_closes). The lookup is the live path's
+    child process under TW_CLOSE_BUDGET_S; failed or over it = the preview without the field (the
+    dialog falls back). Never fails the run."""
+    try:
+        if not preview or preview.get('bar_at') is None:
+            return preview
+        syms = [preview.get('symbol')] if preview.get('type') == 'signal' else list(preview.get('closes') or {})
+        codes = {re.sub(r'\.TWO?$', '', s): s for s in syms if isinstance(s, str) and _TW_STOCK_RE.match(s)}
+        if not codes:
+            return preview
+        day = _taipei_date(pd.Timestamp(int(preview['bar_at']), unit='s'))
+        got = _tw_fetch_child({day: sorted(codes)}, hdrs, TW_CLOSE_BUDGET_S) or {}
+        raw = {}
+        for code, sym in codes.items():
+            try:
+                d, px = got[day][code]
+                d, px = str(d), float(px)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if math.isfinite(px) and px > 0 and d <= day:
+                raw[sym] = px
+        return dict(preview, raw_closes=raw) if raw else preview
+    except Exception as e:
+        logging.warning("backtest preview: Taiwan unadjusted close skipped: %s", e)
+        return preview
+
+
+def _tw_closes_after_save(strategy_name, state, prev, targets, bar_ts, hdrs, schema=None):
+    """Carry what needs no I/O into `state`, save it, then price the rest under a time budget
+    and save again only if something new came in. Never fails the tick: the target position
+    is on disk before any of this can go wrong."""
+    need = {}
+    try:
+        for k in TW_CLOSE_FIELDS:
+            state.pop(k, None)
+        fields, need = tw_carry_closes(prev, targets, _taipei_date(bar_ts))
+        state.update(fields)
+    except Exception as e:
+        logging.warning("Taiwan target close carry skipped: %s", e)
+    save_state(strategy_name, state)
+    if not need:
+        return
+    try:
+        path = f'strategies/{strategy_name}/state.json'
+        saved = os.stat(path).st_mtime_ns
+        more = tw_fetch_closes({k: state[k] for k in TW_CLOSE_FIELDS if k in state}, need, hdrs,
+                               schema=schema)
+        # another writer (an agent's hand-run live tick takes no scheduler lock) may have saved
+        # a newer target meanwhile: never write this older one back over it
+        if more and os.stat(path).st_mtime_ns == saved:
+            for k in TW_CLOSE_FIELDS:
+                state.pop(k, None)
+            state.update(more)
+            # a new mtime: the reconciler runs one more round on the same target (no order).
+            # Setting the mtime back would hide a real new target landing in between.
+            # The stat-then-replace above still leaves a microsecond window; closing it needs a
+            # file lock between writers
+            save_state(strategy_name, state)
+    except Exception as e:
+        logging.warning("Taiwan target close not recorded (retried next tick): %s", e)
+
+
+def _tw_schema(interval):
+    try:
+        from lib.paper_data import tw_intraday_schema
+    except ImportError:  # half-updated workspace: the daily close, as before
+        return None
+    return tw_intraday_schema(interval)
+
+
+def _taipei_date(ts):
+    """The Taipei trading date of a bar label (Taiwan bars are labelled at Taipei or UTC
+    midnight of the trading date; read in UTC+8 both are that date)."""
+    t = pd.Timestamp(ts)
+    t = t.tz_localize('UTC') if t.tzinfo is None else t
+    return t.tz_convert('Asia/Taipei').strftime('%Y-%m-%d')
+
+
+def _ladder_sizing_lines(ladder, config):
+    """Backtest hint for a lib.strategy.ladder_position strategy: its base order is only
+    1/Σ mult**k of the amount, and live never sends an order under the entry gate — so a thin
+    amount enters rungs later than the backtest, at a different average. Printed, never
+    blocking. Lots when lib.portfolio.native_units says so for the 下單設定 spec / venue, or —
+    no venue saved yet — when the strategy is TAIFEX (the settlement-mask guard's own test);
+    otherwise the reconciler's entry gate, looked up on the bound venue when it can be."""
+    from lib.execute import RECONCILE_THRESHOLD
+    from lib.strategy import ladder_sizing
+    from lib.portfolio import load_portfolio_config, native_units, strategy_amounts, txf_root
+    name, symbol = config.get('STRATEGY_NAME'), config.get('SYMBOL')
+    from lib import accounts
+    from lib.portfolio import strategy_venues
+    try:
+        cfg = load_portfolio_config()
+        amount = strategy_amounts(cfg).get(name)
+        spec = (cfg.get('asset_specs') or {}).get(name)
+        exchange = min(strategy_venues(name, cfg), default=None)
+        # several accounts: each sends its own orders, so each amount gets its own rung check
+        shares = (accounts.shares(name, cfg.get('amounts') or {}, cfg.get('exchanges') or {},
+                                  cfg.get('allocations')) if cfg.get('allocations') else {})
+    except Exception:
+        amount, spec, exchange, shares = None, None, None, {}
+    lots = native_units(spec, *([exchange] if exchange else []))
+    if not lots and not exchange:
+        try:
+            from lib.quality_check import taifex_strategy
+            lots = bool(config.get('__file__')) and taifex_strategy(config['__file__'])
+        except ImportError:
+            lots = False
+        lots = lots or bool(txf_root(symbol))
+    devs, mult = ladder['devs'], ladder['mult']
+    lot = 0.0
+    if lots:
+        unit, floor_note, min_order = ' lots', 'whole lots, rounded half-up', None
+    else:
+        min_order = float(RECONCILE_THRESHOLD)
+        try:
+            from lib.execute import _venue_sizes_usd
+            min_order, lot = _venue_sizes_usd(f"{symbol}@spot" if config.get('MARKET') == 'spot' else symbol,
+                                              float(RECONCILE_THRESHOLD))
+            min_order = max(float(RECONCILE_THRESHOLD), float(min_order))
+        except Exception as e:
+            logging.warning("ladder sizing: venue minimum lookup failed: %s", e)
+        unit = ''
+        floor_note = (f"venue minimum order {min_order:,.2f}, one lot {lot:,.2f}" if lot > 0 else
+                      f"flat {min_order:,.0f} floor — venue minimum not looked up, it can be higher")
+    try:   # paper TW stocks trade whole shares, floored (lib.order_paper)
+        from lib.paper_data import is_tw_stock
+        lot_floor = bool(is_tw_stock(symbol))
+    except Exception:
+        lot_floor = False
+    full = ladder_sizing(amount or 0, devs, mult, min_order=min_order, lots=lots, lot=lot or None,
+                         lot_floor=lot_floor)
+    lines = [f"Scaling in: the base order is {full['base_frac'] * 100:.2f}% of the strategy's amount; "
+             f"every order trades at an amount of {full['min_amount']:,.2f}{unit} ({floor_note}, "
+             f"this strategy alone, before netting"
+             + ("; with whole-lot rounding a rung can still merge into the one before it at some amounts "
+                "above that — check the user's amount with lib.strategy.ladder_sizing" if lot > 0 else "")
+             + ") — tell the user before deploying"
+             if full['min_amount'] is not None else
+             f"Scaling in: the base order is {full['base_frac'] * 100:.2f}% of the strategy's amount ({floor_note})"]
+    def at(amount, sized, where=""):
+        if sized['skipped']:
+            first = next((k for k, x in enumerate(sized['trades']) if x), None)
+            why = ("it never enters at all" if first is None else
+                   f"its first order goes out at rung {first}, later than the backtest" if first else
+                   "those rungs merge into the next one that trades")
+            lines.append(f"⚠️ WARNING: at the saved amount {amount:,.2f}{unit}{where} live sends nothing for order(s) "
+                         f"{sized['skipped']} (0 = base): {why}, so entries and the average cost differ "
+                         f"from the backtest — raise the amount or use fewer / flatter rungs")
+        else:
+            lines.append(f"Scaling in: at the saved amount {amount:,.2f}{unit}{where} every order trades")
+    if len(shares) > 1:
+        for acct, share in sorted(shares.items()):
+            at(share, ladder_sizing(share, devs, mult, min_order=min_order, lots=lots, lot=lot or None,
+                                    lot_floor=lot_floor), f" on account {acct}")
+    elif amount:
+        at(amount, full)
+    return lines
+
+
 def _fill_invalid_cells(close_v, open_v):
     """Type C price arrays (n, k) with invalid cells repaired per asset — the portfolio
     cannot drop a bar for one asset the way Type A drops it. Left alone, an Open-0 cell books
@@ -1493,7 +2845,139 @@ def _fill_invalid_cells(close_v, open_v):
     return new_close, new_open
 
 
-def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
+TW_BENCHMARK = '0050'
+# every listed TWSE/TPEx code, incl. preferred shares like 2887Z1 that _TW_STOCK_RE (the paper /
+# sizing route) leaves out: one such column in a whole-market universe must not drop 0050
+_TW_LISTED_RE = re.compile(r"^\d{4,6}(?:[A-Z]\d?)?(?:\.TWO?)?$")
+
+
+def _is_tw_universe(columns):
+    """A Type C whose every column is a Taiwan stock / ETF code: benchmarked against 0050
+    buy-and-hold instead of random portfolios."""
+    return len(columns) > 0 and all(isinstance(c, str) and _TW_LISTED_RE.match(c) for c in columns)
+
+
+CRYPTO_BENCHMARK = 'BTCUSDT'
+US_BENCHMARK = 'SPY'
+
+
+def _price_markets(strategy_name):
+    """{lib.data fetcher name: market} for the PRICE fetchers strategies/<name>/strategy.py
+    (under _REPO_ROOT) names as code (lib.data._price_fetcher_scan — the same reading
+    lib.costs prices a US stock by). None when the file cannot be read."""
+    import tokenize
+    from lib.data import _PRICE_FETCHERS, _price_fetcher_scan
+    try:
+        with tokenize.open(_REPO_ROOT / 'strategies' / strategy_name / 'strategy.py') as f:
+            names, _ = _price_fetcher_scan(f.read())
+    except (OSError, SyntaxError, ValueError):
+        return None
+    return {n: _PRICE_FETCHERS[n] for n in names}
+
+
+def _pick_benchmark(close_df, strategy_name, interval, hdrs):
+    """(symbol, kind, adjusted, fetch(start, end) -> Close) of a Type C's buy-and-hold
+    benchmark, or None for the random-portfolio one:
+      every column a Taiwan stock / ETF code          → 0050 (adjusted)
+      every price fetcher a crypto kline               → BTCUSDT on the strategy's interval and
+                                                         kline source (a stock perp such as
+                                                         NVDAUSDT via fetch_kline counts too)
+      every price fetcher fetch_usstock_price          → SPY daily (adjusted)
+    Signal feeds (funding rate, OI, fear & greed …) do not count; prices of two markets, or no
+    readable strategy.py, keep the random one. The fetcher decides, not the column names:
+    'BTC' is also a US ETF. INTERVAL defaults to '1h' in _run, so a daily Type C that leaves it
+    out is benchmarked on hourly BTC bars (the 00:00 bar's close on each day) — accepted."""
+    from lib import data as D
+    if _is_tw_universe(close_df.columns):
+        return (TW_BENCHMARK, f'{TW_BENCHMARK}_bh', True,
+                lambda s, e: D.fetch_twstock_price_adj(TW_BENCHMARK, s, e, hdrs)['Close'])
+    price = _price_markets(strategy_name)
+    markets = set(price.values()) if price else set()
+    if markets == {'crypto'}:
+        if set(price) == {'fetch_bingx_kline'}:   # BingX-only: BTC from BingX too, not Binance
+            return (CRYPTO_BENCHMARK, 'BTC_bh', False,
+                    lambda s, e: D.fetch_bingx_kline('BTC-USDT', interval, s, e)['Close'])
+        if set(price) == {'fetch_okx_kline'}:     # OKX-only: BTC from OKX too
+            return (CRYPTO_BENCHMARK, 'BTC_bh', False,
+                    lambda s, e: D.fetch_okx_kline(CRYPTO_BENCHMARK, interval, s, e)['Close'])
+        if set(price) == {'fetch_bitunix_kline'}:  # Bitunix-only: BTC from Bitunix too
+            return (CRYPTO_BENCHMARK, 'BTC_bh', False,
+                    lambda s, e: D.fetch_bitunix_kline(CRYPTO_BENCHMARK, interval, s, e)['Close'])
+        if set(price) == {'fetch_hyperliquid_kline'}:  # Hyperliquid-only: BTC from Hyperliquid too
+            return (CRYPTO_BENCHMARK, 'BTC_bh', False,
+                    lambda s, e: D.fetch_hyperliquid_kline(CRYPTO_BENCHMARK, interval, s, e)['Close'])
+        return (CRYPTO_BENCHMARK, 'BTC_bh', False,
+                lambda s, e: D.fetch_kline(CRYPTO_BENCHMARK, interval, s, e, hdrs)['Close'])
+    if markets == {'us'}:
+        return (US_BENCHMARK, f'{US_BENCHMARK}_bh', True,
+                lambda s, e: D.fetch_usstock_price(US_BENCHMARK, s, e, hdrs)['Close'])
+    return None
+
+
+def _bh_benchmark(close_df, symbol, kind, fetch_close, adjusted):
+    """(stats['benchmark_bh'], its per-bar equity for pnl.png); None when the benchmark cannot
+    be fetched or starts after the first bar — the key stays, since
+    strategy_reporter.is_portfolio_stats tells Type C apart by a benchmark_* key."""
+    from lib.analysis import bh_benchmark
+    try:
+        start = (close_df.index[0] - pd.Timedelta(days=14)).strftime('%Y-%m-%d')
+        end = (close_df.index[-1] + pd.Timedelta(days=1)).strftime('%Y-%m-%d')
+        out, line = bh_benchmark(fetch_close(start, end), close_df, kind, symbol, adjusted)
+    except Exception as e:
+        logging.warning("%s benchmark skipped: %s", symbol, e)
+        out, line = None, None
+    if out is None:
+        print(f"  ⚠️ WARNING: {symbol} buy-and-hold benchmark unavailable for this period")
+    else:
+        print(f"  Benchmark {symbol} buy & hold: {out['ret_pct']:.1f}%  "
+              f"(CAGR {out['cagr_pct']}%, MDD {out['mdd_pct']}%)")
+    return out, line
+
+
+BH_CARRY_DAYS = 7
+
+
+def _previous_bh(out_dir, kind, end):
+    """The last stats.json's benchmark_bh when it is the same benchmark, stamped `as_of` (the
+    last day its numbers reach — kept from the first carry, so a chain of failed refreshes
+    does not move it), else None: a performance refresh whose fetch failed keeps it rather
+    than blanking the row, for up to BH_CARRY_DAYS past `as_of` (both 'YYYY-MM-DD'); older
+    than that, its return beside the strategy's to `end` misleads more than a blank."""
+    try:
+        old = load_json(Path(out_dir) / 'stats.json', encoding='utf-8')
+        bh = old.get('benchmark_bh')
+        if not (isinstance(bh, dict) and bh.get('kind') == kind):
+            return None
+        as_of = bh.get('as_of') or old.get('end')
+        if not as_of or (pd.Timestamp(end) - pd.Timestamp(as_of)).days > BH_CARRY_DAYS:
+            return None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return {**bh, 'as_of': str(as_of)}
+
+
+def _cost_line(fee, total_pct, config):
+    """The stdout cost line. FEE is the whole per-side cost (commission + tax + slippage) —
+    labelled so, with where it came from, because "Fee Rate" was read as the commission."""
+    try:
+        from lib.costs import market_fee_of
+        default = market_fee_of(config)
+    except Exception as e:  # a label only: a half-updated lib/costs.py or an odd UNIVERSE never stops the backtest
+        logging.warning("cost label: market default unknown (%s)", e)
+        default = None
+    if config.get('FEE') is None:
+        src = 'market default' if default is not None else 'no market default for this symbol — set FEE'
+    elif default is None:
+        src = "strategy's own FEE"
+    elif abs(float(config['FEE']) - default) < 1e-12:
+        src = 'market default'
+    else:
+        src = f"strategy's own FEE; market default {default * 100:.4f}%"
+    return (f"  Cost per side: {fee * 100:.4f}% ({src}; commission + tax + slippage)  "
+            f"Total cost paid: {total_pct:.2f}%")
+
+
+def _run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
     """
     Unified runner for Type A and Type C strategies.
 
@@ -1516,16 +3000,23 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
     # that backtest anyway. A live run is also QUIET: no chart re-render, no
     # chart/report pushed into the chat or Telegram — an hourly pnl.png would
     # spam the conversation and re-upload images every report; the tick's job
-    # is the signal, nothing else.
+    # is the signal, nothing else — not even stats.json, which only a backtest
+    # or a performance refresh (STATS_REFRESH_ENV) writes.
     _env_mode      = os.environ.get('BLAVE_MODE') or None   # '' counts as unset
     _inferred_live = not _env_mode and _picked_for_trading(config['STRATEGY_NAME'])
     mode           = _env_mode or ('live' if _inferred_live else 'backtest')
+    if _inferred_live:
+        # lib.data's gates read BLAVE_MODE, not this local: without it a hand-run of a picked
+        # US strategy reaches Yahoo and writes a state.json every scheduled tick then refuses
+        os.environ['BLAVE_MODE'] = 'live'
+    refresh        = mode != 'backtest' and os.environ.get(STATS_REFRESH_ENV) == '1'
     quiet          = (_env_mode not in (None, 'backtest')) or _inferred_live
     # BLAVE_QUIET=1: a restore's background re-run (runtime command_listener). Still a full
     # backtest — mints under the same-code rule, MCPT, chart export, pnl.png redrawn — but
     # nothing is pushed: no chart into the chat, no Telegram. The user pressed a button, not
-    # asked the agent for a backtest.
-    muted          = quiet or os.environ.get('BLAVE_QUIET') == '1'
+    # asked the agent for a backtest. PUSH_CHART_ENV lifts only the push.
+    muted          = quiet or (os.environ.get('BLAVE_QUIET') == '1'
+                               and os.environ.get(PUSH_CHART_ENV) != '1')
     strategy_name  = config['STRATEGY_NAME']
     # The code this run executes, read once up front: the version it mints is THIS code, and
     # a backtest whose file changed underneath it writes nothing (_superseded).
@@ -1533,7 +3024,11 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
         src0 = Path(config['__file__']).read_bytes() if config.get('__file__') else None
     except OSError:
         src0 = None
-    fee           = config.get('FEE', 0.0005)
+    try:
+        from lib.costs import fee_of
+        fee       = fee_of(config)      # FEE, else the market default (references/trading-costs.md)
+    except ImportError:  # half-updated workspace (lib/costs.py not landed)
+        fee       = config.get('FEE', 0.0005)
     interval      = config.get('INTERVAL', '1h')
 
     # TAIFEX settlement-mask enforcement — an unmasked backtest on the unadjusted
@@ -1553,6 +3048,7 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
             txf_settlement_findings = None
         problems = txf_settlement_findings(config['__file__']) if txf_settlement_findings else []
         if problems:
+            _write_lookahead_verdict('guard_refused', guard='txf_settlement')
             raise SystemExit(
                 '\n'.join(f"❌ Line {p['line']}: {p['msg']}" for p in problems)
                 + '\n❌ Backtest refused — apply txf_settlement_mask, then re-run.'
@@ -1570,12 +3066,13 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
             end_pinned_findings = None
         problems = end_pinned_findings(config['__file__']) if end_pinned_findings else []
         if problems:
+            _write_lookahead_verdict('guard_refused', guard='end_pinned')
             raise SystemExit(
                 '\n'.join(f"❌ Line {p['line']}: {p['msg']}" for p in problems)
                 + '\n❌ Backtest refused — set END = None, then re-run.'
             )
 
-    env  = dotenv_values()
+    env  = platform_env()
     hdrs = {'api-key': env.get('blave_api_key', ''), 'secret-key': env.get('blave_secret_key', '')}
 
     out_dir = _REPO_ROOT / 'strategies' / strategy_name
@@ -1583,6 +3080,7 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
     if mode == 'backtest':
         _hold_backtest_lock(strategy_name, out_dir,
                             QUIET_LOCK_WAIT_S if os.environ.get('BLAVE_QUIET') == '1' else 0.0)
+        _iterate('before_backtest', strategy_name, src0)   # may refuse (round / time limit), before any fetch
     # Without Telegram, make_sender() (evaluated before run()) logs a warning first, which
     # implicitly installs a bare stderr StreamHandler and would make basicConfig a no-op.
     # Drop only that one (not force=True) so handlers other code attached stay in place.
@@ -1595,6 +3093,14 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
         filename=str(out_dir / 'strategy.log'),
         level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s'
     )
+    if refresh and not (out_dir / 'stats.json').is_file():
+        # Nothing to refresh: never backtested, or restore() stashed the results and its re-run
+        # has not succeeded yet — a state canon §5 reserves for the next successful BACKTEST.
+        # Writing one here would also stamp a Generated At no backtest produced.
+        logging.warning("performance refresh skipped: no stats.json — run a backtest first")
+        print(f"  ⚠️ No stats.json to refresh for {strategy_name} — run a backtest first "
+              f"(BLAVE_MODE=backtest).")
+        return
 
     try:  # visibility only — never blocks the tick (see _drift_flag)
         _drift_flag(config, mode)
@@ -1610,15 +3116,60 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
         from lib.data import live_feeds
     except ImportError:
         live_feeds = contextlib.nullcontext
+    try:  # live: the US-stock gate reads which strategy (SYMBOL, venue) is fetching
+        from lib.data import us_live_strategy
+    except ImportError:
+        us_live_strategy = lambda *a: contextlib.nullcontext()
     recorder = _FetchRecorder(config) if mode == 'backtest' else None
-    with closed_bars_only(), (live_feeds() if mode != 'backtest' else contextlib.nullcontext()), \
-            (recorder.recording() if recorder else contextlib.nullcontext()):
-        data = fetch_data_fn(hdrs)
+    # the bars align_feed cut off this fetch's tail (a live tick would wait for them instead):
+    # a backtest whose tail was cut cannot stand in for the live target (_typec_preview)
+    try:
+        import lib.data as _data
+        _data._feed_trims = []
+        if mode == 'backtest':
+            _data._userdata_used = {'assumed': {}, 'forced': {}}
+    except ImportError:   # half-updated workspace: nothing is recorded
+        _data = None
+    try:
+        with closed_bars_only(), (live_feeds() if mode != 'backtest' else contextlib.nullcontext()), \
+                (us_live_strategy(strategy_name, config.get('SYMBOL'))
+                 if mode != 'backtest' else contextlib.nullcontext()), \
+                (recorder.recording() if recorder else contextlib.nullcontext()):
+            data = fetch_data_fn(hdrs)
+    except Exception as e:
+        _note_feed_wait(e)
+        raise
+    finally:
+        fetch_trims = list(getattr(_data, '_feed_trims', None) or []) if _data is not None else None
+        if _data is not None:
+            _data._feed_trims = None
+    # Data a strategy may use (references/strategy-code.md): measured, never refused, this version
+    no_lib = recorder is not None and recorder.counted is not None and not recorder.got_lib
+    if no_lib:
+        print(f"  {NO_LIB_DATA_LINE}")
+        logging.warning("no lib data: fetch_data made no successful lib.data fetch")
+        _flag_backtest('no_source')
     compute_t0 = time.monotonic()
-    result = compute_fn(data)
+    try:
+        result = compute_fn(data)
+    except TypeError as e:
+        _raise_if_newer_lib(e)
+        raise
+    compute_s = time.monotonic() - compute_t0
     if mode == 'backtest':
-        _enforce_lookahead(config, fetch_data_fn, compute_fn, hdrs, data, result, recorder,
-                           time.monotonic() - compute_t0)
+        _userdata_lines(_data)
+    if recorder is not None and recorder.got_lib and recorder.usable:
+        try:
+            off = _prices_off_lib(recorder, data, result)
+        except Exception as e:
+            logging.warning("lib price check skipped: %s", e)
+            off = None
+        if off:
+            print(f"  {NOMATCH_LINE}")
+            logging.warning("trading prices not in the lib data this run fetched")
+            _flag_backtest('nomatch')
+    if mode == 'backtest':
+        _enforce_lookahead(config, fetch_data_fn, compute_fn, hdrs, data, result, recorder, compute_s)
 
     # Unpack optional exec_at_close for Type A: (signals, exec_at_close) → signals
     exec_at_close_orig = None
@@ -1626,20 +3177,23 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
         signals_raw, *_rest = result
         exec_at_close_orig  = _rest[0] if _rest else None
         result              = signals_raw
+    # read before clamp_spot / warmup / reindex — attrs need not survive them
+    ladder = result.attrs.get('ladder') if isinstance(result, pd.Series) else None
 
     # ── Type A: signal strategy ───────────────────────────────────────────────
     if isinstance(result, pd.Series):
         df      = data
         signals = result
+        signals_live = result   # the preview's position: what the live path below reads
         if mode == 'backtest':  # live clamps the NET spot target in lib/portfolio (after netting strategies)
             from lib.exits import clamp_spot
             signals = clamp_spot(signals, config.get('MARKET'))
 
-        # ── Full PnL computation (always) ──────────────────────────────────────
         warmup = config.get('WARMUP', 0)
         if warmup > 0:
             df      = df.iloc[warmup:]
             signals = signals.iloc[warmup:]
+            signals_live = signals_live.iloc[warmup:]
 
         # Drop bars with invalid prices (e.g. futures overnight gaps). Open counts too: a
         # valid Close on an Open-0 bar would book overnight = 0/close[t-1] - 1 = -100%.
@@ -1650,6 +3204,33 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
             df      = df[valid]
             signals = signals.reindex(df.index).ffill()
 
+        # ── Live tick: the last bar's signal → state.json, nothing else ────────
+        if mode != 'backtest' and not refresh:
+            t, r = df.index[-1], df.iloc[-1]
+            # close only: update_state reads nothing else, and the backtest needs no High/Low either
+            candle = {'time': int(t.timestamp()), 'close': float(r['Close'])}
+
+            state  = load_state(strategy_name) or {
+                'position': float(signals.ffill().fillna(0).iloc[-1]),
+            }
+            # Same ffill as the backtest's pos: a tick that skipped bars (slow tick, fetch backoff)
+            # would otherwise lose any entry/exit on them for good; this way the next tick converges.
+            signal = float(signals.ffill().fillna(0).iloc[-1])
+            logging.info(f"signal={signal:.4f} close={candle['close']}")
+
+            prev = dict(state)
+            update_state(candle, signal, state, mode,
+                         symbol=config.get('SYMBOL', ''),
+                         send_telegram_fn=(lambda m: _send_best_effort(send_telegram_fn, m))
+                         if send_telegram_fn else None)
+            _tw_closes_after_save(
+                strategy_name, state, prev,
+                {str(state['symbol']).replace('-', '').upper(): state.get('position', 0)}
+                if state.get('symbol') else {}, t, hdrs, schema=_tw_schema(interval))
+            return
+
+        # ── Performance: backtest, or a refresh of a live strategy ─────────────
+        backtest_state = _preview_raw_closes(_typea_preview(signals_live, df, config, src0, fetch_trims, data), hdrs)
         n   = len(df)
         pos = signals.ffill().fillna(0).values  # shape (n,)
 
@@ -1684,10 +3265,15 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
 
         pf_series = pd.Series(pf_ret, index=df.index)
         sharpe, sortino, omega, mdd_raw, _ = compute_stats(pf_ret, df.index)
+        exec_test = (_exec_test_stamped(_exec_test(close_v, open_v, w_curr, exec_shifted, fee, df.index), src0)
+                     if _exec_test_wanted(mode, refresh) else None)
 
         total_ret  = float(np.prod(1 + np.nan_to_num(pf_ret)) - 1) * 100
         mdd        = -abs(mdd_raw) * 100  # drawdown is a loss from peak → always ≤ 0
         bench_ret  = (close_v[-1] / close_v[0] - 1) * 100
+        # Same-symbol buy-and-hold Sharpe on the same bars: the auto-iterate stop rule compares risk-adjusted
+        # (lib/iterate.good_enough); return alone is beaten by raising exposure
+        bench_sharpe = compute_stats(np.concatenate([[0.0], np.diff(close_v) / close_v[:-1]]), df.index)[0]
         total_fees = float(tc_daily.sum()) * 100
         n_trades   = count_trades(delta_w)
 
@@ -1752,8 +3338,16 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
         # truncation; null (nan/inf via _v) means "no anchor — fall back".
         trades_start_position = _v(pre_positions[0]) if pre_positions else 0.0
 
+        from lib.pnl import daily_returns_typeA
+        d_dates, d_rets = daily_returns_typeA(pf_series)
+        n_round = count_round_trips(w_curr)
+
         print(f"  Total Return: {total_ret:.2f}%  Sharpe: {sharpe:.2f}  MDD: {mdd:.2f}%")
-        print(f"  Fee Rate: {fee*100:.4f}%  Total Fees: {total_fees:.2f}%  Trades: {n_trades}")
+        print(_cost_line(fee, total_fees, config))
+        print(f"  Position changes: {n_trades} (an entry and an exit count once each)  Round trips: {n_round}")
+        if d_dates:
+            print(f"  Benchmark {config.get('SYMBOL') or ''} buy & hold: {bench_ret:.2f}%  "
+                  f"({d_dates[0]} → {d_dates[-1]}, first to last bar computed)")
         if n_trades == 0:
             print("  ⚠️ WARNING: 0 trades — the entry condition never fired; "
                   "all stats are meaningless. Check thresholds against the data's actual range.")
@@ -1770,15 +3364,24 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
                 logging.warning(p['msg'])
                 print(f"  ⚠️ WARNING: {p['msg']}")
 
-        # Hand-written exit loop → WARNING line only, never blocks (lib/quality_check.py).
-        if mode == 'backtest' and config.get('__file__'):
+        if mode == 'backtest' and isinstance(ladder, dict):
             try:
-                from lib.quality_check import exit_loop_findings
-                for p in exit_loop_findings(config['__file__']):
-                    logging.warning(p['msg'])
-                    print(f"  ⚠️ WARNING: {p['msg']}")
-            except Exception as e:  # stale quality_check / parse trouble: skip the hint, keep the run
-                logging.warning("exit-loop hint skipped: %s", e)
+                for line in _ladder_sizing_lines(ladder, config):
+                    logging.warning(line)
+                    print(f"  {line}")
+            except Exception as e:
+                logging.warning("ladder sizing hint skipped: %s", e)
+
+        # Hand-written exit loop / a ladder across a roll → WARNING lines only, never block.
+        if mode == 'backtest' and config.get('__file__'):
+            for fn in ('exit_loop_findings', 'ladder_roll_findings'):
+                try:
+                    from lib import quality_check as _qc
+                    for p in getattr(_qc, fn)(config['__file__']):
+                        logging.warning(p['msg'])
+                        print(f"  ⚠️ WARNING: {p['msg']}")
+                except Exception as e:  # stale quality_check / parse trouble: skip the hint, keep the run
+                    logging.warning("%s hint skipped: %s", fn, e)
 
         equity   = np.cumprod(1 + np.nan_to_num(pf_ret))
         result_d = {
@@ -1789,40 +3392,47 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
             'cum':          equity / equity[0],
         }
 
-        from lib.pnl import daily_returns_typeA
-        d_dates, d_rets = daily_returns_typeA(pf_series)
-
         stats = {'strategy': strategy_name, 'symbol': config.get('SYMBOL'), 'interval': interval,
                  'start': config.get('START'), 'end': df.index[-1].strftime('%Y-%m-%d'),
                  'fee [%]': round(fee * 100, 4),
                  'Total Return [%]':     _v(total_ret),
                  'Benchmark Return [%]': _v(bench_ret),
+                 'Benchmark Sharpe Ratio': _v(bench_sharpe),
                  'Max Drawdown [%]':     _v(mdd),
                  'Sharpe Ratio':         _v(sharpe),
                  'Sortino Ratio':        _v(sortino),
                  'Omega Ratio':          _v(omega),
                  'Total Fees Paid [%]':  round(total_fees, 4),
                  'Trades':               n_trades,
+                 'Round Trips':          n_round,
                  'daily_dates': d_dates, 'daily_returns': d_rets,
                  'trades': trades,
                  'trades_start_position': trades_start_position,
                  }
+        if exec_test:  # optional field — absent when it could not be computed
+            stats[EXEC_TEST_KEY] = exec_test
         panes = _build_panes(config.get('PLOT_SERIES'), df)
         if panes:  # optional field — absent (not empty) when nothing is declared/valid
             stats['panes'] = panes
         candles = _build_candles(df)
         if candles:  # optional field — same absent-not-empty convention as panes
             stats['candles'] = candles
-        if mode == 'backtest':  # automatic MCPT — backtest only; a live tick carries it over below
+        if mode == 'backtest' and os.environ.get(SKIP_MCPT_ENV) == '1':
+            logging.info("MCPT skipped: %s=1", SKIP_MCPT_ENV)
+        elif mode == 'backtest':  # automatic MCPT — backtest only; a live tick carries it over below
             mcpt_fields = _auto_mcpt(config, close_v, pos, df.index, fee, n_trades)
             if mcpt_fields:
                 stats.update(mcpt_fields)
-                print(f"  MCPT p-value: {mcpt_fields[MCPT_KEYS[0]]:.4f}  "
-                      f"(n={mcpt_fields[MCPT_KEYS[1]]}, "
-                      f"{'significant edge' if mcpt_fields[MCPT_KEYS[0]] < 0.05 else 'no significant edge'} at 95%)")
-                if mcpt_fields[MCPT_KEYS[1]] < MCPT_N_MIN:
-                    # Its own line, never folded into the one above: that f-string's shape is
-                    # parsed downstream, an extra line is not. _mcpt_n_effective says the same
+                p_v, n_v = mcpt_fields[MCPT_KEYS[0]], mcpt_fields[MCPT_KEYS[1]]
+                # The count is what the agent relays in plain words; p is stored at 4 places, so
+                # round(p × n) is the exact count only up to n = 10,000 — past that it is left out
+                # (same rule as the app's tooltip, strategy_versions.js mcptBeat).
+                beat = f"{round(p_v * n_v)} beat it, " if 1 <= n_v <= 10000 else ""
+                print(f"  MCPT p-value: {p_v:.4f}  (n={n_v}, {beat}"
+                      f"{'p < 0.05: significant edge' if p_v < 0.05 else 'p >= 0.05: no significant edge'})")
+                if n_v < MCPT_N_MIN:
+                    # Its own line, never folded into the one above: the agent reads that line's
+                    # `MCPT p-value: … (n=…` head, an extra line is not. _mcpt_n_effective says the same
                     # thing to strategy.log, which the agent does not read on a normal run, and
                     # a listing gate the author only meets at submission time is the gap this
                     # whole branch exists to close — so it has to reach the one channel that
@@ -1831,27 +3441,44 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
                           f"listing minimum of {MCPT_N_MIN} — raise MCPT_N to {MCPT_N_MIN} or "
                           f"more and re-run to make it listable, or leave it as is if this "
                           f"strategy is not for the library.")
-        stats.update(_carry_over(out_dir, mode))  # live tick keeps MCPT + Generated At; backtest drops/restamps
-        stats.setdefault(GENERATED_AT_KEY, int(time.time()))
-        if mode == 'backtest' and _superseded(config, src0):   # before the lock creates versions/
-            _discard_superseded(strategy_name)
+        stats.update(_carry_over(out_dir, mode))  # refresh keeps MCPT + Generated At; backtest drops/restamps
+        if mode == 'backtest':  # the record that a backtest ran — a refresh never stamps one
+            stats[GENERATED_AT_KEY] = int(time.time())
+        # A refresh checks the file too: a restore() landing mid-run would otherwise leave
+        # v<N>'s code beside these numbers (canon §5); versions/ is only created by a backtest
+        if _superseded(config, src0):   # before the lock creates versions/
+            _discard_superseded(strategy_name, 'Backtest' if mode == 'backtest' else 'Performance refresh')
             return
-        with (_results_lock(strategy_name) if mode == 'backtest' else contextlib.nullcontext()):
-            if mode == 'backtest' and _superseded(config, src0):
-                _discard_superseded(strategy_name)
+        with _results_lock_for(mode, refresh, strategy_name, out_dir):
+            if _superseded(config, src0):
+                _discard_superseded(strategy_name, 'Backtest' if mode == 'backtest' else 'Performance refresh')
                 return
-            _write_stats(out_dir, stats)
             if mode == 'backtest':
+                _index_readable_or_raise(strategy_name)
+            _keep_exec_test(stats, out_dir, src0)
+            _write_stats(out_dir, stats)
+            _write_preview(out_dir, backtest_state, src0)
+            ver = counter0 = None
+            if mode == 'backtest':
+                counter0 = _version_counter(strategy_name)
                 try:  # a version is a record of the run, not part of it — never fail the backtest
-                    _mint_version(config, stats, mode, src0)
+                    ver = _mint_version(config, stats, mode, src0)
+                except VersionIndexUnreadable:
+                    raise  # except this: minting past an index it cannot read would rewrite history
                 except Exception as e:
                     logging.warning("version mint failed: %s", e)
                 _clear_rerun(strategy_name)
+                try:
+                    _claim_library_pick(strategy_name, out_dir, src0)
+                except Exception as e:
+                    logging.warning("library pick not recorded: %s", e)
+        if mode == 'backtest':
+            _iterate('after_backtest', strategy_name, src0, stats, ver, w_curr)
 
-        # Full chart export on every user-run backtest; a live/cron tick rewrites stats.json
-        # every few minutes and re-serializing years of bars each time would burn the VM for
-        # nothing (the uploader is content-hashed, but the build isn't free) — so live only
-        # rebuilds when the stats tail is about to outrun chart/ (see _chart_refresh_due).
+        # Full chart export on every user-run backtest; a refresh re-serializing years of bars
+        # each time would burn the VM for nothing (the uploader is content-hashed, but the
+        # build isn't free) — so it only rebuilds when the stats tail is about to outrun
+        # chart/ (see _chart_refresh_due).
         if mode == 'backtest' or (candles and _chart_refresh_due(
                 out_dir, candles[0][0], int(df.index[-1].timestamp()))):
             try:
@@ -1861,48 +3488,38 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
             except Exception as e:  # the chart is an extra; stats/pnl/notify still ship
                 logging.warning("chart export failed: %s", e)
 
-        if not quiet:
-            plot_pnl(df, result_d, title=strategy_name,
-                     output_path=str(out_dir / 'pnl.png'))
-            if not muted:
-                # Mirror the chart into the web workspace chat (no-op off web); separate
-                # from the Telegram gate below so it shows regardless of send_telegram_fn.
-                from lib.notify import report_photo_web
-                report_photo_web(str(out_dir / 'pnl.png'))
+        push_png, push_tmp = str(out_dir / 'pnl.png'), None
+        try:
+            if not quiet:
+                plot_pnl(df, result_d, title=strategy_name,
+                         output_path=str(out_dir / 'pnl.png'))
+                if not muted:
+                    push_png, push_tmp = _chat_chart(
+                        push_png,
+                        lambda p, h: plot_pnl(df, result_d, title=strategy_name, output_path=p, headline=h),
+                        lambda: _chart_headline(stats, ver, _chart_version_state(
+                            strategy_name, out_dir, src0, ver, counter0), strategy_name))
+                    # Mirror the chart into the web workspace chat (no-op off web); separate
+                    # from the Telegram gate below so it shows regardless of send_telegram_fn.
+                    from lib.notify import report_photo_web
+                    report_photo_web(push_png)
 
-        if mode == 'backtest':
-            if send_telegram_fn and not muted:
-                from lib.notify import send_photo
-                _send_best_effort(send_photo, str(out_dir / 'pnl.png'))
-                _send_best_effort(send_telegram_fn,
-                    f"回測完成：{strategy_name}\n"
-                    f"Return {total_ret:.1f}%  "
-                    f"Sharpe {sharpe:.2f}  "
-                    f"MDD {mdd:.1f}%  "
-                    f"Trades {n_trades}"
-                    + ("\n⚠️ 0 筆交易——進場條件從未觸發，數字無意義" if n_trades == 0 else "")
-                )
-            return
-
-        # ── Live mode ──────────────────────────────────────────────────────────
-        t, r = df.index[-1], df.iloc[-1]
-        candle = {'time': int(t.timestamp()), 'close': float(r['Close']),
-                  'open': float(r['Open']), 'high': float(r['High']), 'low': float(r['Low'])}
-
-        state  = load_state(strategy_name) or {
-            'position': float(signals.ffill().fillna(0).iloc[-1]),
-        }
-        # Same ffill as the backtest's pos: a tick that skipped bars (slow tick, fetch backoff)
-        # would otherwise lose any entry/exit on them for good; this way the next tick converges.
-        signal = float(signals.ffill().fillna(0).iloc[-1])
-        logging.info(f"signal={signal:.4f} close={candle['close']}")
-
-        update_state(candle, signal, state, mode,
-                     symbol=config.get('SYMBOL', ''),
-                     send_telegram_fn=(lambda m: _send_best_effort(send_telegram_fn, m))
-                     if send_telegram_fn else None)
-        save_state(strategy_name, state)
-
+            if mode == 'backtest':
+                if send_telegram_fn and not muted:
+                    from lib.notify import send_photo
+                    _send_best_effort(send_photo, push_png)
+                    _send_best_effort(send_telegram_fn,
+                        f"回測完成：{strategy_name}\n"
+                        f"Return {total_ret:.1f}%  "
+                        f"Sharpe {sharpe:.2f}  "
+                        f"MDD {mdd:.1f}%  "
+                        f"Trades {n_trades}"
+                        + ("\n⚠️ 0 筆交易——進場條件從未觸發，數字無意義" if n_trades == 0 else "")
+                    )
+        finally:
+            if push_tmp:
+                shutil.rmtree(push_tmp, ignore_errors=True)
+        # a refresh ends here: stats.json rewritten, state.json left to the scheduled tick
 
     # ── Type C: portfolio strategy ────────────────────────────────────────────
     elif isinstance(result, tuple) and isinstance(result[0], np.ndarray):
@@ -1916,8 +3533,23 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
             if exec_at_close_orig_c is not None:
                 exec_at_close_orig_c = exec_at_close_orig_c[warmup:]
 
+        # ── Live tick: the live target → state.json, nothing else ──────────────
+        if mode != 'backtest' and not refresh:
+            # the live target (lib.portfolio.aggregate_portfolio): per-asset
+            # weights of the last computed row, and the rebalance bar they began on
+            live = typec_live_state(weights_orig, price_df, market=config.get('MARKET', 'swap'))
+            prev = load_state(strategy_name) or {}
+            if prev.get('rebalance_at') != live['rebalance_at']:
+                logging.info(f"Type C rebalance at {live['rebalance_at']}: {live['weights']}")
+            _tw_closes_after_save(strategy_name, live, prev, live['weights'],
+                                  price_df.index[-1], hdrs)
+            return
+
+        # ── Performance: backtest, or a refresh of a live strategy ─────────────
+        backtest_state = _preview_raw_closes(_typec_preview(weights_orig, price_df, config, src0, fetch_trims, data), hdrs)
         if mode == 'backtest':
-            for msg in _weight_row_warnings(weights_orig, price_df.index):
+            for msg in _weight_row_warnings(weights_orig, price_df.index) + _dead_member_warnings(
+                    price_df['close'], config.get('INTERVAL')):
                 logging.warning(msg)
                 print(f"  ⚠️ WARNING: {msg}")
 
@@ -1950,6 +3582,8 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
         pf_series = pd.Series(pf_ret, index=close_df.index)
         total_ret = pf_equity[-1] - 1
         sharpe, sortino, omega, mdd, ann_ret = compute_stats(pf_ret, close_df.index)
+        exec_test = (_exec_test_stamped(_exec_test(close_v, open_v, w_curr, exec_shifted_c, fee, close_df.index), src0)
+                     if _exec_test_wanted(mode, refresh) else None)
 
         n_trades = count_trades(delta_w)
 
@@ -1957,15 +3591,33 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
         print(f"  Ann. Return:   {ann_ret:.1%}")
         print(f"  Sharpe Ratio:  {sharpe:.2f}")
         print(f"  Max Drawdown:  {mdd:.1%}")
-        print(f"  Fee Rate:      {fee*100:.4f}%  Total Fees: {tc_daily.sum()*100:.2f}%  Trades: {n_trades}")
+        print(_cost_line(fee, tc_daily.sum() * 100, config))
+        print(f"  Weight changes: {n_trades} (each change of one asset's weight counts once; not round trips)")
         if n_trades == 0 and mode == 'backtest':
             _refuse_zero_trades_c(strategy_name)
         if n_trades == 0:
             print("  ⚠️ WARNING: 0 trades — the weight vector never changed; "
                   "all stats are meaningless. Check thresholds against the data's actual range.")
 
-        from lib.analysis import random_bh_benchmark
-        bench_stats, bench_pct = random_bh_benchmark(close_df, total_ret * 100, sharpe)
+        try:
+            picked = _pick_benchmark(close_df, strategy_name, interval, hdrs)
+        except Exception as e:   # the random benchmark, as before
+            logging.warning("buy-and-hold benchmark check skipped: %s", e)
+            picked = None
+        if picked:
+            bench_sym, kind, adjusted, bench_close = picked
+            bh, bench_line = _bh_benchmark(close_df, bench_sym, kind, bench_close, adjusted)
+            if bh is None and refresh:
+                bh = _previous_bh(out_dir, kind, close_df.index[-1].strftime('%Y-%m-%d'))
+            bench_stats, bench_pct = {'benchmark_bh': bh}, None
+        else:
+            bench_sym = bench_line = None
+            from lib.analysis import random_bh_benchmark, held_count
+            # bands only feed pnl.png, which a quiet run (live refresh) never draws;
+            # stats['benchmark_band'] comes out of both paths
+            bench_stats, bench_pct = random_bh_benchmark(close_df, total_ret * 100, sharpe,
+                                                         bands=not quiet,
+                                                         n_held=held_count(delta_w, w_curr))
 
         def _v(x):
             if x is None: return None
@@ -1974,10 +3626,17 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
 
         from lib.pnl import daily_returns_typeC
         d_dates, d_rets = daily_returns_typeC(pf_series)
+        band = bench_stats.get('benchmark_band')
+        if band and any(len(v) != len(d_dates) for v in band.values()):
+            del bench_stats['benchmark_band']   # misaligned points would plot on the wrong days
+        bh = bench_stats.get('benchmark_bh')
+        if bh and len(bh['series']) != len(d_dates):
+            del bh['series']
 
         # No automatic MCPT for Type C — see _auto_mcpt's docstring (mcpt() is single-series).
-        carried = _carry_over(out_dir, mode)  # live tick keeps MCPT + Generated At; backtest drops/restamps
-        carried.setdefault(GENERATED_AT_KEY, int(time.time()))
+        carried = _carry_over(out_dir, mode)  # refresh keeps MCPT + Generated At; backtest drops/restamps
+        if mode == 'backtest':  # the record that a backtest ran — a refresh never stamps one
+            carried[GENERATED_AT_KEY] = int(time.time())
         stats = {'strategy': strategy_name, 'interval': interval,
                  'start': close_df.index[0].strftime('%Y-%m-%d'),
                  'end':   close_df.index[-1].strftime('%Y-%m-%d'),
@@ -1995,49 +3654,93 @@ def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
                  'daily_dates': d_dates, 'daily_returns': d_rets,
                  **carried,
                  }
-        if mode == 'backtest' and _superseded(config, src0):   # before the lock creates versions/
-            _discard_superseded(strategy_name)
+        if exec_test:
+            stats[EXEC_TEST_KEY] = exec_test
+        if _superseded(config, src0):   # before the lock creates versions/ (same as Type A)
+            _discard_superseded(strategy_name, 'Backtest' if mode == 'backtest' else 'Performance refresh')
             return
-        with (_results_lock(strategy_name) if mode == 'backtest' else contextlib.nullcontext()):
-            if mode == 'backtest' and _superseded(config, src0):
-                _discard_superseded(strategy_name)
+        with _results_lock_for(mode, refresh, strategy_name, out_dir):
+            if _superseded(config, src0):
+                _discard_superseded(strategy_name, 'Backtest' if mode == 'backtest' else 'Performance refresh')
                 return
-            _write_stats(out_dir, stats)
             if mode == 'backtest':
+                _index_readable_or_raise(strategy_name)
+            _keep_exec_test(stats, out_dir, src0)
+            _write_stats(out_dir, stats)
+            _write_preview(out_dir, backtest_state, src0)
+            ver = counter0 = None
+            if mode == 'backtest':
+                counter0 = _version_counter(strategy_name)
                 try:  # same as Type A: the record must not be able to fail the run
-                    _mint_version(config, stats, mode, src0)
+                    ver = _mint_version(config, stats, mode, src0)
+                except VersionIndexUnreadable:
+                    raise
                 except Exception as e:
                     logging.warning("version mint failed: %s", e)
                 _clear_rerun(strategy_name)
+                try:
+                    _claim_library_pick(strategy_name, out_dir, src0)
+                except Exception as e:
+                    logging.warning("library pick not recorded: %s", e)
+        if mode == 'backtest':
+            _iterate('after_backtest', strategy_name, src0, stats, ver, w_curr)
 
-        if not quiet:
-            plot_pnl_portfolio(pf_series, close_df, title=strategy_name,
-                               output_path=str(out_dir / 'pnl.png'),
-                               bench_pct=bench_pct)
-            if not muted:
-                # Mirror into the web workspace chat (no-op off web), regardless of the
-                # Telegram gate below.
-                from lib.notify import report_photo_web
-                report_photo_web(str(out_dir / 'pnl.png'))
+        push_png, push_tmp = str(out_dir / 'pnl.png'), None
+        try:
+            if not quiet:
+                bench_label = f'{bench_sym} buy & hold' if bench_sym else None
+                plot_pnl_portfolio(pf_series, close_df, title=strategy_name,
+                                   output_path=str(out_dir / 'pnl.png'),
+                                   bench_pct=bench_pct, bench_line=bench_line,
+                                   bench_label=bench_label)
+                if not muted:
+                    push_png, push_tmp = _chat_chart(
+                        push_png,
+                        lambda p, h: plot_pnl_portfolio(pf_series, close_df, title=strategy_name, output_path=p,
+                                                        bench_pct=bench_pct, bench_line=bench_line,
+                                                        bench_label=bench_label, headline=h),
+                        lambda: _chart_headline(stats, ver, _chart_version_state(
+                            strategy_name, out_dir, src0, ver, counter0), strategy_name))
+                    # Mirror into the web workspace chat (no-op off web), regardless of the
+                    # Telegram gate below.
+                    from lib.notify import report_photo_web
+                    report_photo_web(push_png)
 
-        if mode != 'backtest':
-            # the live target (lib.portfolio.aggregate_portfolio): per-asset
-            # weights of the last computed row, and the rebalance bar they began on
-            live = typec_live_state(weights_orig, price_df, market=config.get('MARKET', 'swap'))
-            prev = load_state(strategy_name) or {}
-            if prev.get('rebalance_at') != live['rebalance_at']:
-                logging.info(f"Type C rebalance at {live['rebalance_at']}: {live['weights']}")
-            save_state(strategy_name, live)
-
-        if send_telegram_fn and not muted:
-            from lib.notify import send_photo
-            _send_best_effort(send_photo, str(out_dir / 'pnl.png'))
-            _send_best_effort(send_telegram_fn,
-                f"回測完成：{strategy_name}\n"
-                f"總報酬 {total_ret:.1%}  年化 {ann_ret:.1%}\n"
-                f"Sharpe {sharpe:.2f}  MDD {mdd:.1%}  Trades {n_trades}"
-                + ("\n⚠️ 0 筆交易——權重從未變動，數字無意義" if n_trades == 0 else "")
-            )
+            if send_telegram_fn and not muted:  # a refresh is quiet (muted): backtest only in practice
+                from lib.notify import send_photo
+                _send_best_effort(send_photo, push_png)
+                _send_best_effort(send_telegram_fn,
+                    f"回測完成：{strategy_name}\n"
+                    f"總報酬 {total_ret:.1%}  年化 {ann_ret:.1%}\n"
+                    f"Sharpe {sharpe:.2f}  MDD {mdd:.1%}  Trades {n_trades}"
+                    + ("\n⚠️ 0 筆交易——權重從未變動，數字無意義" if n_trades == 0 else "")
+                )
+        finally:
+            if push_tmp:
+                shutil.rmtree(push_tmp, ignore_errors=True)
 
     else:
         raise TypeError(f"compute_fn must return pd.Series (Type A) or tuple (Type C), got {type(result)}")
+
+
+def run(config, fetch_data_fn, compute_fn, send_telegram_fn=None):
+    # _run() may set BLAVE_MODE=live for an inferred-live run; put it back so a second run() in
+    # the same process (param scans, tests) infers its own mode instead of inheriting live
+    prior = os.environ.get('BLAVE_MODE')
+    # lib.userdata refuses to write while this is set (here and in anything the strategy starts)
+    prior_run = os.environ.get('BLAVE_STRATEGY_RUN')
+    os.environ['BLAVE_STRATEGY_RUN'] = '1'
+    try:
+        return _run(config, fetch_data_fn, compute_fn, send_telegram_fn)
+    finally:
+        if prior is None:
+            os.environ.pop('BLAVE_MODE', None)
+        else:
+            os.environ['BLAVE_MODE'] = prior
+        if prior_run is None:
+            os.environ.pop('BLAVE_STRATEGY_RUN', None)
+        else:
+            os.environ['BLAVE_STRATEGY_RUN'] = prior_run
+
+
+run.__doc__ = _run.__doc__

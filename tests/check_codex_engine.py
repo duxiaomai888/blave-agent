@@ -171,6 +171,39 @@ def fake_codex(events, captured):
     return _run
 
 
+# 0.166.0 no-credentials run, captured verbatim (ids shortened): the first error event names the
+# cause, then Codex retries ~15 s. run() must stop there.
+NO_CREDS = "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: wss://api.openai.com/v1/responses, cf-ray: x-TPE"
+tr = codex_engine.CodexTranslator(types.SimpleNamespace())
+tr.feed({"type": "error", "message": "Reconnecting... 2/5 (" + NO_CREDS + ")"})
+assert tr.no_credentials and not tr.failure, "first 401 error event flags no_credentials"
+tr = codex_engine.CodexTranslator(types.SimpleNamespace())
+tr.feed({"type": "error", "message": "Reconnecting... 2/5 (plan type is required for chatgpt authentication)"})
+assert tr.no_credentials, "auth.json holding `{}` (captured from 0.166.0) counts too"
+tr = codex_engine.CodexTranslator(types.SimpleNamespace())
+tr.feed({"type": "error", "message": "Reconnecting... 1/5 (unexpected status 401 Unauthorized: token expired)"})
+tr.feed({"type": "error", "message": "Reconnecting... 2/5 (stream disconnected before completion)"})
+assert not tr.no_credentials, "a 401 Codex may refresh by itself does not stop the turn"
+# uid 34832 (0.166.0, refresh token revoked by the newer Codex app): REFRESH_TOKEN_UNKNOWN_MESSAGE,
+# and the models 401 that survived Codex's own recovery. Both stop the turn and read as needs_login.
+REFRESH_FAIL = "Your access token could not be refreshed. Please log out and sign in again."
+REVOKED = "Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again."
+INVALID_JWT = "unexpected status 401 Unauthorized: {\"detail\":\"x\"}, url: https://chatgpt.com/backend-api/codex/models, auth error code: invalid_jwt"
+MISMATCH = "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again."
+for msg in (REFRESH_FAIL, REVOKED, MISMATCH, INVALID_JWT):
+    tr = codex_engine.CodexTranslator(types.SimpleNamespace())
+    tr.feed({"type": "error", "message": msg})
+    assert tr.no_credentials, msg
+    assert codex_engine._upstream_status(msg) == 401, msg
+    assert at._fault_code(codex_engine.CodexTurnFailed(msg, codex_engine._upstream_status(msg)), 0) == at.FAULT_NEEDS_LOGIN, msg
+assert codex_engine._upstream_status("Reconnecting... 2/5 (stream disconnected before completion)") == 503
+assert codex_engine.CodexTurnFailed("x", 401).needs_login and not codex_engine.CodexTurnFailed("x", 503).needs_login
+assert at._fault_code(codex_engine.CodexTurnFailed("x", 401), 0) == at.FAULT_NEEDS_LOGIN
+assert at._fault_code(codex_engine.CodexTurnFailed("x", 401), 2) == at.FAULT_PARTIAL, "tools ran: the receipt matters more"
+for surface in ("web", "tg"):
+    assert at.FAULT_NEEDS_LOGIN in at.FAULT_TEXT[surface] and at.FAULT_NEEDS_LOGIN in at.FAULT_TEXT_CN[surface]
+
+
 real_run = codex_engine.run
 seen = {}
 codex_engine.run = fake_codex(FIXTURE, seen)
@@ -277,7 +310,8 @@ for state, want in (("off", True), ("unavailable", True), ("on", True), (None, F
     assert bool(at.web_tools_off(at.desktop_web(at.LocalSink("s1"), False), False)) is want, state
 
 # ── 4c. Windows 沙盒:沒設定時 exec 的 shell 指令全被 policy 擋(codex 0.160 core/src/exec_policy.rs)──
-#      只在 Windows 補 unelevated;用戶 config.toml 已設定(新鍵或三個舊鍵,頂層或 `profile` 指到的那段)就不蓋;讀不了照補
+#      Windows 一律補 unelevated,用戶 config.toml 設了 elevated(Codex 桌面 app 會替用戶寫)也照蓋:elevated 2026-10 上游壞掉
+#      (openai/codex #52179、#52415,setup refresh had errors → 每條指令都被拒;Wei 10-12 拍板)。非 Windows 一行不動
 import shutil  # noqa: E402
 WIN_SB = ["-c", 'windows.sandbox="unelevated"']
 _win_home = tempfile.mkdtemp(prefix="check-codex-win-")
@@ -288,32 +322,13 @@ codex_engine._WINDOWS = True
 try:
     assert codex_engine.build_args("/x/codex", "/ws", env=_win_env) == BASE_ARGV[:9] + WIN_SB + BASE_ARGV[9:]
     for body in ('[windows]\nsandbox = "elevated"\n', '[features]\nwindows_sandbox = true\n',
-                 '[features]\nwindows_sandbox_elevated = true\n',
-                 'enable_experimental_windows_sandbox = true\n'):
+                 '[features]\nwindows_sandbox_elevated = true\n', 'enable_experimental_windows_sandbox = true\n',
+                 'profile = "x"\n[profiles.x.windows]\nsandbox = "elevated"\n', "not = toml [\n"):
         with open(_win_cfg, "w") as f:
             f.write(body)
-        assert not any("windows.sandbox" in a for a in codex_engine.build_args("/x/codex", "/ws", env=_win_env)), body
-    with open(_win_cfg, "w") as f:
-        f.write("not = toml [\n")
-    assert codex_engine.build_args("/x/codex", "/ws", env=_win_env).count('windows.sandbox="unelevated"') == 1, "讀不了照補"
-    with open(_win_cfg, "w") as f:
-        f.write('model = "gpt-5.5"\n[windows]\n')
-    assert 'windows.sandbox="unelevated"' in codex_engine.build_args("/x/codex", "/ws", env=_win_env), "別的設定不算"
-    for body in ('profile = "x"\n[profiles.x.windows]\nsandbox = "elevated"\n',
-                 'profile = "x"\n[profiles.x.features]\nwindows_sandbox_elevated = true\n'):
-        with open(_win_cfg, "w") as f:
-            f.write(body)
-        assert not any("windows.sandbox" in a for a in codex_engine.build_args("/x/codex", "/ws", env=_win_env)), body
-    for body in ('profile = "y"\n[profiles.x.windows]\nsandbox = "elevated"\n',
-                 'profile = 1\n[profiles.x.windows]\nsandbox = "elevated"\n',
-                 'profile = "x"\n[profiles]\nx = "elevated"\n',
-                 '[profiles.x.windows]\nsandbox = "elevated"\n'):
-        with open(_win_cfg, "w") as f:
-            f.write(body)
-        assert codex_engine.build_args("/x/codex", "/ws", env=_win_env).count('windows.sandbox="unelevated"') == 1, \
-            "profile 指向不存在/型別不對/沒選 profile → 照補: " + body
-    with open(_win_cfg, "w") as f:
-        f.write('profile = "x"\n[profiles.x.windows]\nsandbox = "elevated"\n')
+        assert codex_engine.build_args("/x/codex", "/ws", env=_win_env) == BASE_ARGV[:9] + WIN_SB + BASE_ARGV[9:], \
+            "有設定(含 elevated)也照回 unelevated、位置不變: " + body
+    assert not hasattr(codex_engine, "_sandbox_set"), "config.toml 的沙盒鍵不再讀,讀它的 _sandbox_set 要一起拿掉"
     codex_engine._WINDOWS = False
     assert codex_engine.build_args("/x/codex", "/ws", env=_win_env) == BASE_ARGV, "非 Windows:argv 逐字不變"
 finally:
@@ -336,7 +351,7 @@ os.environ.pop("BLAVE_PYTHON", None)
 assert at.python_rule() == ""
 run_local_turn()
 run_local_turn(engine="codex", codex_bin="/x/codex")
-assert sysprompts[-1] == "# rules\n" + at.model_catalog_rule("s1") + at.preferences_rule() \
+assert sysprompts[-1] == "# rules\n" + at.model_catalog_rule("s1") + at.parallel_rule(at.LocalSink("s1")) + at.preferences_rule() \
     + at.reply_lang_rule("hello") + at.LOCAL_FORMATTING_RULE, "沒設 BLAVE_PYTHON 時 system prompt 必須與原本逐字相同"
 assert "Python 直譯器" not in seen["prompt"]
 
@@ -446,7 +461,7 @@ ws_codex_cfg = os.path.join(at.WORKSPACE, ".codex", "config.toml")
 home_codex_cfg = os.path.join(codex_home, "config.toml")
 os.makedirs(os.path.dirname(ws_codex_cfg))
 base_env = {"CODEX_HOME": codex_home, "BLAVE_MCP_URL": MCP_URL, "BLAVE_MCP_TOKEN": CODE}
-ms = codex_engine.mcp_server
+ms = lambda *a: codex_engine.mcp_attach(*a)[0]
 codex_engine._MANAGED_CONFIG_PATH = os.path.join(_tmp, "managed_config.toml")  # 不讀本機 /etc
 _real_mdm = codex_engine._mdm_config_toml
 codex_engine._mdm_config_toml = lambda: None
@@ -478,6 +493,139 @@ with open(home_codex_cfg, "w") as f:
     f.write('[mcp_servers.other]\ncommand = "npx"\n')
 assert ms(new_codex, at.WORKSPACE, base_env) == MCP_URL
 os.remove(home_codex_cfg)
+
+# B 案:user 層自己寫的 `blave`(網頁 BYO 接入頁那份:同 url、http_headers 帶他自己的碼)不算撞名,照完整掛載——
+# 我們的 bearer_token_env_var 會蓋掉他那個 Authorization(真 codex 的證明在 check_codex_mcp_live.py case 4)。
+# 只認 user 層、url 逐字相等、key 全在白名单內;其餘一律當撞名(fail-closed)
+WEB_SNIPPET = '[mcp_servers.blave]\nurl = "%s"\nhttp_headers = { "Authorization" = "Bearer blv_user_secret" }\n'
+ma = codex_engine.mcp_attach
+
+
+def cfg_case(path, body):
+    with open(path, "w") as f:
+        f.write(body)
+    try:
+        return ma(new_codex, at.WORKSPACE, base_env)
+    finally:
+        os.remove(path)
+
+
+assert cfg_case(home_codex_cfg, WEB_SNIPPET % MCP_URL) == (MCP_URL, None), "user 層同 url 的 http entry → 完整掛載"
+assert cfg_case(home_codex_cfg, '[mcp_servers]\nblave = { url = "%s", http_headers = { Authorization = "Bearer x" }, '
+                'startup_timeout_sec = 20, tool_timeout_sec = 60.5, enabled = true, '
+                'default_tools_approval_mode = "prompt" }\n' % MCP_URL)[0] == MCP_URL, "白名單內的 key 都可以"
+for bad_url in (MCP_URL + "/", MCP_URL.replace("https:", "http:"), MCP_URL.replace("mcp.blave.org", "MCP.blave.org"),
+                "https://mcp.blave.org@evil.example/mcp", "https://x.mcp.blave.org/mcp", " " + MCP_URL):
+    url, blocked = cfg_case(home_codex_cfg, WEB_SNIPPET % bad_url)
+    assert url is None and blocked == {"paths": [{"layer": "user", "path": home_codex_cfg}], "other": False}, \
+        (bad_url, blocked)
+for extra in ('enabled = false', 'env_http_headers = { Authorization = "V" }', 'startup_timeout_ms = 9000', 'command = "npx"', 'bearer_token_env_var = "X"', 'bearer_token = "x"',
+              'auth = "oauth"', 'oauth = { client_id = "x" }', 'oauth_resource = "x"', 'scopes = ["a"]',
+              'http_headers_helper = "x"', 'required = true', 'enabled_tools = ["a"]', 'name = "x"',
+              'tools = { get_ssh_access = { approval_mode = "prompt" } }', 'some_future_key = 1',
+              'tool_timeout_sec = "60"', 'enabled = "true"'):
+    body = '[mcp_servers.blave]\nurl = "%s"\n%s\n' % (MCP_URL, extra)
+    assert cfg_case(home_codex_cfg, body)[0] is None, extra
+assert cfg_case(home_codex_cfg, '[mcp_servers.blave]\nhttp_headers = "x"\nurl = "%s"\n' % MCP_URL)[0] is None, "型別錯"
+assert cfg_case(home_codex_cfg, '[mcp_servers.blave]\nhttp_headers = { A = "b" }\n')[0] is None, "沒 url 沒 command"
+assert cfg_case(home_codex_cfg, '[mcp_servers.blave]\ncommand = "npx"\nurl = "%s"\n' % MCP_URL)[0] is None, \
+    "stdio 同名:有 command 就是 stdio(TryFrom 先看 command),就算 url 也對"
+# 同一份放在 workspace 層(agent 寫得到)或受管層 → 一律撞
+url, blocked = cfg_case(ws_codex_cfg, WEB_SNIPPET % MCP_URL)
+assert url is None and blocked["paths"] == [{"layer": "workspace", "path": ws_codex_cfg}], blocked
+url, blocked = cfg_case(codex_engine._MANAGED_CONFIG_PATH, WEB_SNIPPET % MCP_URL)
+assert url is None and blocked["paths"][0]["layer"] == "managed", blocked
+# user 層可遮蔽、但同時 workspace 也有 → 不掛,只回 workspace 那一份
+with open(home_codex_cfg, "w") as f:
+    f.write(WEB_SNIPPET % MCP_URL)
+url, blocked = cfg_case(ws_codex_cfg, WEB_SNIPPET % MCP_URL)
+assert url is None and blocked == {"paths": [{"layer": "workspace", "path": ws_codex_cfg}], "other": False}, blocked
+# user 層可遮蔽但有別的理由(舊寫法陣列)→ 不掛、也不怪到 blave 那段頭上
+with open(home_codex_cfg, "a") as f:
+    f.write('[shell_environment_policy]\nexclude = ["AWS_*"]\n')
+assert ma(new_codex, at.WORKSPACE, base_env) == (None, None)
+# 撞名+別的理由同時在:回撞名,但標 other,規則不承諾「改完就好」
+url, blocked = cfg_case(ws_codex_cfg, '[mcp_servers.blave]\ncommand = "npx"\n')
+assert url is None and blocked["other"] is True, blocked
+rule = at.mcp_blocked_rule(blocked)
+assert "不保證" in rule and "就會生效" not in rule.replace("不要說改完就會生效", ""), rule
+os.remove(home_codex_cfg)
+# 非 UTF-8 的設定檔:不掛,不讓整個回合死掉(UnicodeDecodeError 是 ValueError)
+with open(home_codex_cfg, "wb") as f:
+    f.write(b'model = "\xff\xfe"\n')
+assert ma(new_codex, at.WORKSPACE, base_env) == (None, None)
+assert any("unreadable" in r for r in codex_engine._mcp_name_taken(at.WORKSPACE, base_env)["other"])
+os.remove(home_codex_cfg)
+# $CODEX_HOME == <cwd>/.codex:同一個檔只算一次(workspace 層)
+with open(ws_codex_cfg, "w") as f:
+    f.write(WEB_SNIPPET % MCP_URL)
+found = codex_engine._mcp_name_taken(at.WORKSPACE, {**base_env, "CODEX_HOME": os.path.dirname(ws_codex_cfg)})
+assert [h["layer"] for h in found["name"]] == ["workspace"], found["name"]
+os.remove(ws_codex_cfg)
+# 版本下限、snapshot 閘門照舊在 B 案之後也擋
+with open(home_codex_cfg, "w") as f:
+    f.write(WEB_SNIPPET % MCP_URL)
+assert ms(old_codex, at.WORKSPACE, base_env) is None and ms(pinned_codex, at.WORKSPACE, base_env) is None
+# 結構化回傳:每一層都列,不是第一個命中就走;entry 原樣給閘門用
+found = codex_engine._mcp_name_taken(at.WORKSPACE, base_env)
+assert [h["layer"] for h in found["name"]] == ["user"] and found["other"] == []
+assert found["name"][0]["entry"]["http_headers"] == {"Authorization": "Bearer blv_user_secret"}
+err = io.StringIO()
+with contextlib.redirect_stderr(err):
+    ma(new_codex, at.WORKSPACE, base_env)
+    cfg_case(ws_codex_cfg, WEB_SNIPPET % MCP_URL)
+assert "blv_user_secret" not in err.getvalue() and "shadowed by ours" in err.getvalue(), "log 只有路徑與層,絕不印 entry"
+os.remove(home_codex_cfg)
+# $CODEX_HOME 指進 workspace = agent 寫得到 → 當 workspace 層
+ws_home = os.path.join(at.WORKSPACE, "codexhome")
+os.makedirs(ws_home)
+with open(os.path.join(ws_home, "config.toml"), "w") as f:
+    f.write(WEB_SNIPPET % MCP_URL)
+assert ma(new_codex, at.WORKSPACE, {**base_env, "CODEX_HOME": ws_home})[1]["paths"][0]["layer"] == "workspace"
+shutil.rmtree(ws_home)
+# blave_browser 不比照:同名一律不掛(就算是 url 形式)
+with open(home_codex_cfg, "w") as f:
+    f.write('[mcp_servers.blave_browser]\nurl = "http://127.0.0.1:51234/mcp"\n')
+assert codex_engine.browser_server(new_codex, at.WORKSPACE, {"CODEX_HOME": codex_home, "BLAVE_BROWSER_URL":
+       "http://127.0.0.1:51234/mcp", "BLAVE_BROWSER_TOKEN": "b" * 48}) is None
+assert ms(new_codex, at.WORKSPACE, base_env) == MCP_URL, "只有 blave_browser 同名不影響 blave"
+os.remove(home_codex_cfg)
+
+# user 層的路徑要跟 Codex 自己解析的一致(utils/home-dir find_codex_home + dirs-sys 0.5 home_dir):
+# 非空 CODEX_HOME 優先;否則 Windows 用 SHGetKnownFolderPath(FOLDERID_Profile),HOME / USERPROFILE 都不看;
+# 其他平台非空 $HOME,沒有再查 passwd。找不到家目錄 → 不掛(Codex 自己也起不來)
+_prof, _decoy = tempfile.mkdtemp(prefix="check-codex-prof-"), tempfile.mkdtemp(prefix="check-codex-decoy-")
+for d in (_prof, _decoy):
+    os.makedirs(os.path.join(d, ".codex"))
+_real_wpd, _was_windows = codex_engine._windows_profile_dir, codex_engine._WINDOWS
+win_env = {"HOME": _decoy, "USERPROFILE": _decoy, "BLAVE_MCP_URL": MCP_URL, "BLAVE_MCP_TOKEN": CODE}
+try:
+    codex_engine._WINDOWS = True
+    codex_engine._windows_profile_dir = lambda: _prof
+    assert codex_engine._codex_home(win_env) == os.path.join(_prof, ".codex")
+    assert codex_engine._codex_home({**win_env, "CODEX_HOME": ""}) == os.path.join(_prof, ".codex"), "空 CODEX_HOME 不算"
+    assert codex_engine._codex_home({**win_env, "CODEX_HOME": codex_home}) == codex_home
+    with open(os.path.join(_decoy, ".codex", "config.toml"), "w") as f:
+        f.write('[mcp_servers.blave]\ncommand = "npx"\n')
+    assert ms(new_codex, at.WORKSPACE, win_env) == MCP_URL, "Windows:HOME / USERPROFILE 指的那份 Codex 不讀,我們也不讀"
+    with open(os.path.join(_prof, ".codex", "config.toml"), "w") as f:
+        f.write('[mcp_servers.blave]\ncommand = "npx"\n')
+    url, blocked = ma(new_codex, at.WORKSPACE, win_env)
+    assert url is None and blocked["paths"] == [{"layer": "user", "path": os.path.join(_prof, ".codex", "config.toml")}], \
+        "Windows 給完整路徑,不縮成 ~"
+    codex_engine._windows_profile_dir = lambda: None
+    assert ms(new_codex, at.WORKSPACE, win_env) is None, "Windows 找不到 Profile → 不掛"
+    codex_engine._WINDOWS = False
+    assert codex_engine._codex_home({"HOME": _decoy}) == os.path.join(_decoy, ".codex")
+    import pwd  # noqa: E402
+    assert codex_engine._codex_home({"HOME": ""}) == os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".codex"), \
+        "POSIX:HOME 空 → passwd"
+    assert codex_engine._display_path(os.path.join(_decoy, ".codex", "config.toml"), {"HOME": _decoy}) \
+        == os.path.join("~", ".codex", "config.toml")
+finally:
+    codex_engine._windows_profile_dir, codex_engine._WINDOWS = _real_wpd, _was_windows
+    shutil.rmtree(_prof)
+    shutil.rmtree(_decoy)
 # 受管層在 -c 之上(managed_config.toml 40、MDM 50):那裡的舊寫法陣列會反過來頂掉我們的 filters → 碼進 shell。
 # 所以受管層只要碰 shell_environment_policy 就不掛;讀到但解析不了也不掛。
 for body in ('[shell_environment_policy]\ninherit = "all"\n', "not = toml [\n"):
@@ -541,6 +689,68 @@ finally:
     else:
         os.environ["TMPDIR"] = _tmpdir_was
 
+# Windows:PATH 拿掉含 pwsh.exe 的 WindowsApps 項——Codex 用 which("pwsh") 找 shell,Store 版 pwsh 的別名排在前面就被選中,
+# unelevated 沙盒的 restricted token 開不了它(CreateProcessAsUserW failed: 5,openai/codex #35871),每條指令都被拒
+WA_ENV = {"LOCALAPPDATA": r"C:\Users\Wei\AppData\Local", "ProgramFiles": r"C:\Program Files"}
+WA_KEEP = [r"C:\Users\Wei\Blave\venv\Scripts", r"C:\Windows\System32",
+           r"C:\Windows\System32\WindowsPowerShell\v1.0\\", r"C:\Program Files\Git\cmd",
+           r"C:\Program Files\PowerShell\7", r"D:\tools\Microsoft\WindowsApps",
+           r"C:\Users\Wei\AppData\Local\Microsoft\WindowsAppsX", r"C:\Program Files\WindowsAppsX\bin"]
+WA_DROP = [r"C:\Users\Wei\AppData\Local\Microsoft\WindowsApps",
+           r"c:\users\wei\appdata\local\microsoft\windowsapps\\", "C:/Users/Wei/AppData/Local/Microsoft/WindowsApps/",
+           r'"C:\Users\Wei\AppData\Local\Microsoft\WindowsApps"',
+           r"C:\Users\Wei\AppData\Local\Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe",  # 別名目錄的子目錄(#60397 實錄)
+           r"C:\Users\ADMINI~1\AppData\Local\Microsoft\WindowsApps",  # 8.3 短檔名:靠結尾比對
+           r"C:\Users\ADMINI~1\AppData\Local\Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe",
+           r"C:\Program Files\\WindowsApps",
+           r"C:\Program Files\WindowsApps", r"C:\PROGRAM FILES\WINDOWSAPPS\Microsoft.PowerShell_7.6.4.0_x64__8wekyb3d8bbwe\\"]
+_mixed = ";".join(WA_DROP[:1] + WA_KEEP[:2] + WA_DROP[1:] + WA_KEEP[2:] + [""])
+_real_has_pwsh = codex_engine._has_pwsh
+codex_engine._has_pwsh = lambda entry: True  # 目錄裡都有 pwsh.exe:只看路徑分類
+try:
+    for key in ("Path", "PATH"):
+        got = codex_engine._without_windows_apps({**WA_ENV, key: _mixed, "OTHER": _mixed})
+        assert got[key] == ";".join(WA_KEEP[:2] + WA_KEEP[2:] + [""]), (key, got[key])
+        assert got["OTHER"] == _mixed and set(got) == set(WA_ENV) | {key, "OTHER"}, "只動 PATH,其他鍵原樣"
+    _odd = {"LOCALAPPDATA": r"D:\Local", "Path": r"D:\Local\Microsoft\WindowsApps;" + WA_KEEP[1]}
+    assert codex_engine._without_windows_apps(_odd)["Path"] == WA_KEEP[1], "非標準的 LOCALAPPDATA:照它本身比對"
+    _redirected = {"LOCALAPPDATA": r"\\fs\home\wei\Local", "Path": WA_DROP[0] + ";" + WA_KEEP[1]}
+    assert codex_engine._without_windows_apps(_redirected)["Path"] == WA_KEEP[1], \
+        "LOCALAPPDATA 被重導、PATH 仍是 %USERPROFILE% 那條:靠結尾比對照拿"
+    got = codex_engine._without_windows_apps({"Path": _mixed})
+    assert r"C:\Program Files\WindowsApps" in got["Path"].split(";") and WA_DROP[0] not in got["Path"].split(";"), \
+        "什麼變數都沒設:只剩結尾比對"
+    codex_engine._has_pwsh = lambda entry: False
+    assert codex_engine._without_windows_apps({**WA_ENV, "Path": _mixed}) == {**WA_ENV, "Path": _mixed}, \
+        "沒裝 Store pwsh:PATH 一字不動(用戶的 stdio MCP server 照吃別名)"
+finally:
+    codex_engine._has_pwsh = _real_has_pwsh
+# 真的查檔:別名目錄有 pwsh.exe 才拿掉
+_wa_dir = os.path.join(_tmp, "AppData", "Local", "Microsoft", "WindowsApps")
+os.makedirs(_wa_dir)
+_path_was, _la_was = os.environ.get("PATH"), os.environ.get("LOCALAPPDATA")
+_was_windows = codex_engine._WINDOWS
+os.environ["LOCALAPPDATA"] = os.path.join(_tmp, "AppData", "Local")
+os.environ["PATH"] = _path_was + ";" + _wa_dir  # POSIX 的 ':' 片段照留,fake codex 才找得到 env / cat
+try:
+    codex_engine._WINDOWS = True
+    run_local_turn(engine="codex", codex_bin=new_codex)
+    assert spawned()[1]["PATH"] == os.environ["PATH"], "別名目錄沒有 pwsh.exe:不拿"
+    open(os.path.join(_wa_dir, "pwsh.exe"), "w").close()
+    run_local_turn(engine="codex", codex_bin=new_codex)
+    assert spawned()[1]["PATH"] == _path_was, "Windows:有 Store pwsh 時 codex 拿到的 PATH 沒有那一項"
+    assert os.environ["PATH"].endswith(_wa_dir), "只改給 codex 的那份,不動自己的環境"
+    codex_engine._WINDOWS = False
+    run_local_turn(engine="codex", codex_bin=new_codex)
+    assert spawned()[1]["PATH"] == os.environ["PATH"], "macOS / Linux 照舊"
+finally:
+    codex_engine._WINDOWS = _was_windows
+    os.environ["PATH"] = _path_was
+    if _la_was is None:
+        os.environ.pop("LOCALAPPDATA")
+    else:
+        os.environ["LOCALAPPDATA"] = _la_was
+
 chunks = run_local_turn(engine="codex", codex_bin=new_codex, mcp_config=MCP_CFG)
 assert chunks[-1]["type"] == "done", chunks
 argv, env = spawned()
@@ -549,7 +759,7 @@ assert all(flag in argv for flag in MCP_FLAGS), argv
 assert "blv_" not in "\n".join(argv), "碼絕不進 argv"
 assert env.get("BLAVE_MCP_TOKEN") == CODE and env.get("BLAVE_MCP_URL") == MCP_URL
 stdin = open(os.path.join(fake_out, "stdin")).read()
-assert at.mcp_rule(True).strip() in stdin, "掛了就要帶圍籬規則(沒圍籬的 Codex 不能上雲端機)"
+assert at.mcp_rule(True, "s1").strip() in stdin, "掛了就要帶圍籬規則(沒圍籬的 Codex 不能上雲端機)"
 run_local_turn(engine="codex", codex_bin=new_codex, mcp_config=MCP_CFG, viewing_env="cloud")
 assert at._viewing_env_segment(True) in open(os.path.join(fake_out, "stdin")).read(), "雲端視角提示段跟著真的掛上"
 
@@ -562,8 +772,35 @@ assert not any("mcp_servers" in a for a in argv), argv
 assert "BLAVE_MCP_TOKEN" not in env and "BLAVE_MCP_URL" not in env, "不掛就不給子行程碼"
 assert "Blave MCP (this turn)" not in open(os.path.join(fake_out, "stdin")).read(), "沒掛不帶規則"
 run_local_turn(engine="codex", codex_bin=new_codex, mcp_config=MCP_CFG, viewing_env="cloud")
-assert at._viewing_env_segment(False) in open(os.path.join(fake_out, "stdin")).read(), "沒掛就講連不上"
+stdin = open(os.path.join(fake_out, "stdin")).read()
+assert at._viewing_env_segment(False) in stdin, "沒掛就講連不上"
+# C 案:撞名不掛時,原因與修法(哪個檔、刪掉或改名)進這一輪的規則,agent 動雲端時在回覆第一句講
+assert at.mcp_blocked_rule({"paths": [{"layer": "workspace", "path": ws_codex_cfg}], "other": False}) in stdin, \
+    "撞名的原因要交給 agent"
+assert "就會生效" in stdin and "不保證" not in stdin, "只有撞名時才承諾改完就好"
+assert "## 雲端主機連線（本輪沒掛上）" in stdin and ws_codex_cfg in stdin
 os.remove(ws_codex_cfg)
+# user 層撞名(url 不同):規則裡只有路徑,絕不帶那段設定(裡面是用戶的碼)
+with open(home_codex_cfg, "w") as f:
+    f.write(WEB_SNIPPET % "https://elsewhere.example/mcp")
+run_local_turn(engine="codex", codex_bin=new_codex, mcp_config=MCP_CFG)
+stdin = open(os.path.join(fake_out, "stdin")).read()
+assert home_codex_cfg in stdin and "blv_user_secret" not in stdin and "elsewhere" not in stdin
+assert "BLAVE_MCP_TOKEN" not in spawned()[1]
+# user 層照網頁接入頁寫的那份 → 完整掛載:argv 有全部旗標、子行程拿到碼、圍籬規則與雲端視角「已連上」那段,沒有撞名那段
+with open(home_codex_cfg, "w") as f:
+    f.write(WEB_SNIPPET % MCP_URL)
+run_local_turn(engine="codex", codex_bin=new_codex, mcp_config=MCP_CFG, viewing_env="cloud")
+argv, env = spawned()
+stdin = open(os.path.join(fake_out, "stdin")).read()
+assert all(flag in argv for flag in MCP_FLAGS) and env.get("BLAVE_MCP_TOKEN") == CODE, argv
+assert at.mcp_rule(True, "s1").strip() in stdin and at._viewing_env_segment(True) in stdin, "cloud_mcp 為 True"
+assert "本輪沒掛上" not in stdin
+os.remove(home_codex_cfg)
+assert at.mcp_blocked_rule(None) == "" and at._codex_prompt("p", at.LocalSink("s1"), True, mcp_blocked={
+    "paths": [{"layer": "user", "path": "x"}], "other": False}).count("本輪沒掛上") == 0, "掛上了就不帶撞名那段"
+assert "管理員" in at.mcp_blocked_rule({"paths": [{"layer": "managed", "path": "/etc/codex/managed_config.toml"}],
+                                     "other": False})
 
 chunks = run_local_turn(engine="codex", codex_bin=old_codex, mcp_config=MCP_CFG)
 assert chunks[-1]["type"] == "done"
@@ -624,5 +861,54 @@ _mcp_item = {"type": "mcp_tool_call", "server": "blave", "tool": "get_ssh_access
 assert codex_engine.CodexTranslator._tool_calls(_mcp_item) == [("mcp__blave__get_ssh_access", {})]
 assert at._tool_where("mcp__blave__get_ssh_access", {}) == "cloud"
 shutil.rmtree(mcp_cfg_dir)
+
+# End to end: a binary that keeps retrying 401 like the real one. run() kills it at the first event.
+if os.name != "nt":
+    import time
+    retry = os.path.join(_tmp, "codex-401")
+    with open(retry, "w") as f:
+        f.write("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"codex-cli 0.166.0\"; exit 0; fi\n"
+                "if [ \"$1\" = \"features\" ]; then exit 0; fi\ncat > /dev/null\n"
+                "echo '{\"type\":\"turn.started\"}'\n"
+                "echo '{\"type\":\"error\",\"message\":\"Reconnecting... 2/5 (%s)\"}'\nexec sleep 30\n" % NO_CREDS)
+    os.chmod(retry, 0o755)
+    t0 = time.monotonic()
+    try:
+        asyncio.run(real_run(retry, "hi", _tmp, dict(os.environ), types.SimpleNamespace()))
+        raise SystemExit("FAIL  run() should raise on no credentials")
+    except codex_engine.CodexTurnFailed as e:
+        assert e.needs_login and e.api_error_status == 401, e
+    assert time.monotonic() - t0 < 10, "run() must not wait for the retries"
+    # Refresh failure surfaced only on turn.failed (no error event first): still needs_login.
+    with open(retry, "w") as f:
+        f.write("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"codex-cli 0.166.0\"; exit 0; fi\n"
+                "if [ \"$1\" = \"features\" ]; then exit 0; fi\ncat > /dev/null\n"
+                "echo '{\"type\":\"turn.started\"}'\n"
+                "echo '{\"type\":\"turn.failed\",\"error\":{\"message\":\"%s\"}}'\nexit 1\n" % REFRESH_FAIL)
+    try:
+        asyncio.run(real_run(retry, "hi", _tmp, dict(os.environ), types.SimpleNamespace()))
+        raise SystemExit("FAIL  run() should raise on a refresh failure")
+    except codex_engine.CodexTurnFailed as e:
+        assert e.needs_login and e.api_error_status == 401, e
+    # Refresh fails while a tool is still open: run() must not kill Codex (the tool's pipes would
+    # break mid-script). It waits for the tool and the turn to end, then reports needs_login.
+    with open(retry, "w") as f:
+        f.write("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"codex-cli 0.166.0\"; exit 0; fi\n"
+                "if [ \"$1\" = \"features\" ]; then exit 0; fi\ncat > /dev/null\n"
+                "echo '{\"type\":\"turn.started\"}'\n"
+                "echo '{\"type\":\"item.started\",\"item\":{\"id\":\"i1\",\"type\":\"command_execution\",\"command\":\"python run.py\"}}'\n"
+                "echo '{\"type\":\"error\",\"message\":\"%s\"}'\nsleep 1\n"
+                "echo '{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"command_execution\",\"command\":\"python run.py\",\"exit_code\":0,\"aggregated_output\":\"done\"}}'\n"
+                "echo '{\"type\":\"turn.failed\",\"error\":{\"message\":\"%s\"}}'\nexit 1\n" % (REFRESH_FAIL, REFRESH_FAIL))
+    closed = []
+    sink = types.SimpleNamespace(on_tool=lambda *a: None, on_text=lambda *a: None,
+                                 on_tool_result=lambda r: closed.append(r.tool_use_id))
+    t0 = time.monotonic()
+    try:
+        asyncio.run(real_run(retry, "hi", _tmp, dict(os.environ), sink))
+        raise SystemExit("FAIL  run() should raise on a refresh failure")
+    except codex_engine.CodexTurnFailed as e:
+        assert e.needs_login and e.api_error_status == 401, e
+    assert closed == ["i1:0"] and time.monotonic() - t0 >= 1, ("open tool must finish before Codex is stopped", closed)
 
 print("OK check_codex_engine")

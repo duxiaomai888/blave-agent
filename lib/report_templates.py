@@ -211,7 +211,9 @@ def _publish_checklist(pack):
     if research:
         lines += [f"  2. against ≤{RESEARCH_SLOTS['against'][1]} 字(B3 必寫)、robustness ≤{RESEARCH_SLOTS['robustness'][1]} 字"
                   f"(B4 必寫,至少一個檢查)、risk ≤{RESEARCH_SLOTS['risk'][1]} 字(B5:什麼會推翻這個結論,接在總結最後);沒有 watch",
-                  "     研究只講歷史發現:不給買賣時點、目標價、價位,不說「現在正在發生」(B1/B2)"]
+                  "     研究只講歷史發現:不給買賣時點、目標價、價位,不說「現在正在發生」(B1/B2)",
+                  "     每句最多 2 個數字,基準算一個;離散、樣本數、段數放下一句或表,不擠進同一句;read 每條一句一個數字(A6/A12)",
+                  "     沒驗證過的解釋不寫成發現;這條路沒有「推測」段,寫不進就不寫(B10)"]
     else:
         lines.append(f"  2. watch = {WATCH_ROWS[0]}–{WATCH_ROWS[1]} 個 tuple (條件, 門檻, 現在值),每格 ≤{WATCH_CELL} 字;不是 markdown 表")
     _, day_cell = _dated_title(pack, "")
@@ -271,23 +273,45 @@ def _publish_checklist(pack):
     return lines
 
 
+def _kept_pack_ids(RB):
+    """Report ids with a pack kept for this turn (any turn outside one), newest first — for the
+    "no kept pack" refusal, so a mistyped id shows the right one."""
+    turn, found = RB.current_turn(), []
+    try:
+        names = [n for n in os.listdir(RB._packs_dir()) if n.endswith(".json")]
+    except OSError:
+        return []
+    for n in names:
+        try:
+            doc = _report.load_json(os.path.join(RB._packs_dir(), n), encoding="utf-8")
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict) and (not turn or doc.get("turn") == turn):
+            found.append((float(doc.get("built_at", 0) or 0), n[:-5]))
+    return [rid for _, rid in sorted(found, reverse=True)][:10]
+
+
 def load_pack(report_id):
     """The pack a template built for `report_id` in the last PACK_TTL_S (build keeps it under
-    state/report_packs/). Raises ValueError when there is none — build it again then."""
+    state/report_packs/). Raises ReportRefused (a ValueError) when there is none — build it again then."""
     from lib import report_bricks as RB
     path = os.path.join(RB._packs_dir(), f"{report_id}.json")
     try:
         with open(path, encoding="utf-8") as f:
             doc = json.load(f)
     except (OSError, ValueError):
-        raise ValueError(f"no kept pack for {report_id!r}: call the template (or build) once, then publish") from None
+        kept = _kept_pack_ids(RB)
+        raise _report.ReportRefused(
+            f"no kept pack for {report_id!r}: call the template (or build) once, then publish"
+            + (f" — packs kept this turn: {', '.join(kept)}" if kept else " — no pack is kept this turn")) from None
     import time as _time
     turn = RB.current_turn()
     if turn and doc.get("turn") != turn:
-        raise ValueError(f"the kept pack for {report_id!r} was built in an earlier turn: build it again "
-                         "(the market has moved since), then publish")
+        raise _report.ReportRefused(f"the kept pack for {report_id!r} was built in an earlier turn: build it again "
+                                    "(the market has moved since), then publish")
     if _time.time() - float(doc.get("built_at", 0)) > RB.PACK_TTL_S:
-        raise ValueError(f"the kept pack for {report_id!r} is older than {RB.PACK_TTL_S // 60} minutes: build it again")
+        raise _report.ReportRefused(f"the kept pack for {report_id!r} is older than {RB.PACK_TTL_S // 60} minutes: "
+                                    "build it again")
     return Pack.from_json(doc)
 
 
@@ -298,8 +322,8 @@ def headers_from_env():
     references/lib.md: lowercase keys, `api-key` / `secret-key` header names."""
     env = dict(os.environ)
     try:
-        from dotenv import dotenv_values
-        env.update({k: v for k, v in dotenv_values().items() if v is not None})
+        from lib.accounts import platform_env
+        env.update({k: v for k, v in platform_env().items() if v is not None})
     except ImportError:
         pass
     return {"api-key": env.get("blave_api_key", ""), "secret-key": env.get("blave_secret_key", "")}
@@ -693,7 +717,7 @@ def _tw_market_index(start, date, headers, used):
 
 
 def _tw_market_foot(foot, used):
-    """src line + the exchanges' attribution (a licence condition) when a free path served."""
+    """src line + the exchanges' attribution (the source named) when a free path served."""
     via = "本機直接取自交易所" if used else "經 Blave API"
     foot.append(("src", f"指數、成交值、三大法人、融資餘額:TWSE 日資料,{via}。三大法人為淨買賣超金額,融資餘額為張數。"
                  "前 20 日高 = 不含當日的前 20 個交易日最高價;20/60 日均為含當日的簡單平均。"))
@@ -853,6 +877,18 @@ def quickstart():
     ]
     lines += [f"  {name}{sig(fn, ('b',))} : {first(fn)}" for name, fn in report_bricks.BRICKS.items()]
     lines += [
+        "RESEARCH WRITE-UP (reports.md 7b; write_report warns on the first three)",
+        "  Every sentence of the body and the key points: <=2 numbers, baseline counted; spread, sample size and segments",
+        "  go in the next sentence, the caption or a table. Key points: one sentence, one number each.",
+        "  Body tables <=4 columns x 8 rows; a larger one goes whole to ## 附表, the body cites its conclusion.",
+        "  Argument section: heading a claim, <=14 CJK, no number; first sentence picks up the section before; a sentence",
+        "  before each chart leads in, one after says how to read it; it ends on its conclusion as a whole **bold** sentence.",
+        "  Order: lead, kpi_row, first chart, key points, ## 為什麼問這題 (<=150 chars), ## 怎麼量 (numbered steps, terms),",
+        "  argument sections in the order you measured, ## 試過但沒過, ## 推測 (optional), ## 總結, ## 附表, footnote.",
+        "  The headline number once in everyday terms (per year, per 100,000), computed by the script.",
+        "  An unverified guess only in ## 推測 (<=3: observed, guess, data to confirm); the footnote then says these are",
+        "  after-the-fact descriptions. Each script run adds a line to tmp/research/<name>.notes.md (what, one number,",
+        "  kept or dropped and why); 試過但沒過 lists only what is there. Never make up a history of attempts.",
         "A FIGURE NO BRICK SHOWS",
         "  Look once in references/lib.md (the fetchers and their signatures), not in lib source. What is not there comes",
         "  from the pages you read - the outlet's own article or the official page - cited, and the report says it is from the web.",
@@ -1107,8 +1143,8 @@ def _pending(label, frame, day, notes):
 
 
 def _closure(day, headers):
-    """(label, attribution or None) for a non-trading `day`. The attribution is the holiday
-    table's licence condition: whatever repeats the label must carry it verbatim."""
+    """(label, attribution or None) for a non-trading `day`. The attribution names the holiday
+    table's source: whatever repeats the label must carry it verbatim."""
     d = pd.Timestamp(day)
     if d.weekday() >= 5:
         return "週末", None
@@ -1116,6 +1152,9 @@ def _closure(day, headers):
     if table is None:
         return "休市", None
     rows = table[table["date"] == d]
+    if len(rows) and rows["type"].iloc[0] == "adhoc_closed":
+        # Blave's own verdict from the two exchanges' quotes, not TWSE's schedule
+        return "臨時停市", table.attrs.get("adhoc_source_zh") or table.attrs.get("adhoc_source")
     label = f"TWSE 休市表:{rows['name'].iloc[0]}" if len(rows) else "TWSE 休市表"
     return label, table.attrs.get("source_zh") or table.attrs.get("source")
 
@@ -1128,9 +1167,10 @@ def tw_close_brief(date=None, headers=None, lookback_days=45, extra=None, fresh=
 
     `pack.skip` is set (and `publish` writes nothing) when `date` is not a trading day per
     `lib.data.is_tw_trading_day`, or when the index has no close for `date` yet (not landed,
-    or an ad-hoc closure the holiday table does not list); the reason names the last
-    trading day. No sector breakdown: lib has no per-industry daily series, and building
-    one means a close fetch for every listed stock."""
+    or an ad-hoc closure the holiday table does not list yet); the reason names the last
+    trading day. 漲跌家數 and a per-industry breakdown are not blocks of this template; on the
+    desktop `lib.data.fetch_tw_breadth_public` / `fetch_tw_sector_breadth` answer them in chat
+    (上市 only, finished session)."""
     return build(_recipe("tw_close_brief", lookback_days=lookback_days), date, headers, extra, fresh)
 
 
@@ -1183,7 +1223,7 @@ def research_pack(symbol, topics=None, date=None, headers=None, lookback_days=90
                    question spans weeks; "24h" only for a question about today) and long/short ratio (coin)
     `days` is the relative-performance window (default 30): set it to the span the user asked
     about. It does not change how many candles a chart draws.
-      indicators   Blave 爆倉 / 巨鯨 / 多空力道 z-scores (coin)
+      indicators   Blave 自製指標 爆倉 / 巨鯨 / 多空力道 (coin)
       levels       recent highs / lows and moving averages as a table
       flows        外資買賣超, last 10 sessions (Taiwan stock)
     A section this machine has no data for is left out and named, as in any pack."""
@@ -1331,18 +1371,24 @@ def _check_read_form(body):
                      "整段散文不算:讀者是靠標題與條列找東西的 — references/reports.md §1b")
 
 
-# One sentence per BLAVE_DATA_ACCESS_WHY (shell/main.js dataAccessWhy): `unknown` covers a signed-in
-# account whose status could not be read this turn — likely already carded, so it is not told to
-# add one; the default (no reason given) is that neutral sentence too.
+# One sentence per BLAVE_DATA_ACCESS_WHY (shell/main.js dataAccessWhy); no_plan / plan_failed are
+# the plan-billing pair. `unknown` covers a signed-in account whose status could not be read this
+# turn — likely already carded, so it is not told to add one; the default (no reason given) is that
+# neutral sentence too.
 _MISSING_FOOT = {
     "zh": ("這份沒有 Blave 資料({names})。", {
-        "signed_out": "登入 Blave、綁卡送 14 天資料後可以補上。",
-        "no_card": "綁卡送 14 天資料後可以補上。",
-        "no_balance": "儲值後可以補上。"}, "這一輪讀不到資料狀態,下次有 Blave 資料時可以補上。"),
+        "signed_out": "登入 Blave、綁卡開始免費試用後可以補上。",
+        "no_card": "綁卡開始免費試用後可以補上。",
+        "no_balance": "儲值後可以補上。",
+        "no_plan": "目前的方案不含 Blave 資料，到設定 › 帳號與方案開通方案後可以補上。",
+        "plan_failed": "方案扣款沒成功，到設定 › 帳號與方案重新付款後可以補上。"},
+        "這一輪讀不到資料狀態,下次有 Blave 資料時可以補上。"),
     "en": ("No Blave data in this report ({names}). ", {
-        "signed_out": "Sign in to Blave and add a card for 14 days of data to fill it in.",
-        "no_card": "Adding a card starts 14 days of data that fills it in.",
-        "no_balance": "Topping up the balance fills it in."},
+        "signed_out": "Sign in to Blave and add a card to start the free trial. That fills it in.",
+        "no_card": "Adding a card starts the free trial, which fills it in.",
+        "no_balance": "Topping up the balance fills it in.",
+        "no_plan": "The current plan does not include Blave data; starting one under Settings › Account & plan fills it in.",
+        "plan_failed": "The plan payment did not go through; paying again under Settings › Account & plan fills it in."},
         "The data status could not be read this turn; the next run with Blave data fills it in."),
 }
 
@@ -1581,7 +1627,7 @@ def publish(pack, narrative=None, report_id=None, title=None, origin=None, lang=
     if origin not in (None, "chat", "scheduled"):
         problems.append("origin must be 'chat' or 'scheduled'")
     if problems:
-        raise ValueError(_refusal(pack, problems))
+        raise _report.ReportRefused(_refusal(pack, problems))
     counted = len(out) + 1 - len(image_blocks)   # 引用圖是用戶點名要的,不算進 R4 的 16 塊
     if counted > MAX_BLOCKS:
         print(f"NOTE for you, not for the reply: {counted} blocks, over {MAX_BLOCKS} (references/reports.md §1b R4). "
@@ -1754,8 +1800,8 @@ _NUM_RE = re.compile(r"(?<![\w.])([+\-−]?)(\d[\d,]*(?:\.\d+)?)\s*(%|億|兆|�
 _MD_RE = _report.MD_RE
 _first_sentence = _report.first_sentence
 # 研究 lead 的數字算法(references/reports.md 7b A2):窗口長度、段號、年份不算數字
-_NOT_A_NUMBER_AFTER_RE = re.compile(r"\s*(?:個)?(?:交易)?(?:日|天|週|周|月|年|段)")
-_YEAR_RE = re.compile(r"(?:19|20)\d\d")
+_NOT_A_NUMBER_AFTER_RE = _report.NOT_A_NUMBER_AFTER_RE
+_YEAR_RE = _report.YEAR_RE
 
 
 def _source_of(src):

@@ -6,16 +6,9 @@ written to state/president_connect.json, and the portfolio report carries it as
 `president_connect` — the one status the web reads. Nothing goes through the
 agent. Windows cloud boxes only in v1.
 
-Steps, in the order the page walks them:
-  credentials        the 自動下單 form (command_listener._cmd_credentials →
-                     divert_credentials here): account + trading password.
-                     The password goes to the vault, .env gets sentinels, the
-                     fixed certificate path and BOTH hosts (president_url and
-                     president_test_url), so switching environments never
-                     rewrites .env. A new account starts in the TEST
-                     environment ("live": false); a rebind of the same account
-                     keeps the one it was in; a president_url in the bind picks
-                     one explicitly (normalize_host).
+Steps, in the order the page walks them (certificate BEFORE the account: the
+certificate is the thing a user is most likely not to have — nobody types a
+password for nothing):
   president_setup    unitrade (pinned) into the worker's python; cryptography
                      into this one (the envelope and the pfx check run here).
   president_pfx_key  one-time RSA key; the ack carries the public half.
@@ -26,17 +19,20 @@ Steps, in the order the page walks them:
                      would cost a login try), then stored as
                      credentials/president.pfx (fixed name: the user's file
                      name carries the national id), its password into the
-                     vault; then one read-only login (the probe).
-  president_pfx_local {key_id, envelope}: the certificate the user applied for
-                     themselves over RDP (logged in as Administrator, in
-                     憑證e總管). The envelope carries only the password ("pfx"
-                     must be ""; a file in it is refused, not ignored). The
-                     newest file in LOCAL_CERT_DIR (Administrator's PSCCA) the
-                     password opens and that has not expired is COPIED to
-                     credentials/president.pfx — the original stays for next
-                     year's renewal — then the same vault write and probe as
-                     president_pfx. Only the platform copies from PSCCA; no
-                     code here runs, drives or logs in to 憑證e總管.
+                     vault. No login: every login is the user's press
+                     (president_probe / president_host). Works before the
+                     account is bound — the vault then holds only the
+                     certificate password until the bind adds the rest.
+  credentials        the 自動下單 page's account row (command_listener
+                     ._cmd_credentials → divert_credentials here): account +
+                     trading password. The password goes to the vault, .env
+                     gets sentinels, the fixed certificate path and BOTH hosts
+                     (president_url and president_test_url), so switching
+                     environments never rewrites .env. A new account starts in
+                     the TEST environment ("live": false); a rebind of the same
+                     account keeps the one it was in; a president_url in the
+                     bind picks one explicitly (normalize_host). The status
+                     says `creds_saved` afterwards.
   president_probe    `lib/president_worker.py --once`: the user's 「確認登入」 — one real
                      login, even after a failed one stopped logins (lib STOP).
                      Logs in to whichever environment is current.
@@ -47,7 +43,19 @@ Steps, in the order the page walks them:
                      their broker mailed (same password, same certificate) and
                      reported it; "營業員說開好了" is {"env": "live"}. Only the
                      two hosts in HOSTS are accepted. Switching to test removes
-                     the worker service and the account snapshot.
+                     the worker service and the account snapshot. {"env":
+                     "live"} with no accepted test order = the user skipped the
+                     test section (production access already open): the status
+                     says `test_skipped` and the page greys those rows out.
+  president_pfx_local {key_id, envelope}: RETIRED — the platform no longer sends
+                     it (憑證e總管 cannot run on the cloud box's Windows Server,
+                     so nothing can put a certificate under LOCAL_CERT_DIR any
+                     more; the only path is president_pfx from the user's own
+                     PC). Kept so an older web build still gets an answer:
+                     the envelope carries only the password, the newest file
+                     in LOCAL_CERT_DIR the password opens and that has not
+                     expired is COPIED to credentials/president.pfx; same
+                     vault write as president_pfx, no login.
   president_test_order  test environment only: one TMF near-month market IOC buy
                      through runtime/president_test_order.py (see there for why
                      IOC); its time and order number are what the user reads to
@@ -56,9 +64,8 @@ Steps, in the order the page walks them:
                      only after a probe passed on the PRODUCTION host.
 
 Any other way to get the certificate onto the machine is one more command that
-ends where president_pfx ends: the `cert` section with its own `source`, then
-the same probe and finish. Add its name to COMMANDS and _JOBS, and to the api
-allow-list.
+ends where president_pfx ends: the `cert` section with its own `source`. Add
+its name to COMMANDS and _JOBS, and to the api allow-list.
 
 Vault (<base>/credentials/president_vault.json, = lib/president_vault.VAULT)
 and president.pfx: SYSTEM + Administrators only. Unlike 群益's, both must be
@@ -110,17 +117,22 @@ PROBE_TIMEOUT_S = 150
 SETUP_TIMEOUT_S = 900
 FINISH_TIMEOUT_S = 240
 TEST_ORDER_TIMEOUT_S = 150  # login 30 + reply wait 15 + a close-out login and wait if it ever fills
+SWEEP_RETRY_S = 2  # after a failed step-end write: retried this often,
+SWEEP_FOR_S = 300  # for this long
 VAULT_PW_PREFIX = "vault:"
 CA_SENTINEL = "vault:ca"
 _ACCOUNT, _SECRET, _CA_PW = "president_account", "president_password", "president_ca_password"
 # lib/president_worker.py's LoginError classes → the page's states
 LOGIN_STATES = {"CERT_MISMATCH": "cert_mismatch", "CERT": "cert", "PASSWORD": "password",
                 "MAINTENANCE": "maintenance", "TIMEOUT": "timeout", "NON_TEST_SERVER": "unknown",
-                "UNKNOWN": "unknown"}
+                "UNKNOWN": "unknown", "BUSY": "timeout"}  # BUSY: another login held the machine's login lock
 
 _SECTIONS = ("setup", "cert", "probe", "test_order", "worker")
+# every step that logs in (or, for finish, starts what logs in): needs the bind AND the certificate
+_LOGIN_CMDS = ("president_probe", "president_host", "president_test_order", "president_finish")
 # desktop state, this process only (see "desktop app" below)
-_LOCAL = {"key": None, "secrets": None, "pending": None, "worker": None, "on_secrets": None}
+_LOCAL = {"key": None, "secrets": None, "pending": None, "worker": None, "on_secrets": None,
+          "on_ready": None}
 _busy = threading.Lock()
 _status_lock = threading.Lock()
 
@@ -151,15 +163,14 @@ def _refuse(code, text=""):
 # ── status (state/president_connect.json) ────────────────────────────────────
 
 def _blank():
-    return {"v": 1, "updated_at": None, "busy": None, "env": None,
-            **{s: {"status": "idle", "at": None} for s in _SECTIONS}}
+    return {"v": 1, "updated_at": None, "busy": None, "env": None, "creds_saved": False,
+            "test_skipped": False, **{s: {"status": "idle", "at": None} for s in _SECTIONS}}
 
 
 def read_status():
     """The report's `president_connect`; None = never started on this machine."""
     try:
-        with open(_paths()["status"], encoding="utf-8") as f:
-            st = json.load(f)
+        st = atomic_file.load_json(_paths()["status"], encoding="utf-8")
     except (OSError, ValueError):
         return None
     return st if isinstance(st, dict) else None
@@ -334,7 +345,10 @@ def _divert(env, account, password):
         # starts on the test host; the permission is the account's, so a
         # rebind of the same account stays where it was
         target = "live" if same and old.get("live") is True else "test"
-    carry = old.get(_CA_PW) if same and os.path.isfile(p["pfx"]) else None
+    # the certificate stays when it is this account's, or nobody's yet (uploaded
+    # before the first bind — the page asks for it first); another account's goes
+    keep_cert = (same or old.get("account_fp") is None) and os.path.isfile(p["pfx"])
+    carry = old.get(_CA_PW) if keep_cert and _CA_PW in old else None
     vault = {_SECRET: password, "live": target == "live", "account_fp": afp}
     if carry is not None:
         vault[_CA_PW] = carry
@@ -348,7 +362,12 @@ def _divert(env, account, password):
         _update("cert", create=False, reset=True, status="idle")
     for sec in ("probe", "worker") + (() if same else ("test_order",)):
         _update(sec, create=False, reset=True, status="idle")
-    _update(env=target)
+    if same and target == "live":
+        _update(env=target, creds_saved=True)
+    else:
+        # a skip recorded for another account is not this one's (the desktop's rule), and
+        # a skip means production: a rebind that names the test host ends it
+        _update(env=target, creds_saved=True, test_skipped=False)
     if target == "test" and old.get("live") is True:
         _leave_production()
     drop = (_SECRET, _CA_PW, "president_ca_path", "president_url", "president_test_url")
@@ -476,6 +495,19 @@ def _python():
     return py
 
 
+def _pip(py, spec, timeout):
+    """pip install that ignores the user's Python and pip setup: a PYTHONHOME / PYTHONPATH from a
+    GIS or old installer makes the interpreter load another Python's modules, and PIP_* or pip.ini
+    swaps the index (a different index is different code). capital_local's comtypes install is the
+    same rule."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("PYTHON", "PIP_"))}
+    # the app's own two come back (shell/enginesetup.pyChildEnv does the same): UTF-8 stdio on Windows, and
+    # the packaged build keeps __pycache__ out of the signed bundle
+    env.update({k: os.environ[k] for k in ("PYTHONUTF8", "PYTHONPYCACHEPREFIX") if k in os.environ})
+    return cc._run_quiet([py, "-m", "pip", "install", "--isolated", "--quiet", "--disable-pip-version-check", spec],
+                         timeout, "pip", env=env)
+
+
 def run_setup(push=None):
     _update("setup", status="running", error=None)
     if push:
@@ -483,7 +515,7 @@ def run_setup(push=None):
     failed = []
     try:
         py = _python()
-        r = cc._run_quiet([py, "-m", "pip", "install", "--quiet", UNITRADE_PIN], SETUP_TIMEOUT_S, "pip")
+        r = _pip(py, UNITRADE_PIN, SETUP_TIMEOUT_S)
         if r.returncode != 0 or cc._run_quiet([py, "-c", "import unitrade.unitrade"], 120,
                                               "import").returncode != 0:
             failed.append("unitrade")
@@ -493,8 +525,7 @@ def run_setup(push=None):
         import cryptography  # noqa: F401
     except ImportError:
         try:
-            ok = cc._run_quiet([sys.executable, "-m", "pip", "install", "--quiet", "cryptography"],
-                               600, "pip").returncode == 0
+            ok = _pip(sys.executable, "cryptography", 600).returncode == 0
         except RuntimeError:
             ok = False
         if not ok:
@@ -547,8 +578,7 @@ def run_probe(push=None):
     started = time.time() - 1
     rc = _worker_run("--once", PROBE_TIMEOUT_S, "probe")
     try:
-        with open(p["probe"], encoding="utf-8") as f:
-            obj = json.load(f)
+        obj = atomic_file.load_json(p["probe"], encoding="utf-8")
         if not isinstance(obj, dict) or (obj.get("read_at") or 0) < started:
             obj = None  # a file left by an earlier probe says nothing about this one
     except (OSError, ValueError):
@@ -615,9 +645,7 @@ def _import_cert(args, push, source, pick):
     try:
         pfx, password = cc.open_envelope(args["key_id"], args["envelope"], key_path=p["key"])
         pfx, meta = pick(pfx, password)
-        bound = _read_vault()
-        if not bound.get(_SECRET):
-            _refuse("NOT_BOUND", "save the account and trading password first")
+        bound = _read_vault()  # may be empty or hold only a certificate password: the bind comes after
         try:
             _write_private(p["pfx"], pfx)
         except Exception as e:
@@ -626,8 +654,6 @@ def _import_cert(args, push, source, pick):
         # bind) in between must not be rolled back by this step's older copy
         vault = _read_vault()
         try:
-            if not vault.get(_SECRET):
-                _refuse("NOT_BOUND", "save the account and trading password first")
             if vault.get("account_fp") != bound.get("account_fp"):
                 _refuse("REBOUND", "the account changed during the upload — upload the certificate again")
             _write_vault(dict(vault, **{_CA_PW: password}))
@@ -643,10 +669,11 @@ def _import_cert(args, push, source, pick):
     except Exception as e:
         _update("cert", status="failed", error=cc._code(e, "IMPORT_FAILED"))
         raise
+    # no login here: a passed probe with the previous certificate says nothing about this one
+    _update("probe", reset=True, status="idle")
     _update("cert", status="ok", error=None, source=source, not_after=meta["not_after"],
             issuer_checked=meta["issuer_checked"])
-    return {"cert": {"not_after": meta["not_after"], "issuer_checked": meta["issuer_checked"]},
-            "probe": run_probe(push)}
+    return {"cert": {"not_after": meta["not_after"], "issuer_checked": meta["issuer_checked"]}}
 
 
 def run_host(args, push=None):
@@ -659,9 +686,22 @@ def run_host(args, push=None):
         _refuse("NOT_BOUND", "save the account and trading password first")
     if (vault.get("live") is True) != (target == "live"):
         _write_vault(dict(vault, live=target == "live"))
-    _update(env=target)
+    st = read_status() or {}
     if target == "test":
+        _update(env=target)
         _leave_production()
+        if "env" in args and st.get("test_skipped"):
+            # back from a skip (the desktop's rule): {"env": "test"} is the switch only —
+            # the test-host row takes the login with the URL from the broker's mail, so no
+            # probe against the default test host here. A {"url"} IS that row's press.
+            _update(env=target, test_skipped=False)
+            _update("probe", reset=True, status="idle")
+            return {"env": target, "url": ENV_URLS[target]}
+        _update(test_skipped=False)
+        return {"env": target, "url": ENV_URLS[target], "probe": run_probe(push)}
+    # production before an accepted test order = the user skipped the test section
+    # (production access already open); the page greys those rows out, they stay doable
+    _update(env=target, test_skipped=(st.get("test_order") or {}).get("status") != "ok")
     return {"env": target, "url": ENV_URLS[target], "probe": run_probe(push)}
 
 
@@ -678,6 +718,8 @@ def test_order_state(obj, exit_code):
     out = {k: obj[k] for k in ("productid", "orderno", "statuscode") if isinstance(obj.get(k), str)}
     if isinstance(obj.get("sent_at"), (int, float)):
         out.update(at=_taipei_iso(obj["sent_at"]), at_ts=int(obj["sent_at"]))
+    if obj.get("result") == "ctpro_refused":
+        return dict(out, state="ctpro_refused")   # 統一 sends through CTPro here: no test order (runtime/president_test_order)
     if obj.get("result") in ("accepted", "rejected", "no_reply", "not_sent", "live_refused"):
         out["state"] = obj["result"]
         out["filled"] = obj.get("filled") is True
@@ -699,8 +741,7 @@ def run_test_order(push=None):
     started = time.time() - 1
     rc = _worker_run(None, TEST_ORDER_TIMEOUT_S, "test order", argv=[p["test_order_script"], WORKSPACE])
     try:
-        with open(p["test_order"], encoding="utf-8") as f:
-            obj = json.load(f)
+        obj = atomic_file.load_json(p["test_order"], encoding="utf-8")
         if not isinstance(obj, dict) or (obj.get("read_at") or 0) < started:
             obj = None
     except (OSError, ValueError):
@@ -734,21 +775,93 @@ def run_finish(push=None):
 
 # ── dispatch ─────────────────────────────────────────────────────────────────
 
-def _sweep_interrupted():
+def _sweep_interrupted(drop_pfx=True, retry=True):
     """A runtime publish restarts the bridge and kills a Deferred mid-step: the
-    status keeps `busy` and a section stuck at running/importing."""
+    status keeps `busy` and a section stuck at running/importing. An upload killed
+    between the pfx write and the vault write leaves a new certificate next to the
+    old (or no) password — a login would spend a broker try with it, so it goes.
+    Raises OSError when the status cannot be read or written; a file that is not JSON
+    holds no `busy` to clear (the next _update starts it over)."""
     if not _busy.acquire(blocking=False):
         return
     try:
-        st = read_status()
-        if not st or not st.get("busy"):
-            return
-        for sec in _SECTIONS:
-            if (st.get(sec) or {}).get("status") in ("running", "importing"):
-                _update(sec, status="failed", error="INTERRUPTED")
-        _update(busy=None)
+        _end_step(drop_pfx=drop_pfx, retry=retry, only_if_busy=True)
+    except ValueError:
+        pass
     finally:
         _busy.release()
+
+
+def _end_step(drop_pfx=False, retry=True, only_if_busy=False):
+    """A step's end (or its remains): `busy` off, a section it left at running/importing
+    failed INTERRUPTED — in one write. Caller holds _busy. No status file = nothing to
+    end; any other read or write failure raises (a silent return would leave `busy`).
+    drop_pfx: only for a step that was killed — a step that ran to its end cleaned up
+    after itself, and a cert stuck at importing there (its failure write failed too)
+    may sit next to the certificate still in use. retry=False: one replace attempt, so
+    the background sweep holds _busy for milliseconds, not the replace backoff."""
+    path = _paths()["status"]
+    with _status_lock:
+        try:
+            st = atomic_file.load_json(path, encoding="utf-8")
+        except FileNotFoundError:
+            return
+        if not isinstance(st, dict) or (only_if_busy and not st.get("busy")):
+            return
+        now = int(time.time())
+        stuck = [sec for sec in _SECTIONS
+                 if isinstance(st.get(sec), dict) and st[sec].get("status") in ("running", "importing")]
+        if not stuck and not st.get("busy"):
+            return
+        if drop_pfx and "cert" in stuck:
+            try:
+                os.remove(_paths()["pfx"])
+            except OSError:
+                pass
+        for sec in stuck:
+            st[sec].update(status="failed", error="INTERRUPTED", at=now)
+        st["busy"] = None
+        st["updated_at"] = now
+        with atomic_file.replacing(path, encoding="utf-8",
+                                   replace=None if retry else os.replace) as f:
+            json.dump(st, f)
+
+
+_SWEEPER = {"thread": None}
+_SWEEPER_LOCK = threading.Lock()
+
+
+def _release_step():
+    """Deferred cleanup. If even the retried status write fails, a `busy` left on disk
+    holds the page on 「確認中…」 and hides the retry that would reach _sweep_interrupted —
+    so the sweep is retried from here until it lands or a newer step owns the lock."""
+    try:
+        _end_step()
+    except (OSError, ValueError) as e:
+        print(f"[president_connect] status unusable at step end ({type(e).__name__}); retrying",
+              file=sys.stderr)
+        with _SWEEPER_LOCK:
+            t = _SWEEPER["thread"]
+            if t is None or not t.is_alive():
+                t = threading.Thread(target=_sweep_until_written, daemon=True, name="president-sweep")
+                _SWEEPER["thread"] = t
+                t.start()
+    finally:
+        _busy.release()
+
+
+def _sweep_until_written():
+    deadline = time.monotonic() + SWEEP_FOR_S
+    while time.monotonic() < deadline:
+        time.sleep(SWEEP_RETRY_S)
+        try:
+            _sweep_interrupted(drop_pfx=False, retry=False)
+        except OSError:
+            continue
+        st = read_status()  # None = unreadable right now (the same contention), not "cleared"
+        if _busy.locked() or (isinstance(st, dict) and not st.get("busy")):
+            return
+    print("[president_connect] gave up clearing busy in the status file", file=sys.stderr)
 
 
 _JOBS = {
@@ -769,9 +882,7 @@ def dispatch(cmd, args, deferred_cls, push=None, local=False):
     if not IS_WINDOWS:
         _refuse("NOT_WINDOWS", "統一期貨 needs a Windows host in this version")
     _sweep_interrupted()
-    if cmd == "president_pfx_key":
-        if not _read_vault().get(_SECRET):
-            _refuse("NOT_BOUND", "save the account and trading password first")
+    if cmd == "president_pfx_key":  # before the bind too: the certificate row comes first
         return cc.cmd_pfx_key(args, key_path=_paths()["key"])
     if cmd not in _JOBS:
         _refuse("BAD_ARGS", "unknown 統一 command")
@@ -788,7 +899,7 @@ def dispatch(cmd, args, deferred_cls, push=None, local=False):
             normalize_host(args["url"])  # refused here, before the lock and the status
     elif args:
         _refuse("BAD_ARGS", f"{cmd} takes no arguments")
-    if cmd in ("president_host", "president_test_order") and not _read_vault().get(_SECRET):
+    if cmd in _LOGIN_CMDS and not _read_vault().get(_SECRET):
         _refuse("NOT_BOUND", "save the account and trading password first")
     if cmd == "president_test_order":
         # the runtime's gate; the script re-checks the vault and the host, and
@@ -798,8 +909,7 @@ def dispatch(cmd, args, deferred_cls, push=None, local=False):
         probe = (read_status() or {}).get("probe") or {}
         if probe.get("state") != "ok" or probe.get("env") != "test":
             _refuse("PROBE_NOT_OK", "log in on the test host first")
-    if cmd in ("president_probe", "president_host", "president_test_order", "president_finish") and (
-            not os.path.isfile(_paths()["pfx"]) or _CA_PW not in _read_vault()):
+    if cmd in _LOGIN_CMDS and (not os.path.isfile(_paths()["pfx"]) or _CA_PW not in _read_vault()):
         # an unreadable certificate is a CERT block in the lib, and one without its
         # password in the vault logs in with "" — never log in without both. Key
         # presence, not truthiness: a pfx with no password stores "".
@@ -812,13 +922,7 @@ def dispatch(cmd, args, deferred_cls, push=None, local=False):
         _busy.release()
         raise
 
-    def cleanup():
-        try:
-            _update(busy=None)
-        finally:
-            _busy.release()
-
-    return deferred_cls(lambda: _JOBS[cmd](args, push), cleanup=cleanup)
+    return deferred_cls(lambda: _JOBS[cmd](args, push), cleanup=_release_step)
 
 
 # ── desktop app (BLAVE_AGENT_LOCAL=1, Windows) ───────────────────────────────
@@ -1059,6 +1163,8 @@ class _LocalWorker:
         self.proc = None
         self.wanted = False
         self.respawn_at = None
+        self.started_at = None  # where the app's 「連接中…」 grace starts (epoch s): the spawn; kept across a run of silent crashes
+        self.kick_from = None   # this spawn, until its first good snapshot kicked the account read
         self.lock = threading.Lock()
 
     def _pid_path(self):
@@ -1071,6 +1177,7 @@ class _LocalWorker:
         with self.lock:
             self.wanted, self.respawn_at = True, None
             if not self.running():
+                self.kick_from = None  # asked for (not tick's respawn): a fresh grace
                 self._spawn()
 
     def _spawn(self):
@@ -1089,6 +1196,10 @@ class _LocalWorker:
             self.proc = subprocess.Popen([sys.executable, _paths()["worker"]], cwd=WORKSPACE,
                                          env=cl._local_child_env(**_CHILD_FLAGS), stdout=logf, stderr=logf,
                                          **cl._child_kw(stdin=subprocess.PIPE))
+        now = time.time()
+        if self.kick_from is None:  # a respawn with no good snapshot since keeps the grace's start
+            self.started_at = now
+        self.kick_from = now
         try:  # the pipe stays open: closing it is how stop() asks first
             self.proc.stdin.write((line + "\n").encode("utf-8"))
             self.proc.stdin.flush()
@@ -1102,7 +1213,7 @@ class _LocalWorker:
 
     def stop(self, why=""):
         with self.lock:
-            self.wanted, self.respawn_at = False, None
+            self.wanted, self.respawn_at, self.kick_from = False, None, None
             p, self.proc = self.proc, None
         if p is not None and p.poll() is None:
             try:
@@ -1186,11 +1297,36 @@ def local_tick():
         w.wanted = False
         _update("worker", status="failed", error=f"LOGIN_FAILED:{_login_stop() or 'UNKNOWN'}", wanted=False)
     w.tick()
+    _kick_on_first_snapshot(w)
+
+
+def _kick_on_first_snapshot(w):
+    """A worker started outside _local_start (the app re-sending the credentials after a restart, a
+    respawn): its first good snapshot kicks the account read once, like _local_start does, instead
+    of waiting up to local_daemon.ACCOUNT_EVERY_S."""
+    since = getattr(w, "kick_from", None)
+    if not isinstance(since, (int, float)):
+        return
+    try:
+        s = atomic_file.load_json(os.path.join(WORKSPACE, "state", "president_account.json"), encoding="utf-8")
+    except (OSError, ValueError):
+        return
+    if not isinstance(s, dict) or s.get("ok") is not True:
+        return
+    read_at = s.get("read_at")
+    if isinstance(read_at, (int, float)) and read_at >= since:
+        w.kick_from = None
+        _ready()
 
 
 def local_info():
-    """The status file's `president_local` (the app reads whether it must re-send)."""
-    return {"secrets": _LOCAL["secrets"] is not None, "worker_running": _LOCAL["worker"].running()}
+    """The status file's `president_local` (the app reads whether it must re-send).
+    `worker_started_at`: the running worker's start (epoch s; a respawn after a silent crash keeps the
+    first one's), None when none runs."""
+    w = _LOCAL["worker"]
+    running = w.running()
+    return {"secrets": _LOCAL["secrets"] is not None, "worker_running": running,
+            "worker_started_at": getattr(w, "started_at", None) if running else None}
 
 
 def local_shutdown():
@@ -1267,10 +1403,11 @@ def _env_account():
         return None
 
 
-def _local_host(target, push):
+def _local_host(target, push, by_env=True):
     """president_host on the desktop: the same switch, kept in the bundle (the
     app saves the env it asked for; a daemon restart gets it back with the
-    secrets), the reconciler re-handed its line, then the probe there."""
+    secrets), the reconciler re-handed its line, then the probe there.
+    `by_env`: the press was {env: …} (False = {url: …}, the test-host row)."""
     s = _LOCAL["secrets"]
     if (s["live"] is True) != (target == "live"):
         _set_secrets(dict(s, live=target == "live"))
@@ -1278,17 +1415,31 @@ def _local_host(target, push):
     if target == "test":
         _update(env=target)
         _leave_production()
-        if st.get("test_skipped"):
-            # back from a skip: the switch only — the test-host row takes the login (its URL comes
-            # from the broker's mail), so no probe against the default test host here
+        if by_env and st.get("test_skipped"):
+            # back from a skip: {env: test} is the switch only — the test-host row takes the
+            # login (its URL comes from the broker's mail), so no probe against the default
+            # test host here. A {url} IS that row's press and logs in.
             _update(env=target, test_skipped=False)
             _update("probe", reset=True, status="idle")
             return {"env": target, "url": ENV_URLS[target]}
+        _update(test_skipped=False)
         return {"env": target, "url": ENV_URLS[target], "probe": run_probe(push)}
     # production before a test order = the user skipped the test section (production access already
     # open: a reinstall, a second computer); the pages grey those rows out, they stay doable
     _update(env=target, test_skipped=(st.get("test_order") or {}).get("status") != "ok")
     return {"env": target, "url": ENV_URLS[target], "probe": run_probe(push)}
+
+
+def _ready():
+    """= capital_local._ready: the modal reads this status file, the main screen reads
+    account.json, and the daemon's account read last ran when `start` was dispatched
+    (no snapshot yet). account_president only reads the snapshot file — no 統一 login."""
+    cb = _LOCAL["on_ready"]
+    if cb:
+        try:
+            cb()
+        except Exception as e:
+            print(f"[president_connect] account read kick failed ({type(e).__name__})", file=sys.stderr)
 
 
 def _local_start(push):
@@ -1305,17 +1456,18 @@ def _local_start(push):
     t0 = time.time()
     try:
         _LOCAL["worker"].start()
+        _LOCAL["worker"].kick_from = None  # the loop below kicks on the first good snapshot itself
         deadline = t0 + FINISH_TIMEOUT_S
         while time.time() < deadline:
             try:
                 if os.path.getmtime(out) >= t0:
-                    with open(out, encoding="utf-8") as f:
-                        if (json.load(f) or {}).get("ok") is True:
-                            # ok_at outlives every later failure (_update merges; only a new
-                            # certificate resets the section): the pages tell "never finished
-                            # onboarding" from "onboarded, then the login failed" by it
-                            _update("worker", status="ok", error=None, wanted=True, ok_at=int(time.time()))
-                            return {"worker": "ok"}
+                    if (atomic_file.load_json(out, encoding="utf-8") or {}).get("ok") is True:
+                        # ok_at outlives every later failure (_update merges; only a new
+                        # certificate resets the section): the pages tell "never finished
+                        # onboarding" from "onboarded, then the login failed" by it
+                        _update("worker", status="ok", error=None, wanted=True, ok_at=int(time.time()))
+                        _ready()
+                        return {"worker": "ok"}
             except (OSError, ValueError, AttributeError):
                 pass
             p = _LOCAL["worker"].proc
@@ -1327,6 +1479,27 @@ def _local_start(push):
         _LOCAL["worker"].stop("start failed")
         _update("worker", status="failed", error=cc._code(e, "WORKER_FAILED"), wanted=False)
         raise
+
+
+# the steps that make this daemon log in to 統一 with the credentials it holds: host switches the
+# environment and then probes there (_local_host → run_probe). Not cert (it stops the worker, no login),
+# not secrets (its worker restart runs on the pair just handed over), not setup / stop.
+_LOGIN_OPS = ("probe", "test_order", "start", "host")
+
+
+def _held_matches(blob):
+    """The app seals the account and trading password it last saved; a login step runs only when this
+    daemon holds the same pair. The app cannot know that by itself: a certificate step it saw as SENT
+    may still fail here (the old account stays), and a changed trading password whose rebind failed
+    leaves the old one — a login with either costs one of 統一's three tries on the wrong pair."""
+    s = _LOCAL["secrets"]
+    if s is None:
+        _refuse("NO_SECRETS", "the app has not handed over the 統一 credentials")
+    want = _bundle(open_sealed(blob))
+    same = (hmac.compare_digest(want["account"].encode(), s["account"].encode())
+            and hmac.compare_digest(want["password"].encode(), s["password"].encode()))
+    if not same:
+        _refuse("SECRETS_STALE", "this computer still holds other 統一 credentials — choose the certificate again")
 
 
 def _local_jobs(op, args):
@@ -1350,7 +1523,7 @@ def _local_jobs(op, args):
             _refuse("CERT_MISSING", "choose the certificate first")
         if op == "host":
             target = args["env"] if "env" in args else normalize_host(args["url"])
-            return lambda push: _local_host(target, push)
+            return lambda push: _local_host(target, push, "env" in args)
         if current_env() != "test":
             _refuse("LIVE_ENV", "test orders run only on the test host")
         probe = (read_status() or {}).get("probe") or {}
@@ -1370,11 +1543,11 @@ def local_dispatch(args, deferred_cls, push=None):
         _refuse("NOT_LOCAL", "president_local runs on the desktop app only")
     op = args.get("op") if isinstance(args, dict) else None
     allowed = {"op", "sealed"} if op in ("cert", "secrets") else \
-        {"op", "env", "url"} if op == "host" else {"op"}
-    if op not in LOCAL_OPS or set(args) - allowed:
+        {"op", "env", "url", "expect"} if op == "host" else {"op", "expect"} if op in _LOGIN_OPS else {"op"}
+    if op not in LOCAL_OPS or set(args) - allowed or (op in _LOGIN_OPS and "expect" not in args):
         _refuse("BAD_ARGS", "unknown president_local shape")
-    if op == "host" and not (len(args) == 2 and (args.get("env") in ("test", "live")
-                                                 or isinstance(args.get("url"), str))):
+    if op == "host" and not (("env" in args) != ("url" in args) and (args.get("env") in ("test", "live")
+                                                                     or isinstance(args.get("url"), str))):
         _refuse("BAD_ARGS", "host takes {env: test|live} or {url}")
     if not IS_WINDOWS:
         _refuse("NOT_WINDOWS", "統一期貨 needs Windows")
@@ -1394,6 +1567,8 @@ def local_dispatch(args, deferred_cls, push=None):
             except Exception as e:
                 _update("worker", status="failed", error=cc._code(e, "WORKER_FAILED"))
         return {"secrets": "ok"}
+    if op in _LOGIN_OPS:
+        _held_matches(args["expect"])
     _sweep_interrupted()
     job = _local_jobs(op, args)
     if not _busy.acquire(blocking=False):
@@ -1404,10 +1579,4 @@ def local_dispatch(args, deferred_cls, push=None):
         _busy.release()
         raise
 
-    def cleanup():
-        try:
-            _update(busy=None)
-        finally:
-            _busy.release()
-
-    return deferred_cls(lambda: job(push), cleanup=cleanup)
+    return deferred_cls(lambda: job(push), cleanup=_release_step)

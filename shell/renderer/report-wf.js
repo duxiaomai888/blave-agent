@@ -7,7 +7,7 @@
  * 借 report-robust.js 的 _rob(同一套,不另抄)。這頁刻意沒有「採用」鈕、不出現任何 p 值(Wei 09-10 #10)。
  *
  * 這支**不依賴桌面版的全域**,環境全在 opts:`t` = i18n;`onRun(name, lookback, step, rerun, opener, begin)` = 送出(確認框按下時先叫 begin())
- * (回 Promise<turn|false>);`busy` / `turn` = 回合狀態(「已送出」只認送出那一輪);`scope` = 本機 / 雲端;
+ * (回 Promise<{sid, seq}|false>);`live(紀錄)` = 送出的那一輪還在不在跑(「已送出」只認那一輪);`scope` = 本機 / 雲端;
  * `gate` = 主機的 lib 帶不帶 walk_forward(true / false / null,false 才擋);`onUpdate(btn)` = 落後時那顆鈕;
  * `buildMeta(stats)` = 回測那一行 meta;`resync()` = 沒送出去時照現在的回合狀態重畫;`refocus()` = 重畫拿掉焦點時交給分頁鈕;
  * 雲端才用的:`refetch(name)` = 背景重抓雲端那一支(回 false = 人已經不在那一支)。回合結束另由呼叫端叫 `wfTurnEnded(turn, failed, { refetch })`;
@@ -105,7 +105,7 @@
     if (!excluded && runs) excluded = runs.filter((r) => r.trS !== null && r.trS <= 0).map((r) => r.k);
 
     const current = wfPairVals(raw.current);
-    // 過時 = 程式碼裡的兩個常數任一 ≠ wf.current(重用參數掃描那套讀法);讀不到常數 / 檔案沒有 current → 一律判為否
+    // 過時 = 程式碼裡的兩個常數任一 ≠ wf.current(重用參數掃描那套讀法);讀不到常數 / 檔案沒有 current → 這條判為否
     let stale = false, codeCur = null;
     // 單參數策略:第二軸只有一格、名字 "_"(references/lib.md › Single-constant)。過時判定只看第一個常數,第二軸整個不畫
     const single = !!(cols && cols.length === 1 && colParam === "_");
@@ -117,6 +117,7 @@
       }
     }
 
+    if (raw.code_stale === true) stale = true;   // 不是現在這份碼跑的(主行程比 code_hash)
     const nRuns = wfPosInt(raw.n_runs, WF_MAX_RUNS) || (runs ? runs.length : null);
     const tail = Number.isInteger(raw.tail_days) && raw.tail_days >= 0 && raw.tail_days <= WF_MAX_DAYS ? raw.tail_days : null;
     return {
@@ -205,7 +206,8 @@
     tipEl.setAttribute("role", "tooltip");
     tipEl.setAttribute("aria-hidden", "true");
     document.body.appendChild(tipEl);
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape") hideTip(); });
+    // 泡泡是最上層:window capture 比任何框與選單的 Esc 都先跑,收掉看得見的那顆就不往下傳(一下只收一層)
+    window.addEventListener("keydown", (e) => { if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229 && hideTip()) { e.preventDefault(); e.stopPropagation(); } }, true);
     const gone = () => { if (tipAnchor && !tipAnchor.getClientRects().length) hideTip(); };
     document.addEventListener("pointermove", gone);
     document.addEventListener("keyup", gone);
@@ -223,11 +225,13 @@
     tip.setAttribute("aria-hidden", "false");
   }
   function hideTip() {
-    if (!tipEl) return;
+    if (!tipEl) return false;
+    const shown = tipEl.classList.contains("is-on");
     tipAnchor = null;
     tipEl.classList.remove("is-on");
     tipEl.setAttribute("aria-hidden", "true");
     document.querySelectorAll(".wf-grid td.is-hover").forEach((td) => td.classList.remove("is-hover"));
+    return shown;
   }
   // 有說明的標籤:觸發點 = app.css 的 .mp-tip(點線底線),泡泡走上面的單例
   function tipLabel(text, tip) {
@@ -380,8 +384,8 @@
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
-    ctx.font = "10px 'Roboto Mono', ui-monospace, monospace";
-    const cLine = token("--color-data-1"), cGrid = token("--border-hairline"), cText = token("--ink-3"), cMark = token("--color-greyDark");
+    ctx.font = "11px " + token("--font-mono");   // canvas 不吃 CSS 變數,字族從 tokens.css 讀;11px = canon 最小字階
+    const cLine = token("--color-data-1"), cGrid = token("--border-hairline"), cText = token("--ink-3"), cMark = token("--border-frame");
 
     const cum = w.oos.cum, n = cum.length;
     let lo = Math.min.apply(null, cum), hi = Math.max.apply(null, cum);
@@ -449,14 +453,17 @@
     const R = rob(), pv = R.pv, sep = t("wf.listSep");
     const wrap = el("div", "wf-block");
     wrap.appendChild(el("div", "bt-label", t("wf.driftLabel")));
-    const frame = el("div", "rob-frame"), tbl = el("table", "wf-grid");
+    const frame = el("div", "rob-frame"), tbl = el("table", "wf-grid" + (w.single ? " is-single" : ""));   // 單參數同參數熱圖 .is-single 的 328,切分頁寬度不跳
     tbl.setAttribute("aria-label", w.single ? tplText(t("wf.driftAria1"), { rp: w.rowParam }) : tplText(t("wf.driftAria"), { rp: w.rowParam, cp: w.colParam }));
     // 每欄 32px:格內只有一位數,可讀下限比熱圖低。fixed layout 先扣掉 border-spacing 再分欄,欄數 +2 個間隙一起算
     tbl.style.minWidth = 84 + w.cols.length * 32 + (w.cols.length + 2) * 4 + "px";
+    // 軸名同參數掃描熱圖(QA 0159 R3-2):橫軸名在網格上方跨所有欄、直軸名直排在左側,放不下才截尾、全名在 title
     const thead = el("thead"), hr = el("tr"), corner = el("th", "corner");
-    corner.scope = "col";
-    corner.appendChild(el("span", "r mono", w.rowParam + " ↓"));
-    if (!w.single) corner.appendChild(el("span", "mono", w.colParam + " →"));
+    if (!w.single) {
+      const ar = el("tr", "rob-ax-row"), ac = el("th", "rob-ax-c"), cs = el("span", "mono", w.colParam + " →");
+      ar.appendChild(el("th", "corner")); ac.colSpan = w.cols.length; ac.scope = "colgroup"; cs.title = w.colParam; ac.appendChild(cs);
+      ar.appendChild(ac); thead.appendChild(ar);
+    }
     hr.appendChild(corner);
     w.cols.forEach((c) => { const th = el("th", null, w.single ? "" : pv(c, w.cd)); th.scope = "col"; hr.appendChild(th); });
     thead.appendChild(hr);
@@ -492,7 +499,12 @@
     });
     tbl.appendChild(tbody);
     frame.appendChild(tbl);
-    wrap.appendChild(frame);
+    const body = el("div", "rob-heat-body"), axR = el("div", "rob-ax-r mono", w.rowParam + " →");   // 直排時「→」轉成朝下
+    axR.title = w.rowParam; axR.setAttribute("aria-hidden", "true");   // 讀屏從表與每格的 aria-label 拿參數名
+    if (!w.single && R.heatCap) body.style.maxWidth = R.heatCap(w.cols.length) + "px";   // 二維同參數掃描熱圖:一格最寬 120
+    const BR = window.BlaveReport || {};
+    body.append(axR, BR.scrollFade ? BR.scrollFade(frame, t("rp.tab.wf")) : frame);
+    wrap.appendChild(body);
 
     // 事實行:漂移幅度用數字講一次(不進判斷句)
     const picked = w.runs.filter((f) => !!f.params);
@@ -612,12 +624,14 @@
    * 留著的期間每 WF_CLOUD_REFETCH_MS 叫一次 opts.refetch(送出那一支的名字)(背景重抓雲端那一份,抓到不同才換) */
   const WF_CLOUD_HOLD_MS = 5 * 60 * 1000, WF_CLOUD_REFETCH_MS = 30 * 1000;
   const nowOf = (opts) => (typeof opts.now === "function" ? opts.now() : Date.now());
+  // 認送出的那一輪(呼叫端用 sid + 輪次判):別條開跑不算,同一條接著聊的下一輪也不算
+  const turnLive = (s, opts) => typeof opts.live === "function" && opts.live(s);
   // 純函式(tests/check_shell_wf.js 直接跑):這一份現在是不是「已送出」。會在 s 上記 done(到上限時)
   // done = 已經因為失敗或上限退回過:之後時間怎麼算,都不再變回已送出
   function sentNow(s, sig, opts, now) {
     if (!s || s.done || s.sig !== sig) return false;
-    if (s.pending) return !!opts.busy;
-    if (opts.busy && s.turn === opts.turn) return true;   // 送出的那一回合還在跑
+    if (s.pending) return true;
+    if (turnLive(s, opts)) return true;   // 送出的那一回合還在跑
     if (opts.scope !== "cloud") return false;              // 本機:回合結束就回來(wf.json 已經落地)
     if (s.endAt == null) s.endAt = now;                    // 兜底:呼叫端沒報回合結束(wfTurnEnded)時,第一次看到它結束就算
     if (now - s.endAt < WF_CLOUD_HOLD_MS) return true;
@@ -627,7 +641,7 @@
   }
   // 還在「等雲端結果」的那一段:剩幾毫秒到上限;不在那一段 → null
   function holdLeft(s, opts, now) {
-    if (!s || s.done || s.pending || s.endAt == null || opts.scope !== "cloud" || (opts.busy && s.turn === opts.turn)) return null;
+    if (!s || s.done || s.pending || s.endAt == null || opts.scope !== "cloud" || turnLive(s, opts)) return null;
     const left = WF_CLOUD_HOLD_MS - (now - s.endAt);
     return left > 0 ? left : null;
   }
@@ -641,7 +655,7 @@
     const s = sent.get(sentKey(opts, data.name));
     // 送出的那一回合還在跑:不抓。wf.json 在回合結束才寫,這時抓不到新結果;agent 若在回合裡先重跑回測,抓回來的明確回測會讓簽章對不上、
     // 「已送出」提早退掉而把舊結果當這次的(0.1.11 code 稽核 P2-1)。回合結束有 wfTurnEnded / rpCloudSelect 那一次抓
-    if (!s || s.pending || (opts.busy && s.turn === opts.turn)) return false;
+    if (!s || s.pending || turnLive(s, opts)) return false;
     return s.sig === sentSig(data) && (!s.done || !!s.timedOut);
   }
   // 等雲端結果那一段的兩個計時:到上限叫 resync(畫回舊結果)、期間定時 refetch。換了一筆紀錄 / 不在那一段就收掉
@@ -674,11 +688,12 @@
 
   /* 旋鈕組(空狀態與頂端重跑列共用):預填 / 即時估算 / 輪數 < 3 或 > 1000 擋下 / 已送出兩個 input 一起 disabled。
    * 重跑列(rerun):box 就是 .wf-bar,不帶時間軸;空狀態:box 是 display:contents 的 .wf-kbox,旋鈕與估算之間夾迷你時間軸。
-   * 回合進行中(別的回合)鈕停用 + 一行說明(同參數掃描空狀態);就地換,不重建——打到一半的窗長不會被洗掉 */
+   * 回合中不鎖(別條在跑照送,另開分頁) */
   function buildKnobs(container, data, stats, w, opts, rerun) {
     const t = opts.t, total = wfTotalDays(stats, w), snt = isSent(data, opts), rec = sent.get(sentKey(opts, data.name));
     const init = snt ? rec : w ? { lookback: w.lookback, step: w.step } : wfPreset(total);
-    const box = el("div", rerun ? "wf-bar" : "wf-kbox"), knobs = el("div", "wf-knobs");
+    // 重跑列是兩欄:左欄旋鈕組＋共 N 輪自己換行,鈕固定在右上。空狀態的 .wf-kbox 是 display:contents,不包
+    const box = el("div", rerun ? "wf-bar" : "wf-kbox"), knobs = el("div", "wf-knobs"), lhs = rerun ? el("div", "wf-lhs") : box;
     // label 前的色塊當圖例:灰 = 訓練窗、橘 = 測試窗(同時間軸與樣本外曲線)
     function knob(label, glyph, val) {
       const k = el("label", "wf-knob"), pre = el("span", "pre"), g = el("span", "wf-glyph " + glyph);
@@ -691,19 +706,19 @@
       return inp;
     }
     const iLb = knob(t("wf.knobLookback"), "s0", init.lookback), iSt = knob(t("wf.knobStep"), "s1", init.step);
-    box.appendChild(knobs);
+    lhs.appendChild(knobs);
+    if (rerun) box.appendChild(lhs);
     const tl = rerun ? null : el("div", "wf-tl");
     if (tl) { tl.setAttribute("role", "img"); box.appendChild(tl); }
     const est = el("p", "wf-est");
-    box.appendChild(est);
+    lhs.appendChild(est);
     const behind = opts.gate === false;
-    const btn = el("button", "btn-fill wf-go", rerun ? t("wf.btnRerun") : t("wf.btnRun"));
+    const btn = el("button", rob().valBtn({ behind, sent: snt, empty: !rerun, stale: !!(w && w.stale) }).cls + " wf-go", rerun ? t("wf.btnRerun") : t("wf.btnRun"));
     btn.type = "button";
-    let busyCap = null, busyNow = false, inited = false;
     if (behind) {
-      // 只剩重跑區會走到這裡(空狀態的落後態不建旋鈕):一行說明 + 鈕換成去更新
+      // 只剩重跑區會走到這裡(空狀態的落後態不建旋鈕):一行說明 + 鈕換成立即更新
       box.appendChild(el("p", "wf-est is-bad", t("wf.behind")));
-      btn.textContent = t("minv.btn");
+      btn.textContent = t("rp.btnUpdate");
     } else if (snt) {
       btn.disabled = true;
       busyLabel(btn, t("wf.btnSent"));
@@ -722,10 +737,13 @@
     }
     setWait(holdLeft(rec, opts, nowOf(opts)) !== null);
     const read = () => ({ lookback: parseInt(iLb.value, 10) || 0, step: parseInt(iSt.value, 10) || 0 });
-    // 拿著焦點的鈕要停用(別的回合開了、送不出去):先把焦點交給分頁鈕,不讓它掉到 <body>(設計複稽核 R2)
-    const setDis = (v) => { if (v && !btn.disabled && document.activeElement === btn && typeof opts.refocus === "function") opts.refocus(); btn.disabled = v; };
+    // 拿著焦點的鈕要停用:先把焦點交給分頁鈕,不讓它掉到 <body>(設計複稽核 R2)
+    const setDis = (v) => {
+      if (v && !btn.disabled && document.activeElement === btn && typeof opts.refocus === "function") opts.refocus();
+      btn.disabled = v;
+    };
     function recalc() {
-      const locked = behind ? false : snt || busyNow;   // 輪數估算不得解鎖這兩態的鈕
+      const locked = behind ? false : snt;   // 輪數估算不得解鎖已送出的鈕
       const v = read();
       // 回測的起訖日讀不出來就估不了輪數:估算行留白、鈕照樣可按(擋下的判準是「算得出來而且不夠」)
       if (!total) {
@@ -747,16 +765,7 @@
       est.appendChild(fillTpl(t("wf.estRuns"), { n }));
       if (!behind) setDis(locked);
     }
-    function setBusy(busy) {
-      const next = !!busy && !snt && !behind;
-      if (inited && next === busyNow) return;   // 雲端輪詢每 15 秒叫一次:狀態沒變就不重算(時間軸五列不必重建)
-      inited = true;
-      busyNow = next;
-      if (busyNow && !busyCap) { busyCap = el("p", "wf-cap", t("rob.busy")); box.appendChild(busyCap); }
-      else if (!busyNow && busyCap) { busyCap.remove(); busyCap = null; }
-      recalc();
-    }
-    // 鈕放在組裡最後、忙碌說明再接在鈕後面(兩種模式同一個順序;空狀態的 box 是 display:contents,鈕照樣是 .wf-empty 的直向項目)
+    // 鈕放在組裡最後(兩種模式同一個順序;空狀態的 box 是 display:contents,鈕照樣是 .wf-empty 的直向項目)
     box.appendChild(btn);
     iLb.addEventListener("input", recalc);
     iSt.addEventListener("input", recalc);
@@ -769,31 +778,31 @@
       const sig = sentSig(data), key = sentKey(opts, data.name);
       // begin:呼叫端在確認框按下、送出之前叫——送出那一刻回合一開(running)就認得是自己送的
       const begin = () => sent.set(key, { sig, turn: null, pending: true, lookback: v.lookback, step: v.step });
-      Promise.resolve(opts.onRun(data.name, v.lookback, v.step, rerun, btn, begin)).catch(() => false).then((turn) => {
-        if (!turn && turn !== 0) {
-          // 沒送出去(別的回合剛好開了等):收掉 pending,照現在的回合狀態重畫(忙碌就是停用 + 那一行說明)
+      Promise.resolve(opts.onRun(data.name, v.lookback, v.step, rerun, btn, begin)).catch(() => false).then((at) => {
+        if (!at) {
+          // 沒送出去:收掉 pending,重畫回原本的鈕
           const cur = sent.get(key);
           if (cur && cur.pending) { sent.delete(key); if (typeof opts.resync === "function") opts.resync(); }
-          // 確認框收起時把焦點還給 opener,那時它可能已經被停用(別的回合先開了)→ 焦點落在 body:交給分頁鈕(R2)
+          // 確認框收起時把焦點還給 opener,那時它可能已經被停用 → 焦點落在 body:交給分頁鈕(R2)
           if (document.activeElement === document.body && typeof opts.refocus === "function") opts.refocus();
           return;
         }
-        sent.set(key, { sig, turn, name: data.name, lookback: v.lookback, step: v.step });
+        sent.set(key, { sig, sid: at.sid, turn: at.seq, name: data.name, lookback: v.lookback, step: v.step });
         // 送出成功 = 那一回合已開:整片重畫成「已送出」(舊結果拿掉、環在鈕裡)
         const st = shown.get(container);
-        if (st && st.data === data) renderWf(container, data, { ...opts, busy: true, turn });
+        if (st && st.data === data) renderWf(container, data, opts);
       });
     });
-    setBusy(opts.busy);
-    return { box, btn, setBusy, setWait };
+    recalc();
+    return { box, btn, setWait };
   }
 
-  // 空狀態:落後的機器 = 一句話 + 去更新,旋鈕與估算對它全是死的 UI;能跑的機器 = 兩個旋鈕 + 迷你時間軸 + 共 N 輪 + 開始驗證
+  // 空狀態:落後的機器 = 一句話 + 立即更新,旋鈕與估算對它全是死的 UI;能跑的機器 = 兩個旋鈕 + 迷你時間軸 + 共 N 輪 + 開始驗證
   function buildEmpty(container, data, stats, opts) {
     const box = el("div", "wf-empty");
     if (opts.gate === false) {
       box.appendChild(el("p", "lead", opts.t("wf.behind")));
-      const go = el("button", "btn-fill wf-go", opts.t("minv.btn"));
+      const go = el("button", rob().valBtn({ behind: true }).cls + " wf-go", opts.t("rp.btnUpdate"));
       go.type = "button";
       go.addEventListener("click", () => { if (typeof opts.onUpdate === "function") opts.onUpdate(go); });
       box.appendChild(go);
@@ -807,6 +816,9 @@
   // ---------------------------------------------------------------- 入口
 
   const observers = new WeakMap();
+  // 換主題:canvas 不吃 CSS 變數,每個 container 最近一次的 redraw 再跑一次(同 report-backtest.js)
+  const redraws = new Map();
+  if (window.addEventListener) window.addEventListener("blave:theme", () => { redraws.forEach((fn, c) => { if (c.isConnected) fn(); else redraws.delete(c); }); });
   /* 整片重畫會把焦點所在的節點拿掉(送出後鈕變「已送出」、回合結束舊結果回來):原本焦點在分頁裡的,交給呼叫端放到樣本外驗證那顆分頁鈕,
      不讓它掉到 <body>(設計稽核 S2) */
   function renderWf(container, data, opts) {
@@ -821,6 +833,7 @@
     hideTip();
     const prev = observers.get(container);
     if (prev) { prev.disconnect(); observers.delete(container); }
+    redraws.delete(container);
     container.textContent = "";
     const stats = data.stats && typeof data.stats === "object" ? data.stats : null;
     const st = { data, sent: isSent(data, opts), gate: opts.gate, knobs: null };
@@ -837,7 +850,9 @@
     }
     const root = el("div", "bt wf");
     let meta = null;
-    try { meta = typeof opts.buildMeta === "function" ? opts.buildMeta(stats) : null; } catch (e) { console.warn("[wf]", e); }
+    // 期間寫這次驗證實際跑的(wf.json 每輪的日期),不是現在回測的:更新績效把回測往後推,這份結果沒有跟著動
+    const own = w.runs ? { start: w.runs[0].tr0, end: w.runs[w.runs.length - 1].te1 } : null;
+    try { meta = typeof opts.buildMeta === "function" ? opts.buildMeta(Object.assign({}, stats, own)) : null; } catch (e) { console.warn("[wf]", e); }
     if (meta) root.appendChild(meta);
     // meta 只留資料:這次用的窗長與輪數由下一行的旋鈕(預填這次的值)兼任
     const k = buildKnobs(container, data, stats, w, opts, true);
@@ -860,6 +875,7 @@
         ro.observe(container);
         observers.set(container, ro);
       }
+      redraws.set(container, redraw);
       redraw();
     }
   }
@@ -872,7 +888,6 @@
     if (isSent(st.data, opts) !== st.sent || (opts.gate === false) !== (st.gate === false)) { renderWf(container, st.data, opts); return; }
     holdArm(container, st, opts);   // 回合剛結束、雲端結果還沒到:畫面不動(舊結果不閃回來),只把上限與重抓的計時掛上
     if (st.sent && st.knobs && st.knobs.setWait) st.knobs.setWait(holdLeft(sent.get(sentKey(opts, st.data.name)), opts, nowOf(opts)) !== null);   // 鈕上的字就地換成「結果傳回中」(A1)
-    if (st.knobs && st.knobs.btn.isConnected) st.knobs.setBusy(opts.busy);
   }
 
   window.BlaveReport = window.BlaveReport || {};

@@ -9,18 +9,47 @@ LocalSystem and therefore cannot touch COM itself) only reads that file.
 
 Cadence: 60s. GetFutureRights is rate-limited (error 1019 when called too
 often); 60s measured safe 2026-08-13.
+
+The same login also feeds the live tick: a second thread owns SKQuoteLib
+(lib/capital_quote) and writes state/capital_bars_TXF_1m.json. It has its own
+COM apartment and message pump (measured 2026-11-06 on win-test-6: quote events
+arrive there while this thread's account reads go on unchanged), never logs in
+and never takes this worker down. Not started by --once.
 """
-import json
 import os
-import re
 import sys
+
+# Before any other import, in the process itself (not when a test imports this file): the workspace folders come
+# off sys.path and only lib/ is reachable from the workspace, through lib/secret_imports.py (audit 2026-11-19 M1).
+# os is loaded at interpreter startup and runpy is imported only once the workspace is off sys.path.
+# Same block in lib/president_worker.py, lib/capital_worker.py, lib/sinopac_worker.py, lib/touchance_quote.py,
+# manager/reconciler.py, manager/flatten.py.
+if __name__ == "__main__" and not __package__:
+    _WS = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    _OWN = {os.path.normcase(os.path.realpath(d)) for d in (_WS, os.path.join(_WS, "lib"), os.path.join(_WS, "manager"))}
+    sys.path[:] = [p for p in sys.path if os.path.normcase(os.path.realpath(p or os.curdir)) not in _OWN]
+    import runpy
+    _imports = runpy.run_path(os.path.join(_WS, "lib", "secret_imports.py"))
+    _imports["install"](_WS, _imports["SCRIPT_SIBLINGS"])
+
+import json
+import re
+import threading
 import time
 from pathlib import Path
 
+if __package__ == "lib":  # never a same-named file elsewhere on sys.path
+    from lib import capital_quote, capital_vault
+else:  # run as a script (NSSM / --once): lib/ is sys.path[0]
+    import capital_quote
+    import capital_vault
 try:
-    import capital_vault  # run as a script (NSSM / --once): lib/ is sys.path[0]
-except ImportError:
-    from lib import capital_vault
+    if __package__ == "lib":  # never a same-named file elsewhere on sys.path
+        from lib.winreplace import atomic_replace
+    else:  # run as a script: lib/ is sys.path[0]
+        from winreplace import atomic_replace
+except ImportError:  # half-updated workspace (lib/winreplace.py not landed): plain replace
+    atomic_replace = os.replace
 
 WORKSPACE = os.environ.get("BLAVE_AGENT_WORKSPACE", r"C:\blave-agent\workspace")
 OUT_PATH = os.path.join(WORKSPACE, "state", "capital_account.json")
@@ -54,6 +83,41 @@ _CAPITAL_FUT_RE = re.compile(r"^(MTX|TX|TM)(\d{2})(0[1-9]|1[0-2])$")
 # GetOpenInterest 買賣別: B/S live-observed; "0" was already accepted as buy, so
 # its order-struct pair "1" (which the old fallthrough read as sell) is kept.
 _OI_SIDES = {"B": "buy", "S": "sell", "0": "buy", "1": "sell"}
+# A short code (root + MM: TM01, TM02) in 商品: CTPro's log of 12-18 shows that row layout, the
+# full code (TM2701) as its last field; the layout this worker's 08-14 row had keeps LOGIN_ID last.
+_OI_SHORT_RE = re.compile(r"^(MTX|TX|TM)(0[1-9]|1[0-2])$")
+
+
+_CTPRO_ROUTE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                            "credentials", "ctpro_route.json")
+
+
+def _ctpro_on():
+    """CTPro sends for 群益 on this machine (credentials/ctpro_route.json on, venue capital — the file lib/ctpro_route
+    reads; this bare script cannot import it). Only then is a short code resolved (Wei 12-18: off the CTPro route the
+    read stays as it was until a real position confirms the layout)."""
+    try:
+        # the retry helper (capital_vault's: lib/winreplace.load_json): the runtime replaces the route file whole
+        route = capital_vault.load_json(_CTPRO_ROUTE, encoding="utf-8")
+    except (OSError, ValueError):
+        return False
+    return isinstance(route, dict) and route.get("on") is True and route.get("venue") == "capital"
+
+
+def _oi_symbol(f, ctpro=None):
+    """商品 of one GetOpenInterest row: f[2] when it is a full code; with CTPro sending for 群益, a short
+    code is resolved only from a later field that is the full code of the same root and month (the
+    national ID in the other layout never matches it). Anything else is kept as is — the readers fail
+    on it."""
+    sym = f[2].strip().upper() if len(f) > 2 else ""
+    short = _OI_SHORT_RE.match(sym)
+    if not short or not (_ctpro_on() if ctpro is None else ctpro):
+        return f[2] if len(f) > 2 else ""
+    for x in f[7:]:
+        m = _CAPITAL_FUT_RE.match(x.strip().upper())
+        if m and m.group(1) == short.group(1) and m.group(3) == short.group(2):
+            return x.strip().upper()
+    return f[2]
 
 # COM is Windows-only; deferred to main() so the module still imports for
 # structure checks on non-Windows machines (comtypes fails to import there).
@@ -68,7 +132,7 @@ def _init_com():
     import comtypes.client
     import pythoncom as _pythoncom
 
-    _comtypes.client.GetModule(r"C:\skcom\x64\SKCOM.dll")
+    _comtypes.client.GetModule(capital_vault.skcom_dll())
     import comtypes.gen.SKCOMLib as _sk
 
     comtypes, pythoncom, sk = _comtypes, _pythoncom, _sk
@@ -104,7 +168,7 @@ def _write_snapshot(payload):
     tmp = OUT_PATH + ".tmp"
     with open(tmp, "w") as f:
         json.dump(payload, f)
-    os.replace(tmp, OUT_PATH)
+    atomic_replace(tmp, OUT_PATH)
 
 
 class QueryInProgress(RuntimeError):
@@ -164,11 +228,24 @@ def _pump_until(cond, timeout=EVENT_TIMEOUT_S):
     return cond()
 
 
+QUERY_TIMEOUT = "timeout"  # the error snapshot's `code` for a reply that never came (lib/account_capital.classify)
+
+
+class QueryFailed(RuntimeError):
+    """A query refused with an SKCOM return code, or its reply never arrived (code QUERY_TIMEOUT).
+    The code goes into the error snapshot so lib/account_capital.classify can tell a lost link
+    from a real fault."""
+
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+
+
 def _check_query_code(code, call_name):
     if code == 1019:
         raise QueryInProgress(f"{call_name} code=1019 (rate-limited, transient)")
     if code != 0:
-        raise RuntimeError(f"{call_name} code={code}")
+        raise QueryFailed(f"{call_name} code={code}", code)
 
 
 def query_rights(order, login_id, tf_acct):
@@ -178,7 +255,7 @@ def query_rights(order, login_id, tf_acct):
     code = order.GetFutureRights(login_id, tf_acct, 1)
     _check_query_code(code, "GetFutureRights")
     if not _pump_until(lambda: Events.rights_done):
-        raise RuntimeError("GetFutureRights: no ## terminator within timeout")
+        raise QueryFailed("GetFutureRights: no ## terminator within timeout", QUERY_TIMEOUT)
     if not Events.rights_rows:
         raise RuntimeError("GetFutureRights: terminator without data rows")
     f = Events.rights_rows[0].split(",")
@@ -199,8 +276,9 @@ def query_open_interest(order, login_id, tf_acct):
     code = order.GetOpenInterest(login_id, tf_acct)
     _check_query_code(code, "GetOpenInterest")
     if not _pump_until(lambda: Events.oi_done):
-        raise RuntimeError("GetOpenInterest: no ## terminator within timeout")
+        raise QueryFailed("GetOpenInterest: no ## terminator within timeout", QUERY_TIMEOUT)
     positions = []
+    ctpro = _ctpro_on()
     for row in Events.oi_rows:
         f = [x.strip() for x in row.split(",")]
         if f[0] == "001":  # 查無資料
@@ -232,7 +310,7 @@ def query_open_interest(order, login_id, tf_acct):
             raise RuntimeError(f"GetOpenInterest: unknown 買賣別 {raw_side!r} for "
                                f"{f[2] if len(f) > 2 else ''!r}, expected B/S")
         positions.append({
-            "symbol": f[2],
+            "symbol": _oi_symbol(f, ctpro),
             "side": side,
             "lots": float(f[4]) if f[4] else 0.0,
             "avg_cost": float(f[6]) if len(f) > 6 and f[6] else None,
@@ -247,7 +325,7 @@ def query_balance(order, login_id, ts_acct):
     code = order.GetRealBalanceReport(login_id, ts_acct)
     _check_query_code(code, "GetRealBalanceReport")
     if not _pump_until(lambda: Events.balance_done):
-        raise RuntimeError("GetRealBalanceReport: no ## terminator within timeout")
+        raise QueryFailed("GetRealBalanceReport: no ## terminator within timeout", QUERY_TIMEOUT)
     # Aggregate per ticker — one row per 庫存種類 (集保/融資/融券) otherwise
     # shows the same stock as duplicate lines.
     shares_by_asset = {}
@@ -284,13 +362,15 @@ def _refuse_if_blocked(login_id, password, consume_retry=False):
                                   "re-enter the trading password", blocked)
 
 
+LOGIN_STOPPED_EXIT = 3  # = runtime/capital_local.LOGIN_STOPPED_EXIT (desktop only)
 BACKOFF_PATH = os.path.join(WORKSPACE, "state", "capital_worker_backoff.json")
-BACKOFF_MAX_S = 1800
+BACKOFF_MAX_S = 300
 
 
 def _backoff_s(failed_before):
-    """30s, 60s, 120s … capped at 30 min: a broker outage must not become a
-    re-login every 30s for hours."""
+    """30s, 60s, 120s, 240s, then 300s: a broker outage must not become a
+    re-login every 30s for hours, nor a 30-min wait after the network is back
+    (no snapshot → the reconciler sends no 群益 order)."""
     return min(30 * 2 ** max(failed_before, 0), BACKOFF_MAX_S)
 
 
@@ -308,10 +388,13 @@ def _fail_and_exit(payload):
         pass
     _write_snapshot(payload)
     time.sleep(_backoff_s(n))
+    # the backoff reaches 300 s = account_capital's stale limit: without a fresh stamp the
+    # restart's login lands on a "stale" read, which the reconciler counts toward HALT
+    _write_snapshot(payload)
     sys.exit(1)  # NSSM restarts us with a fresh COM session
 
 
-def _connect(login_id, password):
+def _connect(login_id, password, auto=False):
     """Login -> SKOrderLib init -> ReadCertByID -> GetUserAccount, the exact
     order that works (see 602/2017 notes). Returns (center, order, tf, ts,
     handles) on success; raises ProbeError(stage, msg) on any Capital return
@@ -324,8 +407,9 @@ def _connect(login_id, password):
     reply_h = comtypes.client.GetEvents(reply, handler)
     order_h = comtypes.client.GetEvents(order, handler)
 
+    capital_vault.set_log_path(center)
     code = center.SKCenterLib_Login(login_id, password)
-    capital_vault.record_login(login_id, password, code)
+    capital_vault.record_login(login_id, password, code, auto=auto)
     if code not in (0, 2003):
         raise ProbeError("login", f"login failed code={code} {center.SKCenterLib_GetReturnCodeMessage(code)}",
                          code)
@@ -437,13 +521,19 @@ def main():
 
     try:
         _refuse_if_blocked(login_id, password)
-        _center, order, tf, ts, _handles = _connect(login_id, password)
+        _center, order, tf, ts, _handles = _connect(login_id, password, auto=True)
     except ProbeError as e:
-        _fail_and_exit({"ok": False, "error": str(e)})
+        if os.environ.get("BLAVE_AGENT_LOCAL") == "1" and e.code in capital_vault.BLOCK_CODES:
+            # desktop (runtime/capital_local._LocalWorker): stay stopped instead of a backoff
+            # restart; the app shows why and only the user's press logs in again
+            _write_snapshot({"ok": False, "error": str(e)})
+            sys.exit(LOGIN_STOPPED_EXIT)
+        _fail_and_exit({"ok": False, "error": str(e), "code": e.code})
     try:
         os.remove(BACKOFF_PATH)
     except OSError:
         pass
+    threading.Thread(target=_quote_thread, daemon=True, name="capital-quote").start()
 
     while True:
         # heartbeat for manager/healthcheck.py — a stale file means this daemon died
@@ -464,9 +554,19 @@ def main():
             _log(f"tick skipped (rate-limited): {e}")
         except Exception as e:
             _log(f"tick failed: {e}")
-            _fail_and_exit({"ok": False, "error": f"{type(e).__name__}: {e}"})
+            _fail_and_exit({"ok": False, "error": f"{type(e).__name__}: {e}", "code": getattr(e, "code", None)})
 
         _sleep_until_refresh()
+
+
+def _quote_thread():
+    """lib/capital_quote on its own STA; anything it raises stays here."""
+    try:
+        pythoncom.CoInitialize()
+        capital_quote.run(lambda: comtypes.client.CreateObject(sk.SKQuoteLib, interface=sk.ISKQuoteLib),
+                          comtypes.client.GetEvents, pythoncom.PumpWaitingMessages, log=_log)
+    except Exception as e:  # noqa: BLE001 — the live tick falls back to Blave; the account reads go on
+        _log(f"quote thread stopped: {type(e).__name__}: {str(e)[:160]}")
 
 
 def _sleep_until_refresh():
@@ -503,7 +603,7 @@ def _write_probe(payload):
     tmp = PROBE_PATH + ".tmp"
     with open(tmp, "w") as f:
         json.dump(payload, f)
-    os.replace(tmp, PROBE_PATH)
+    atomic_replace(tmp, PROBE_PATH)
 
 
 if __name__ == "__main__":

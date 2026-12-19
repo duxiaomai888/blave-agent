@@ -14,6 +14,7 @@ show up here.
 import calendar
 import hashlib
 import hmac
+import math
 import time
 
 import requests
@@ -22,6 +23,12 @@ try:
     from lib import venue_errors
 except ImportError:  # a file-by-file update that skipped lib/venue_errors.py must not break reads
     venue_errors = None
+
+
+try:
+    from lib import stock_perps
+except ImportError:  # half-updated workspace: stock swaps read under BingX's own names, as before
+    stock_perps = None
 
 
 def _tag(exc, code=None, http_status=None):
@@ -408,8 +415,36 @@ def get_flows(env: dict, since: int) -> list:
     return flows
 
 
+def _opt(v, positive=False):
+    """A position detail (entry price, PnL, margin, leverage) as float, or None
+    when the venue left it blank/out — None, never 0: the page shows "—" for a
+    missing value and 0 would read as a real one. Never raises: these fields
+    are display-only and the reconciler reads the same rows."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f) or (positive and f <= 0):
+        return None
+    return f
+
+
+_contracts = {"rows": None, "at": 0.0}
+
+
+def _contracts_list():
+    """/quote/contracts for the stock names (lib/stock_perps), cached 10 min; empty is never
+    cached (stock_perps.canonical raises on it rather than reading a position as flat)."""
+    if not _contracts["rows"] or time.time() - _contracts["at"] > 600:
+        _contracts.update(rows=_public_get("/openApi/swap/v2/quote/contracts") or [], at=time.time())
+    return _contracts["rows"]
+
+
 def get_positions(env: dict) -> list:
-    """Open swap positions. Returns [{'symbol', 'side', 'size', 'mark_price'}, ...], [] if flat.
+    """Open swap positions. Returns [{'symbol', 'side', 'size', 'mark_price',
+    'entry_price', 'unrealized_pnl', 'margin', 'leverage'}, ...], [] if flat
+    (the last four float or None — account_TEMPLATE.get_positions; margin is
+    `initialMargin`, the documented per-position initial margin).
 
     /openApi/swap/v2/user/positions usually includes markPrice directly (seen
     in production responses, though BingX's own field docs omit it). If it's
@@ -443,13 +478,25 @@ def get_positions(env: dict) -> list:
         # the row and the reconciler treats actual as 0 → doubles the position.
         return "short" if float(p.get("positionAmt", 0)) < 0 else "long"
 
+    names = {}
+    if stock_perps and any(str(p.get("symbol", "")).startswith("NC") for p in rows):
+        contracts = _contracts_list()
+        names = {p.get("symbol"): stock_perps.canonical("bingx", p.get("symbol") or "", contracts)
+                 for p in rows if str(p.get("symbol", "")).startswith("NC")}
+
     return [{
-        # canonical dashless uppercase (BingX reports 'BTC-USDT') — the
-        # reconciler keys target/actual on this format
-        "symbol": (p.get("symbol") or "").replace("-", "").upper(),
+        # canonical dashless uppercase (BingX reports 'BTC-USDT'; a stock swap
+        # NCSKNVDA2USD-USDT is the strategy's NVDAUSDT) — the reconciler keys
+        # target/actual on this format
+        "symbol": names.get(p.get("symbol")) or (p.get("symbol") or "").replace("-", "").upper(),
         "side": _side(p),
         "size": abs(float(p.get("positionAmt", 0))),
         "mark_price": _mark_price(p),
+        "mark_estimated": p.get("markPrice") is None and p.get("symbol") not in mark_prices,
+        "entry_price": _opt(p.get("avgPrice"), positive=True),
+        "unrealized_pnl": _opt(p.get("unrealizedProfit")),
+        "margin": _opt(p.get("initialMargin"), positive=True),
+        "leverage": _opt(p.get("leverage"), positive=True),
     } for p in rows]
 
 

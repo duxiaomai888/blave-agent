@@ -80,7 +80,7 @@
   border-bottom: 1px solid var(--border-hairline);
 }
 .rb-report .rb-strip-label {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--ink-3);
   margin-bottom: var(--space-2);
 }
@@ -118,7 +118,7 @@
   min-width: 96px;
 }
 .rb-report .rb-kpi-label {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--ink-3);
   margin-bottom: var(--space-2);
 }
@@ -131,7 +131,7 @@
   word-break: normal;
 }
 .rb-report .rb-kpi-cell.is-focus .rb-kpi-value {
-  font-size: 28px;
+  font-size: 32px;
 }
 .rb-report .rb-kpi-unit {
   font-size: 11px;
@@ -197,7 +197,7 @@
    tspan.mono),所以這裡刻意不宣告 font-family——宣告了就會把 buy-hold /
    Sharpe 這種該留 sans 的詞一起拖進 mono */
 .rb-report .rb-chart text {
-  font-size: 10px;
+  font-size: 11px;
   fill: var(--ink-3);
 }
 .rb-report .rb-chart .rb-wm {
@@ -235,6 +235,30 @@
 }
 .rb-report .rb-chart .rb-ref-label.is-em {
   fill: var(--color-red);
+}
+/* 類別軸折線(renderReportLevels,報告頁成交測試;同 web report.css):比較值不是損益,單一折線全墨色、
+   不上語意色;現行那一點空心。直虛線標「Sharpe 歸零」的位置,同墨色 */
+.rb-report .rb-chart .rb-lvl {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+.rb-report .rb-chart .rb-lvl-pt {
+  fill: var(--ink);
+}
+.rb-report .rb-chart .rb-lvl-cur {
+  fill: var(--bg-body);
+  stroke: var(--ink);
+  stroke-width: 1.5;
+}
+.rb-report .rb-chart .rb-vref {
+  stroke: var(--ink);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+}
+.rb-report .rb-chart .rb-vref-label {
+  fill: var(--ink-2);
 }
 .rb-report .rb-chart .rb-dd-area {
   fill: var(--color-red);
@@ -343,20 +367,20 @@
    渲染器產的數字,整格必然命中形狀集,容器級 mono 與逐片段同結果,留著 */
 .rb-report .rb-heat th {
   font-weight: 500;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--ink-3);
   padding: var(--space-4) var(--space-2);
 }
 .rb-report .rb-heat th.rb-heat-row {
-  font-size: 10.5px;
+  font-size: 11px;
   text-align: left;
   padding-right: var(--space-8);
   white-space: nowrap;
 }
 .rb-report .rb-heat td {
-  font-family: "Roboto Mono", ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 10.5px;
+  font-size: 11px;
   white-space: nowrap;
   color: var(--ink);
   text-align: center;
@@ -373,7 +397,7 @@
    色階常數只此一份。同特異度下靠 source order 蓋過上面的 darkCard 底 */
 /* 未到月份 / 對角線自相關 / 沒交易的參數格 = 無資訊 */
 .rb-heat td.is-na {
-  color: var(--color-greyDark);
+  color: var(--ink-disabled);
   background: transparent;
 }
 /* 端點=token（green/red ↔ darkCard），|值| 四階 12/23/34/45%——上限 45%
@@ -491,7 +515,7 @@
 .rb-report .rb-table th {
   text-align: left;
   font-weight: 500;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--ink-3);
   padding: var(--space-4) var(--space-12) var(--space-4) 0;
   border-bottom: 1px solid var(--border-frame);
@@ -555,7 +579,7 @@
   content: counter(rbol) ".";
   position: absolute;
   left: 0;
-  font-family: "Roboto Mono", ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
   color: var(--ink-3);
 }
@@ -565,8 +589,8 @@
   font-weight: 600;
 }
 .rb-report .rb-text code {
-  font-family: "Roboto Mono", ui-monospace, monospace;
-  font-size: 12.5px;
+  font-family: var(--font-mono);
+  font-size: 13px;
   color: var(--ink-2);
   background: var(--surface-card);
   border-radius: var(--radius-micro);
@@ -656,7 +680,7 @@
   margin: var(--space-24) 0;
   padding-left: var(--space-16);
   border-left: 2px solid var(--border-frame);
-  font-size: 17px;
+  font-size: 16px;
   line-height: 1.6;
   font-weight: 500;
   color: var(--ink);
@@ -812,13 +836,13 @@
 }
 .rb-report .rb-fn-no {
   flex: none;
-  font-size: 10.5px;
+  font-size: 11px;
   padding-top: var(--space-2);
 }
 /* 上標序號：結構性符號慣例，不加底線（密集底線在內文是噪音） */
 .rb-report .rb-fnref {
-  font-family: "Roboto Mono", ui-monospace, monospace;
-  font-size: 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
   color: var(--ink-3);
   text-decoration: none;
   vertical-align: super;
@@ -838,7 +862,7 @@
 }
 .rb-report .rb-code pre {
   margin: 0;
-  font-family: "Roboto Mono", ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 13px;
   line-height: 1.6;
   color: var(--ink-2);
@@ -932,11 +956,11 @@
 .rb-report td.rb-up,
 .rb-report .rb-kpi-value.rb-up,
 .rb-report .rb-metric-value.rb-up {
-  color: var(--color-green);
+  color: var(--color-greenText);
 }
 .rb-report .rb-dn,
 .rb-report td.rb-dn,
 .rb-report .rb-kpi-value.rb-dn,
 .rb-report .rb-metric-value.rb-dn {
-  color: var(--color-red);
+  color: var(--color-redText);
 }

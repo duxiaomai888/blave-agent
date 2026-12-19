@@ -67,12 +67,17 @@ cases = {
     "OKX 50100 (key)": (okx.OKXError("50100", "API frozen", "/api/v5/trade/order"), "key_permission"),
     "OKX account mode keeps its own token": (okx.AccountModeError("51010", "mode", "/api/v5/trade/order"), None),
     "Gate.io BALANCE_NOT_ENOUGH": (gt.GateioError("BALANCE_NOT_ENOUGH", "Not enough balance", "/spot/orders"), "insufficient_margin"),
+    "Gate.io futures INSUFFICIENT_AVAILABLE": (gt.GateioError("INSUFFICIENT_AVAILABLE", "Balance is not enough", "/futures/usdt/orders"), "insufficient_margin"),
     "Gate.io INVALID_KEY (key)": (gt.GateioError("INVALID_KEY", "Invalid key", "/futures/usdt/orders"), "key_permission"),
     "BingX 100413 (key)": (bx.BingXError(100413, "Incorrect apiKey", "/openApi/swap/v2/trade/order"), "key_permission"),
     "BingX unverified margin code": (bx.BingXError(101204, "Insufficient margin", "/openApi/swap/v2/trade/order"), None),
     "Bybit 110007": (by.BybitError("bybit /v5/order/create retCode=110007: Available balance is insufficient", code=110007), "insufficient_margin"),
     "Bybit 110017": (by.BybitError("bybit /v5/order/create retCode=110017: orderQty will be truncated to zero", code=110017), "reduce_only_rejected"),
     "Bybit 10003 (key)": (by.BybitError("bybit /v5/order/create retCode=10003: API key is invalid.", code=10003), "key_permission"),
+    "OKX 51001 (no such instrument)": (okx.OKXError("51001", "Instrument ID doesn't exist.", "/api/v5/market/ticker"), "symbol_unavailable"),
+    "Binance -1121 (invalid symbol)": (bn.BinanceError(-1121, "Invalid symbol.", "/fapi/v1/premiumIndex"), "symbol_unavailable"),
+    "Gate.io CONTRACT_NOT_FOUND": (gt.GateioError("CONTRACT_NOT_FOUND", "", "/futures/usdt/tickers"), "symbol_unavailable"),
+    "BingX 109425 (symbol not exist)": (bx.BingXError(109425, "X-USDT not exist", "/openApi/swap/v2/quote/premiumIndex"), "symbol_unavailable"),
 }
 for name, (e, want) in cases.items():
     check(kind(e) == want and (want is not None or not str(e).startswith("[order_reject:")), f"{name} → {want} ({str(e)[:70]})")
@@ -95,12 +100,28 @@ bx.get_contract_rules = lambda env, s: {"active": True, "qty_precision": 4, "min
 check(kind(raises(lambda: bx.format_qty({}, "BTC-USDT", 0.0001))) == "below_min_size", "BingX format_qty below minimum")
 check(kind(raises(lambda: pp._spot_base("BTCEUR"))) == "symbol_unavailable", "paper spot with a non-USDT quote")
 led = {"cash": 10.0, "spot": {}, "positions": {}, "protective": {}}
-check(kind(raises(lambda: pp._fill_spot(led, {"symbol": "BTCUSDT", "side": "buy"}, 1.0, 100.0, 0.001))) == "insufficient_margin"
-      and kind(raises(lambda: pp._fill_spot(led, {"symbol": "BTCUSDT", "side": "sell"}, 1.0, 100.0, 0.001))) == "insufficient_margin",
-      "paper spot: not enough cash to buy / coin to sell")
+check(kind(raises(lambda: pp._fill_spot(led, {"symbol": "BTCUSDT", "side": "buy"}, 1.0, 100.0, 0.001))) == "insufficient_margin",
+      "paper spot: not enough cash to buy")
+# On paper insufficient_margin must mean only "cash cannot pay for the buy": the app's cloud path
+# keeps the token and drops the text, so a tagged sell would read as a cash shortfall.
+e = raises(lambda: pp._fill_spot(led, {"symbol": "BTCUSDT", "side": "sell"}, 1.0, 100.0, 0.001))
+check(isinstance(e, pp.PaperError) and kind(e) is None and not str(e).startswith("[order_reject:"),
+      f"paper spot market sell past the holding is untagged ({e})")
+os.makedirs("state", exist_ok=True)
+os.makedirs("manager", exist_ok=True)
+json.dump({"amounts": {}, "exchanges": {}}, open("manager/portfolio_config.json", "w"))
+pp._price = lambda env, symbol, cache=None: 50000.0
+PENV = {"PAPER_API_KEY": "paper", "PAPER_SECRET_KEY": "paper", "PAPER_BOUND_TS": "1", "PAPER_INITIAL_EQUITY": "100000"}
+pp.reset_account(PENV)
+e = raises(lambda: pp.place_spot_limit_order(PENV, "BTCUSDT", "sell", 0.1, 50000))
+check(isinstance(e, pp.PaperError) and kind(e) is None and not str(e).startswith("[order_reject:"),
+      f"paper spot limit sell past the holding is untagged ({e})")
+e = raises(lambda: pp.place_spot_limit_order(PENV, "BTCUSDT", "buy", 10, 50000))
+check(kind(e) == "insufficient_margin", f"paper spot limit buy past the cash stays insufficient_margin ({e})")
 
 # enumeration: every code a lib classifies maps to a real kind; every credential code tags as a key rejection
-tables = {"binance": bn._REJECT_CODES, "okx": okx._REJECT_CODES, "gateio": gt._REJECT_CODES, "bybit": by._REJECT_CODES}
+tables = {"binance": bn._REJECT_CODES, "okx": okx._REJECT_CODES, "gateio": gt._REJECT_CODES, "bybit": by._REJECT_CODES,
+          "bingx": bx._REJECT_CODES}
 check(all(k in R.KINDS for t in tables.values() for k in t.values()), "every classified code maps to one of the six kinds")
 check(all(R.credential_codes(v) and all(R.from_code(c, {}, R.credential_codes(v)) == R.KEY_PERMISSION for c in R.credential_codes(v))
           for v in ("binance", "okx", "gateio", "bingx", "bybit")), "each venue's account-lib credential codes → key_permission")

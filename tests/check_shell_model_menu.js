@@ -14,11 +14,11 @@ function world(o) {
   const els = {}, focused = [], checks = [];
   const row = { focus() { focused.push("row"); } };
   const $ = (id) => els[id] || (els[id] = { id, hidden: id === "mp-panel", attrs: {}, cls: new Set(), classList: { add: (c) => els[id].cls.add(c), remove: (c) => els[id].cls.delete(c) },
-    setAttribute(k, v) { this.attrs[k] = v; }, focus() { focused.push(id); }, querySelector: () => (o.noRow ? null : row) });
+    setAttribute(k, v) { this.attrs[k] = v; }, focus() { focused.push(id); }, querySelector: () => (o.noRow ? null : row), querySelectorAll: () => [] });
   // 外層的 cur / running 等照 app.js 是 let:包在同一層宣告,函式照原文放進來——遮蔽與 TDZ 才會跟真的一樣
   const M = new Function("$", "balLoad", "o", `let cur = o.cur, running = !!o.running, hasToken = !!o.hasToken;
-    const MP = { model: "a", kind: "claude", prefs: {} }; const mpEffort = () => "high", mpCur = () => ({ efforts: ["high"] }), mpSave = () => {}, mpPaint = () => {};
-    ${fn("mpOpen")}\n${fn("mpClose")}\n${fn("mpPickModel")}\n return { mpOpen, mpClose, mpPickModel };`)($, () => checks.push(1), o);
+    const MP = { model: "a", kind: "claude", prefs: {}, models: [] }; const mpEffort = () => "high", mpCur = () => ({ efforts: ["high"] }), mpSave = () => {}, mpPaint = () => {}, mpLocked = () => false, t = (k) => k;
+    ${fn("mpLockRowPaint")}\n${fn("mpOpen")}\n${fn("mpClose")}\n${fn("mpPickModel")}\n return { mpOpen, mpClose, mpPickModel };`)($, () => checks.push(1), o);
   return { M, $, focused, checks };
 }
 const open = (o, viaMouse) => { const w = world(o); let err = null; try { w.M.mpOpen(viaMouse); } catch (e) { err = String(e); } return Object.assign(w, { err }); };
@@ -31,7 +31,7 @@ ok("Blave AI + 已登入:開選單時重讀餘額一次", open({ cur: "blave", h
 ok("沒登入 / 別的引擎:不讀", [{ cur: "blave", hasToken: false }, { cur: "claude", hasToken: true }, { cur: "codex", hasToken: true }].every((o) => open(o, true).checks.length === 0));
 ok("鍵盤開的:焦點落在選中那一列;滑鼠開的不動焦點;沒有選中列也不炸", open({ cur: "claude" }, false).focused.join() === "row" && open({ cur: "claude" }, true).focused.length === 0 && open({ cur: "claude", noRow: true }, false).err === null);
 { const w = open({ cur: "blave", running: true, hasToken: true, acctAt: 0 }, true);
-  ok("回合進行中:不開、也不讀餘額", w.err === null && w.$("mp-panel").hidden === true && w.checks.length === 0); }
+  ok("回合進行中:照開(模型開跑才讀,只影響下一輪;busy-lock spec §2.3)", w.err === null && w.$("mp-panel").hidden === false && w.checks.length === 1); }
 { const w = world({ cur: "blave" }); let err = null; try { w.M.mpPickModel("b", false); } catch (e) { err = String(e); }
   ok("mpPickModel() 同樣不丟例外(鍵盤選的焦點跟到選中列)", err === null && w.focused.join() === "row", err); }
 { const w = open({ cur: "claude" }, true); w.M.mpClose(true);
@@ -49,7 +49,7 @@ async function init(savedModel, efforts, kind = "blave", opt = BLAVE_OPT) {
   const els = {}; const $ = (id) => els[id] || (els[id] = { hidden: false });
   const window = { blave: { modelOptions: async () => opt, loadModelPrefs: async () => prefs } };
   const MP = {};
-  await new Function("$", "window", "MP", "isObj", "mpPaint", `async ${fn("mpInit")}\n return mpInit;`)($, window, MP, (v) => !!v && typeof v === "object" && !Array.isArray(v), () => {})(kind);
+  await new Function("$", "window", "MP", "isObj", "mpPaint", `const mpFreeSync = () => false;\n async ${fn("mpInit")}\n return mpInit;`)($, window, MP, (v) => !!v && typeof v === "object" && !Array.isArray(v), () => {})(kind);
   return MP;
 }
 (async () => {

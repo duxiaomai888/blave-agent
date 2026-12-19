@@ -30,6 +30,8 @@ import inspect, os, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 os.chdir(tempfile.mkdtemp(prefix="recongate-"))
+import dotenv  # noqa: E402
+dotenv.dotenv_values = lambda *a, **k: {}   # never read the repo .env: its blave_api_key would reach api.blave.org/kline
 os.makedirs("manager", exist_ok=True)
 # account-read opt-out ("self_ledger": false): these checks are about
 # gate arithmetic against the account read, not about ownership
@@ -133,7 +135,7 @@ fake.rules = _rules
 
 # ── whole rounds: what actually reaches place_order_fn ─────────────────────
 placed, errors = [], []
-portfolio._record_order_error = lambda s, x, e: errors.append((s, str(e)))
+portfolio._record_order_error = lambda s, x, e, extra=None, repeat=False: errors.append((s, str(e)))
 
 
 def run(target_usd, held_usd, asset_spec=None, exchange=None, threshold=None,
@@ -266,6 +268,39 @@ check(run(1, 0, asset_spec={"type": "futures_contracts"}, exchange="capital") ==
       "a 1-lot capital diff still places (account-currency gate does not apply)")
 check(fake.rule_calls == 0,
       "a lot-based row never asks the venue for an account-currency minimum")
+
+# THRESHOLD comes from lib.execute.RECONCILE_THRESHOLD; a half-updated workspace whose
+# lib/execute.py has no such name yet falls back to the same 10 instead of failing the import
+import importlib, types  # noqa: E402
+from lib import execute as _execute  # noqa: E402
+check(reconciler.THRESHOLD == _execute.RECONCILE_THRESHOLD == 10, "THRESHOLD is lib.execute.RECONCILE_THRESHOLD (10)")
+check(all(inspect.signature(f).parameters["threshold"].default == reconciler.THRESHOLD
+          for f in (portfolio.compute_diff, portfolio.spot_scope, portfolio.reconcile)),
+      "lib.portfolio compute_diff / spot_scope / reconcile default to the same threshold")
+_real = sys.modules["lib.execute"]
+sys.modules["lib.execute"] = types.ModuleType("lib.execute")
+try:
+    importlib.reload(reconciler)
+    check(reconciler.THRESHOLD == 10, f"stale lib/execute.py (no RECONCILE_THRESHOLD): falls back to 10 ({reconciler.THRESHOLD})")
+except Exception as e:
+    check(False, f"stale lib/execute.py: the reconciler must still import ({e!r})")
+finally:
+    sys.modules["lib.execute"] = _real
+    importlib.reload(reconciler)
+check(reconciler.THRESHOLD == _execute.RECONCILE_THRESHOLD, "restored: THRESHOLD read from lib.execute again")
+# lib/portfolio has the same fallback; reloaded last (reconciler's bindings to it go stale after this)
+sys.modules["lib.execute"] = types.ModuleType("lib.execute")
+try:
+    importlib.reload(portfolio)
+    check(portfolio.RECONCILE_THRESHOLD == 10
+          and all(inspect.signature(f).parameters["threshold"].default == 10
+                  for f in (portfolio.compute_diff, portfolio.spot_scope, portfolio.reconcile)),
+          f"stale lib/execute.py: lib.portfolio falls back to 10 ({portfolio.RECONCILE_THRESHOLD})")
+except Exception as e:
+    check(False, f"stale lib/execute.py: lib.portfolio must still import ({e!r})")
+finally:
+    sys.modules["lib.execute"] = _real
+    importlib.reload(portfolio)
 
 print("\n" + ("PASS" if not fails else f"{fails} FAILED"))
 sys.exit(1 if fails else 0)

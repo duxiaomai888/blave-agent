@@ -79,6 +79,15 @@ def entry_roll_at(year, month):
         hour=NIGHT_OPEN_HOUR, minute=NIGHT_OPEN_MINUTE)
 
 
+def series_roll_at(year, month):
+    """15:00 Taipei on settlement day — when the continuous near-month SERIES
+    (the Blave cache a backtest ran on) leaves this month: settlement day is the
+    expiring month all day, its day session ends with the 13:30 bar, and the
+    next month starts with the 15:00 evening session. Sits between the entry
+    roll (15:00 the day before) and the 13:30 settlement."""
+    return settlement_at(year, month).replace(hour=NIGHT_OPEN_HOUR, minute=NIGHT_OPEN_MINUTE)
+
+
 def prod_id(root, year, month):
     return f"{root}{MONTH_CODES[month - 1]}{year % 10}"
 
@@ -102,6 +111,14 @@ def computed_near(root, now=None):
 def front_month(root, now=None):
     """The first contract whose settlement is still ahead at `now`."""
     return _first_after(root, now, settlement_at)
+
+
+def series_contract(root, now=None):
+    """The contract the continuous series is on at `now` (series_roll_at): the
+    quote feed polls this one so its bars line up with the Blave cache. Not
+    front_month (switches at 13:30, would pull the next month's 13:31–14:59 bars
+    the series has no room for) and not computed_near (switches a day early)."""
+    return _first_after(root, now, series_roll_at)
 
 
 def month_of(productid, now=None):
@@ -155,7 +172,7 @@ def classify_row(row, listed=None, now=None):
     return "manual"
 
 
-def bot_rows(rows, listed_by_root=None, now=None, book_months=None):
+def bot_rows(rows, listed_by_root=None, now=None, book_months=None, broker="統一"):
     """(keep, residue, manual): the held rows the bot counts (bot + pending),
     the settled residue it ignores, and the months it does not trade (left
     out, never touched). Raises ListUnknown for a month past its settlement
@@ -164,7 +181,8 @@ def bot_rows(rows, listed_by_root=None, now=None, book_months=None):
     book_months: {root: {'YYYY-MM', …} | None} — the months the bot's book
     holds; a root absent from it holds none (every row of it is manual), None
     for a root = its months are not known (the calendar decides that root).
-    None altogether = no book: the calendar decides every row."""
+    None altogether = no book: the calendar decides every row. `broker`: the name ListUnknown
+    gives the user (lib/sinopac_worker and lib/account_sinopac pass 永豐)."""
     keep, residue, manual = [], [], []
     for r in rows:
         if not r.get("net"):
@@ -178,7 +196,31 @@ def bot_rows(rows, listed_by_root=None, now=None, book_months=None):
         if owned is not None and kind == "manual":
             kind = "bot"  # the book holds this month: the calendar does not get a say
         if kind == "unknown":
-            raise ListUnknown(f"統一 {r['productid']} 已過結算時點、但讀不到券商的合約清單——"
+            raise ListUnknown(f"{broker} {r['productid']} 已過結算時點、但讀不到券商的合約清單——"
                               f"無法分辨已結算或順延,本輪跳過")
         {"settled": residue, "manual": manual}.get(kind, keep).append(r)
     return keep, residue, manual
+
+
+def merged_positions(rows):
+    """{root: {'side', 'size', 'productid', 'months': {'YYYY-MM': signed lots}, …}} with every held
+    month of a root added together — a send path that leaves the contract month to someone else
+    (CTPro rolls months itself, lib/ctpro_route) owns the root, not a month. A root whose months
+    add to 0 is left out. lib/account_president and lib/account_sinopac (merge_months)."""
+    by_root = {}
+    for r in rows:
+        by_root.setdefault(r["root"], []).append(r)
+    out = {}
+    for root, rs in by_root.items():
+        n = sum(int(r["net"]) for r in rs)
+        if not n:
+            continue
+        months = {}
+        for r in rs:
+            m = ym(*month_of(r["productid"]))
+            months[m] = months.get(m, 0) + int(r["net"])
+        top = max(rs, key=lambda r: abs(int(r["net"])))
+        out[root] = {"side": "long" if n > 0 else "short", "size": float(abs(n)),
+                     "productid": top["productid"], "months": {m: q for m, q in months.items() if q},
+                     "entry_price": None, "unrealized_pnl": None, "margin": None, "leverage": None}
+    return out

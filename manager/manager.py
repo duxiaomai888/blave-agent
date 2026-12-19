@@ -15,9 +15,10 @@ Usage:
 Default is DRY-RUN: weights are computed and printed but portfolio_config.json
 is NOT touched. Pass --apply only after the user has confirmed the new weights.
 
-Two built-in methods: `equal` (every strategy the same share) and `slope` (the
-slope/std optimiser below). `--allocator <name>` picks either, or swaps in
-allocators/<name>/allocator.py — see references/allocator-code.md.
+Three built-in methods: `equal` (every strategy the same share), `slope` (the
+slope/std optimiser below) and `sharpe` (maximum portfolio Sharpe, falling back
+to equal when nothing in the window made money). `--allocator <name>` picks one,
+or swaps in allocators/<name>/allocator.py — see references/allocator-code.md.
 
 Omitting `--allocator` does NOT mean `equal`: a portfolio that has already been
 applied keeps the method it is live on (a config with a null or absent
@@ -27,9 +28,9 @@ because a method that re-fits weights every day has to beat leaving them alone,
 and the walk-forward gate is where it proves it.
 
 This command ONLY recomputes weights / leverage. It never changes
-account_value — that is the live position-sizing base (see lib/portfolio.py:
-contribution = account_value * leverage * weight * position). To change capital,
-edit portfolio_config.json["account_value"] directly as a separate, explicit step.
+account_value. Live positions are sized by `amounts` (lib/portfolio.strategy_amounts),
+which the user sets with 部位大小 on the page; account_value * leverage * weight is
+only the fallback for a config that has never saved `amounts`.
 """
 import argparse, json, os, sys, time
 import numpy as np
@@ -40,6 +41,12 @@ from scipy.optimize import minimize
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from lib.pnl import load_all_stats
+try:
+    from lib.winreplace import load_json
+except ImportError:  # half-updated workspace (lib/winreplace.py without load_json): no read retry
+    def load_json(path, **open_kw):
+        with open(path, **open_kw) as f:
+            return json.load(f)
 from lib import allocator as allocator_lib
 
 # ── Config ────────────────────────────────────────────────────────────────────
@@ -89,6 +96,47 @@ def build_returns(valid):
         series_map[name] = pd.Series(data['daily_returns'], index=dates, dtype=float)
     raw = pd.DataFrame(series_map).sort_index()
     return raw.fillna(ABSENT_FILL_ANNUAL / 365.0), raw.fillna(0.0)
+
+
+def port_returns(valid, ret_df, w_arr):
+    """The proposal's unlevered daily portfolio return, R·w, clipped to the
+    days every WEIGHTED member has data.
+
+    Outside that span ret_df carries 0 for a held member that did not exist
+    yet, and a max drawdown measured on those one-leg-short days comes out too
+    shallow — the page sizes leverage off that drawdown. A zero-weight member
+    adds nothing to R·w, so it must not set the span: a young or stale one
+    would cut away the held legs' worst days. (management_backtest.py clips on
+    every member because its weights move daily; these are fixed.)
+
+    {start, end, days, r}: r[i] is the return of day start+i, calendar-daily.
+    A day no member reported is 0 — what lib/pnl writes for a non-trading day.
+    None when the span is shorter than VOL_WINDOW (a drawdown over a few days
+    is ~0 and would justify any leverage; the target-vol sizing beside it
+    needs the same 90 days), or a value is not finite (NaN/Infinity would make
+    the whole proposal unparseable in the browser).
+    """
+    held = [n for n, w in zip(ret_df.columns, w_arr) if w > 0]
+    spans = [(pd.to_datetime(min(valid[n]['daily_dates'])), pd.to_datetime(max(valid[n]['daily_dates'])))
+             for n in held]
+    if not spans:
+        return None
+    start = max(s[0] for s in spans)
+    end   = min(s[1] for s in spans)
+    days  = pd.date_range(start, end, freq='D')
+    if len(days) < VOL_WINDOW:
+        return None
+    series = pd.Series(ret_df.values @ w_arr, index=ret_df.index).reindex(days, fill_value=0.0)
+    values = np.round(series.values.astype(float), 6)
+    if not np.isfinite(values).all():
+        return None
+    return {
+        'start': start.strftime('%Y-%m-%d'),
+        'end':   end.strftime('%Y-%m-%d'),
+        'days':  int(len(values)),
+        # +0.0 turns -0.0 into 0.0 so a flat day does not cost an extra byte
+        'r':     [float(v) + 0.0 for v in values],
+    }
 
 
 def portfolio_slope_std(w, ret_matrix, lookback):
@@ -173,6 +221,59 @@ def optimize_weights(ret_df, lookback):
     return {names[i]: round(float(w_opt[i]), 4) for i in range(n)}
 
 
+def sharpe_weights(ret_df, lookback):
+    """Long-only weights that maximise the portfolio's Sharpe ratio
+    (mean / std of R·w) over the last `lookback` days. Constraints: w >= 0,
+    sum(w) = 1, no per-strategy cap — same as `slope`.
+
+    Solved in the convex form rather than on the ratio itself: minimise
+    y'Σy subject to μ'y = 1, y >= 0, then w = y / sum(y). For long-only
+    weights that is the same optimum, but the problem has one minimum, so
+    there are no random restarts and two runs on the same data agree — the
+    walk-forward re-fits every day, and a ratio optimiser that lands in a
+    different local optimum each morning shows up there as turnover.
+
+    Fallbacks, both to equal weight (the default method, so the result is
+    never more aggressive than doing nothing):
+      - no strategy has a positive mean return over the window: the maximum
+        long-only Sharpe is ≤ 0 and chasing it rewards volatility (a bigger
+        std makes a negative ratio closer to 0), so there is nothing to fit;
+      - fewer than 10 days, or the solver fails / returns nothing usable.
+    A singular covariance (identical or perfectly correlated strategies, a
+    leg that never moved) needs no special case: Σ is never inverted, and a
+    small ridge keeps the objective strictly convex so duplicates split
+    evenly instead of the solver picking one arbitrarily.
+    """
+    names  = list(ret_df.columns)
+    n      = len(names)
+    equal  = {name: 1.0 for name in names}
+    recent = ret_df.values[-lookback:] if lookback else ret_df.values
+    if n == 0 or len(recent) < 10:
+        return equal
+    # Sharpe is scale-free, so rescale to unit average variance: daily returns
+    # around 1e-4 would put y near 1e4, where SLSQP's tolerances stop meaning much.
+    scale = float(np.sqrt(np.mean(recent.var(axis=0))))
+    if not np.isfinite(scale) or scale <= 0:
+        return equal
+    x   = recent / scale
+    mu  = x.mean(axis=0)
+    if not np.all(np.isfinite(mu)) or mu.max() <= 0:
+        return equal
+    cov = np.cov(x, rowvar=False).reshape(n, n) + 1e-8 * np.eye(n)
+    pos = mu > 0
+    y0  = np.where(pos, 1.0 / (mu * pos.sum()).clip(min=1e-12), 0.0)   # μ'y0 = 1
+    res = minimize(lambda y: float(y @ cov @ y), y0, jac=lambda y: 2 * cov @ y,
+                   method='SLSQP', bounds=[(0.0, None)] * n,
+                   constraints=[{'type': 'eq', 'fun': lambda y: float(mu @ y) - 1.0,
+                                 'jac': lambda y: mu}],
+                   options={'ftol': 1e-12, 'maxiter': 1000})
+    y = np.clip(res.x, 0, None) if res.x is not None else None
+    if not res.success or y is None or not np.all(np.isfinite(y)) or y.sum() <= 0:
+        return equal
+    w = y / y.sum()
+    return {names[i]: round(float(w[i]), 4) for i in range(n)}
+
+
 # The built-in methods, by the name `--allocator` selects them with. Reserved
 # in lib/allocator.py so a user file can never shadow one. equal is first
 # because it is the default: a fitted method must earn its turnover.
@@ -197,10 +298,15 @@ BUILTIN_METHODS = {
         # changes nothing has no business in the page's parameter form.
         'params': {'lookback': 365},
     },
+    'sharpe': {
+        'display_name': '最佳化 Sharpe',
+        'description': '最大化組合的 Sharpe(平均報酬 ÷ 波動),不放空、權重加總 1;沒有任何一檔是正報酬時改用等權',
+        'params': {'lookback': 365},
+    },
 }
 DEFAULT_METHOD = 'equal'
 
-_BUILTIN_FNS = {'equal': equal_weights, 'slope': optimize_weights}
+_BUILTIN_FNS = {'equal': equal_weights, 'slope': optimize_weights, 'sharpe': sharpe_weights}
 
 
 def default_allocator():
@@ -214,8 +320,7 @@ def default_allocator():
     slope. Only a portfolio that has never been applied gets the new default.
     """
     try:
-        with open(CONFIG_PATH) as f:
-            cfg = json.load(f)
+        cfg = load_json(CONFIG_PATH)
     except (OSError, ValueError):
         return DEFAULT_METHOD
     if not isinstance(cfg, dict) or not cfg.get('weights'):
@@ -228,10 +333,10 @@ def default_target_vol():
     default. manager.py writes target_vol_pct into portfolio_config on --apply,
     so taking the module default here would overwrite whatever the user set —
     and the leverage in the proposal they act on would be computed at someone
-    else's target. The workspace page no longer offers this knob at all."""
+    else's target. The page does not read target_vol_pct: it sizes positions
+    with 部位大小 (amounts), so this only sets the proposal's `leverage`."""
     try:
-        with open(CONFIG_PATH) as f:
-            cfg = json.load(f)
+        cfg = load_json(CONFIG_PATH)
         pct = float(cfg['target_vol_pct'])
     except (OSError, ValueError, TypeError, KeyError):
         return TARGET_VOL
@@ -387,15 +492,14 @@ def main():
 
     # Load and update portfolio_config.json
     if CONFIG_PATH.exists():
-        with open(CONFIG_PATH) as f:
-            cfg = json.load(f)
+        cfg = load_json(CONFIG_PATH)
     else:
         cfg = {'account_value': 10000}
 
     # Preserve deployment fields that manager must never overwrite.
-    # account_value is deliberately NOT settable here — it is the live
-    # position-sizing base and must be changed as a separate explicit step,
-    # never as a side effect of a weight update.
+    # account_value is deliberately NOT settable here — it is the sizing base
+    # of a legacy config without `amounts`, so a weight update must never
+    # resize it.
     cfg.setdefault('account_value', 10000)
     cfg.setdefault('exchanges', {})
     cfg.setdefault('asset_specs', {})
@@ -497,6 +601,10 @@ def main():
             'history_days':   int(len(ret_df)),
             'start':          ret_df.index[0].strftime('%Y-%m-%d'),
             'end':            ret_df.index[-1].strftime('%Y-%m-%d'),
+            # For sizing by max drawdown: the page compounds (1 + L·r) per day
+            # at whatever leverage the user types. Unlike sharpe/ann_vol above,
+            # clipped to the overlap — see port_returns().
+            'port_returns':   port_returns(valid, ret_df, w_arr),
             'computed_at':    int(time.time()),
         }
         _atomic_json(args.json, proposal)

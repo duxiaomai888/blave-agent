@@ -68,6 +68,15 @@ FIXED_NOW = datetime(2026, 10, 20, 16, 0, tzinfo=TAIPEI)
 _real_now = pc._now
 pc._now = lambda now: _real_now(now or FIXED_NOW)
 
+# entries go only in the TAIFEX regular session (lib/tw_clock); this test's clock is the
+# wall clock, so it pins the session open
+from lib import tw_clock  # noqa: E402
+tw_clock.in_session = lambda ts: True
+op._in_trading_window = lambda: True  # and the order lib's login window (president_vault.session_window)
+# a close reads that window on the corrected clock: the real window table, at a pinned Tuesday 10:00
+WINDOW_AT = [datetime(2026, 10, 20, 10, 0, tzinfo=TAIPEI)]
+op._close_window_open = lambda: president_vault.session_window(WINDOW_AT[0]) is not None
+
 # ── 1. near month ────────────────────────────────────────────────────────────
 T = lambda *a: datetime(*a, tzinfo=TAIPEI)  # noqa: E731
 check(op.settlement_at(2026, 10) == T(2026, 10, 21, 13, 30), "Oct 2026 settles Wed 10/21 13:30")
@@ -283,6 +292,55 @@ check(raises(op.PresidentError, lambda: op.place_futures_market_order({}, "TMF",
                                                                       confirm_timeout=2)) is not None,
       "99xx server reply (official doc example 9902) raises")
 
+# Wei 11-16: the user's close-all (user_close) goes to 統一 outside the window — sent, 統一's refusal is
+# SessionClosed from the broker (flatten: [order_reject:market_closed]), audited, sent once, nothing resent.
+# A strategy's close (no user_close) still waits for the window, refused before the login.
+_real_cwo, _real_ohs = op._close_window_open, op._off_hours_session
+op._close_window_open = lambda: False   # Saturday: the window is shut
+op._off_hours_session = lambda env, fields: op._session(env)   # use()'s fake api, through the off-hours path
+_snap_before = open(account_president._SNAPSHOT).read() if os.path.exists(account_president._SNAPSHOT) else None
+snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 2, "net_current": 2}])
+api = use([("reply", {"statuscode": "9901", "orderstatus": "TTO0001:交易時間已結束", "orderno": ""})])
+_errs0 = open("state/audit.jsonl", encoding="utf-8").read().count('"order_error"')
+e = raises(op.SessionClosed, lambda: op.close_position_partial({}, "TMF", "long", 1, user_close=True,
+                                                              client_order_id="flat20261024100000000001"))
+check(e is not None and e.from_broker and len(api.sent) == 1 and api.sent[0].opencloseflag == "1"
+      and open("state/audit.jsonl", encoding="utf-8").read().count('"order_error"') == _errs0 + 1,
+      "user_close outside the window: sent once, 統一's 9901 is SessionClosed from the broker, audited", e)
+# off hours the worker reads nothing: the refused order's send marker is put back, so a second press is
+# not held as "snapshot not caught up" — it is sent and refused the same way (never a snapshot_lag row)
+check(op.snapshot_caught_up("TMFJ6")[0], "…its send marker is put back (統一 placed nothing)", op.last_order_at("TMFJ6"))
+api = use([("reply", {"statuscode": "9902", "orderstatus": "TTO0002:尚未開始接收委託", "orderno": ""})])
+e = raises(op.PresidentError, lambda: op.close_position_partial({}, "TMF", "long", 1, user_close=True,
+                                                               client_order_id="flat20261024100500000002"))
+check(e is not None and "statuscode=9902" in str(e) and len(api.sent) == 1 and op.snapshot_caught_up("TMFJ6")[0],
+      "a second press: sent again, 9902 refused, the marker put back again", e)
+_denied0 = open("state/audit.jsonl", encoding="utf-8").read().count('"order_denied_session"')
+fresh()
+_sent0 = len(api.sent)
+e = raises(op.SessionClosed, lambda: op.close_position_partial({}, "TMF", "long", 1))
+check(e is not None and not e.from_broker and len(api.sent) == _sent0
+      and open("state/audit.jsonl", encoding="utf-8").read().count('"order_denied_session"') == _denied0 + 1,
+      "a strategy's close outside the window: SessionClosed before the login, nothing sent", e)
+# the login itself refused off hours: the same SessionClosed, no login stop (no venue_login_blocked)
+op._off_hours_session = _real_ohs
+_real_login, _real_resolve = president_vault.login, president_vault.resolve
+_logins = []
+president_vault.resolve = lambda: {}
+for kind, ends in (("UNKNOWN", op.SessionClosed), ("TIMEOUT", op.SessionClosed), ("PASSWORD", president_vault.LoginError)):
+    def _refuse(creds, log_dir, explicit=False, off_hours=False, kind=kind):
+        _logins.append(off_hours)
+        raise president_vault.LoginError(kind)
+    president_vault.login = _refuse
+    fresh()
+    got = raises(ends, lambda: op.close_position_partial({}, "TMF", "long", 1, user_close=True))
+    check(got is not None and _logins[-1] is True,
+          f"user_close, the login refused off hours ({kind}) → {ends.__name__}", got)
+president_vault.login, president_vault.resolve = _real_login, _real_resolve
+op._close_window_open = _real_cwo
+if _snap_before is not None:
+    open(account_president._SNAPSHOT, "w").write(_snap_before)
+
 # live 10-02: the first reply to a market IOC was already 0004 (完全成交), with its match row
 api = use([("reply", {"statuscode": "0004", "orderstatus": "完全成交", "orderno": "O1", "matchqty": 1}),
            ("match", {"orderno": "O1", "matchseq": "M1", "matchqty": 1, "matchprice": 48716.0})])
@@ -325,6 +383,14 @@ check(e is not None and "A123456789" not in str(e) and "PSCNET" not in str(e)
 # reduce → the row's own productid, even after the near month rolled past it
 snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 2, "net_current": 2}])
 api = use([ACK])
+WINDOW_AT[0] = datetime(2026, 10, 24, 10, 0, tzinfo=TAIPEI)  # Saturday: 統一's window is shut
+denied = open("state/audit.jsonl", encoding="utf-8").read().count('"order_denied_session"')
+e = raises(op.SessionClosed, lambda: op.close_position_partial({}, "TMF", "long", 1,
+                                                              client_order_id="flat20260930120000123456"))
+check(e is not None and not api.sent
+      and open("state/audit.jsonl", encoding="utf-8").read().count('"order_denied_session"') == denied + 1,
+      "a close outside the window: SessionClosed, nothing sent, audited order_denied_session", e)
+WINDOW_AT[0] = datetime(2026, 10, 20, 10, 0, tzinfo=TAIPEI)
 r = op.close_position_partial({}, "TMF", "long", 1, client_order_id="flat20260930120000123456")
 check(api.sent[-1].productid == "TMFJ6" and api.sent[-1].bs == "S" and api.sent[-1].opencloseflag == "1"
       and r["exchange"] == "president",
@@ -366,12 +432,16 @@ api = use([ACK])
 check(raises(guard.Halted, lambda: op.place_futures_market_order({}, "TMF", "buy", 1, "entry")) is not None
       and not api.sent, "HALT: entry refused before login")
 snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 1, "net_current": 1}])
-r = op.place_futures_market_order({}, "TMF", "sell", 1, "reduce", confirm_timeout=0.4)
-check(len(api.sent) == 1, "HALT: reduce passes")
+check(raises(guard.Halted, lambda: op.place_futures_market_order({}, "TMF", "sell", 1, "reduce",
+                                                                 confirm_timeout=0.4)) is not None
+      and not api.sent, "HALT: reduce refused too (full freeze)")
+with guard.halt_close_pass("TMF", "test"):
+    r = op.place_futures_market_order({}, "TMF", "sell", 1, "reduce", confirm_timeout=0.4)
+check(len(api.sent) == 1, "HALT: the user's close (inside the close pass) is sent")
 os.remove("state/HALT")
 check(all(a.logged_out for a in apis), "every session logged out")
 audits = [json.loads(line)["event"] for line in open("state/audit.jsonl")]
-check({"order_sent", "order_error", "order_filled", "order_denied_halt"} <= set(audits), "audit trail", set(audits))
+check({"order_sent", "order_error", "order_filled", "order_denied_halt", "order_allowed_halt_close"} <= set(audits), "audit trail", set(audits))
 
 # ── 4. snapshot + worker parsing ─────────────────────────────────────────────
 snapshot([{"root": "TXF", "productid": "TXFJ6", "net": 1, "net_current": 1},
@@ -383,8 +453,11 @@ check(e is not None and "TMFJ6 -2" in str(e) and "TMFK6 +1" in str(e),
 snapshot([{"root": "TXF", "productid": "TXFJ6", "net": 1, "net_current": 1},
           {"root": "TMF", "productid": "TMFK6", "net": -1, "net_current": -1},
           {"root": "MXF", "productid": "MXFJ6", "net": 0, "net_current": 0}])
-check(account_president.get_positions({}) == {"TXF": {"side": "long", "size": 1.0, "productid": "TXFJ6"},
-                                              "TMF": {"side": "short", "size": 1.0, "productid": "TMFK6"}},
+_NO_DETAIL = {"entry_price": None, "unrealized_pnl": None, "margin": None, "leverage": None}
+check(account_president.get_positions({}) == {"TXF": {"side": "long", "size": 1.0, "productid": "TXFJ6",
+                                                      **_NO_DETAIL},
+                                              "TMF": {"side": "short", "size": 1.0, "productid": "TMFK6",
+                                                      **_NO_DETAIL}},
       "positions: canonical keys, lots, productid", account_president.get_positions({}))
 snapshot([], account_fp="abc123")
 check(account_president.get_account_id({}) == "president:abc123", "account id is the snapshot fingerprint")
@@ -446,6 +519,81 @@ fake = types.SimpleNamespace(daccount=FakeDaccount(Resp(ok=True, error="", data=
 snap3 = president_worker.read_account(fake, "7000001")
 check(snap3["equity"] is None and snap3["margin_error"] == "optequity missing",
       "optequity missing is the one margin failure (equity unknown, read error)", snap3)
+
+# 查無資料 from get_position (Wei 11-19: an account with no positions answered it, and 「確認登入」 failed on
+# _check). Empty ONLY when the same snapshot's margin shows nothing open; flagged positions_no_data.
+class NoDataDaccount:
+    def __init__(self, margin, position):
+        self.margin, self.position = margin, position
+
+    def get_margin(self, actno, cur):
+        return self.margin
+
+    def get_position(self, actno, g, t):
+        return self.position
+
+
+NOPOS = Resp(ok=False, error="查無資料!", data=None)
+ZERO_M = Resp(ok=True, error="", data=Resp(**dict(DM, iamt=0.0, mamt=0.0)))
+NONE_M = Resp(ok=True, error="", data=Resp(**dict(DM, iamt=None, mamt=None)))
+USED_M = Resp(ok=True, error="", data=Resp(**dict(DM, iamt=105150.0, mamt=0.0)))
+USED_MM = Resp(ok=True, error="", data=Resp(**dict(DM, iamt=0.0, mamt=80700.0)))
+NODATA_M = Resp(ok=False, error="查無資料!", data=None)
+nd = lambda margin, pos=NOPOS: types.SimpleNamespace(daccount=NoDataDaccount(margin, pos))  # noqa: E731
+for label, margin in (("iamt 0 / mamt 0", ZERO_M), ("margin 查無資料 too", NODATA_M)):
+    sn = president_worker.read_account(nd(margin), "7000001")
+    check(sn["positions"] == [] and sn["positions_no_data"] is True, f"get_position 查無資料 + {label} → empty, flagged positions_no_data", sn)
+# audit F-M1: a missing iamt / mamt is unknown, not 0 — one missing is enough to keep it an error
+ONE_NONE_M = Resp(ok=True, error="", data=Resp(**dict(DM, iamt=0.0, mamt=None)))
+for label, margin in (("iamt > 0", USED_M), ("mamt > 0", USED_MM), ("iamt / mamt None (fields missing)", NONE_M),
+                      ("iamt 0 but mamt None", ONE_NONE_M)):
+    e = raises(RuntimeError, lambda: president_worker.read_account(nd(margin), "7000001"))
+    check(e is not None and not isinstance(e, president_worker.RateLimited) and "get_position" in str(e),
+          f"get_position 查無資料 but {label} in the same snapshot → raises (never a silent flat with margin in use)", e)
+e = raises(RuntimeError, lambda: president_worker.read_account(nd(Resp(ok=False, error="系統忙碌中", data=None)), "7000001"))
+check(e is not None, "get_position 查無資料 while the margin read failed another way (no margin answer) → raises", e)
+for err in ("系統忙碌中,請稍後再試", "查無資料以外的錯誤", "MSG099 查無資料 的帳號"):
+    e = raises(RuntimeError, lambda: president_worker.read_account(nd(ZERO_M, Resp(ok=False, error=err, data=None)), "7000001"))
+    check(e is not None and not isinstance(e, president_worker.RateLimited), f"get_position other error {err!r} (zero margin) → raises", e)
+e = raises(president_worker.RateLimited, lambda: president_worker.read_account(
+    nd(ZERO_M, Resp(ok=False, error="超過每分鐘限制", data=None)), "7000001"))
+check(e is not None, "get_position rate-limited (zero margin) → RateLimited, as before", e)
+sn = president_worker.read_account(types.SimpleNamespace(daccount=FakeDaccount(Resp(ok=True, error="", data=Resp(**DM)))), "7000001")
+check(sn["positions_no_data"] is False and sn["positions"], "a normal read: positions_no_data False", sn["positions_no_data"])
+# 「確認登入」 (--once) on such an account now finishes: probe ok, empty positions, the flag in the probe file
+import io, contextlib  # noqa: E402,E401
+real_login, real_probe_path = president_worker._login, president_worker.PROBE_PATH
+president_worker.PROBE_PATH = os.path.join(TMP, "state", "president_probe_nodata.json")
+president_worker._login = lambda explicit=False: (types.SimpleNamespace(daccount=NoDataDaccount(ZERO_M, NOPOS), test_mode=False, logout=lambda: None), "7000001")
+with contextlib.redirect_stdout(io.StringIO()):
+    rc_nd = president_worker.run_once()
+president_worker._login = real_login
+nd_path, president_worker.PROBE_PATH = president_worker.PROBE_PATH, real_probe_path
+pr_nd = json.load(open(nd_path, encoding="utf-8")) if os.path.exists(nd_path) else {}
+check(rc_nd == 0 and pr_nd.get("ok") is True and pr_nd.get("positions") == [] and pr_nd.get("positions_no_data") is True,
+      "確認登入 on an account with no positions (get_position 查無資料, margin flat) → probe ok", pr_nd)
+# flatten stays stricter: an empty 查無資料 read is never a flat while the bot's book holds 統一 rows
+snapshot([], positions_no_data=True)
+check(account_president.positions_from_no_data() is True and account_president.position_rows() == [],
+      "account_president: the snapshot's positions_no_data is readable (positions_from_no_data)")
+sys.path.insert(0, os.path.join(ROOT, "manager"))
+import flatten as _fl  # noqa: E402
+os.chdir(TMP)  # flatten chdir's to the repo on import; the rest of this file works under TMP
+sys.path.remove(os.path.join(ROOT, "manager"))  # or `from manager import …` below finds manager/manager.py
+if getattr(sys.modules.get("manager"), "__file__", "").endswith(os.path.join("manager", "manager.py")):
+    del sys.modules["manager"]
+check(_fl._empty_read_untrusted(account_president, [], {"TXF": {"side": "long", "size": 1}}) is True
+      and _fl._empty_read_untrusted(account_president, [], {}) is False
+      and _fl._empty_read_untrusted(account_president, [{"symbol": "TXF"}], {"TXF": {"side": "long", "size": 1}}) is False
+      and _fl._empty_read_untrusted(types.SimpleNamespace(), [], {"TXF": {"side": "long", "size": 1}}) is False,
+      "flatten: 查無資料-empty + book holds rows → untrusted; empty book, rows read, or a lib without the flag → not")
+snapshot([], positions_no_data=False)
+check(_fl._empty_read_untrusted(account_president, [], {"TXF": {"side": "long", "size": 1}}) is False,
+      "flatten: a normal empty read (no 查無資料) is unchanged")
+_fsrc = open(os.path.join(ROOT, "manager", "flatten.py"), encoding="utf-8").read()
+_blk = _fsrc[_fsrc.index("months_by_key = _book_months(vid, ledger)"):_fsrc.index("except _SnapshotLag as e:")]
+check("if _empty_read_untrusted(acct, positions, ledger):\n                raise RuntimeError(" in _blk,
+      "flatten raises inside the read's try → its get_positions-failed path (error row, nothing closed, book kept)")
 # assets page (spec president-assets): update_date/time → epoch seconds in the snapshot, through
 # get_equity, through the runtime account reader into the entry; absent keys stay absent
 UPD = int(NOW_TP.timestamp())
@@ -490,6 +638,23 @@ check(president_worker.position_row(Resp(product="TXO", call_put="C", productid=
       "option rows are not futures positions")
 check(raises(RuntimeError, lambda: president_worker.position_row(
     Resp(product="TXF", call_put="", productid="TXF202610"))) is not None, "unreadable TXF code fails")
+_slept, _saved = [], (president_worker.time.sleep, president_worker.BACKOFF_PATH,
+                      president_worker._write_snapshot)
+president_worker.time.sleep = _slept.append
+president_worker._write_snapshot = lambda snap: None
+president_worker.BACKOFF_PATH = os.path.join(TMP, "president_worker_backoff_check.json")
+try:
+    for _n in (0, 1, 2, 3, 4, 20):
+        with open(president_worker.BACKOFF_PATH, "w", encoding="utf-8") as _f:
+            json.dump({"failures": _n}, _f)
+        try:
+            president_worker._backoff_and_exit("down")
+        except SystemExit:
+            pass
+finally:
+    president_worker.time.sleep, president_worker.BACKOFF_PATH, president_worker._write_snapshot = _saved
+check(_slept == [30, 60, 120, 240, 300, 300],
+      "worker backoff: 30s, 60s, … capped at 5 min (not a re-login every 30s, not a 30-min wait)", _slept)
 check(president_worker.maintenance(T(2026, 10, 1, 5, 40)) == "login"
       and president_worker.maintenance(T(2026, 10, 1, 7, 29)) == "account"
       and president_worker.maintenance(T(2026, 10, 1, 7, 30)) is None
@@ -579,18 +744,37 @@ op.LAST_ORDER_PATH = os.path.join(TMP, "no-such-dir-file", "x")
 open(os.path.join(TMP, "no-such-dir-file"), "w").close()  # a file where the directory should be
 api = use([ACK])
 e = raises(op.PresidentError, lambda: op.place_futures_market_order({}, "TMF", "buy", 1, "entry"))
-check(e is not None and "marker" in str(e) and not api.sent, "marker write fails → nothing sent", e)
+check(e is not None and not api.sent, "markers unreadable (a file where the directory should be) → nothing sent", e)
 op.LAST_ORDER_PATH = real_path
+real_replace = president_vault.replace_json
+
+
+def _no_write(*a, **k):
+    raise PermissionError(13, "denied")
+
+
+president_vault.replace_json = _no_write
+api = use([ACK])
+e = raises(op.PresidentError, lambda: op.place_futures_market_order({}, "TMF", "buy", 1, "entry"))
+president_vault.replace_json = real_replace
+check(e is not None and "marker" in str(e) and not api.sent, "marker write fails → nothing sent", e)
 
 # ── 9. two processes closing at once: only one passes ────────────────────────
 import subprocess  # noqa: E402
-snapshot([{"root": "MXF", "productid": "MXFJ6", "net": 1, "net_current": 1}])
+# the pinned clock's near month, and the children pin the same clock: on the wall clock a month
+# code goes past its settlement and the close is refused (ListUnknown, this snapshot has no
+# broker list) before the lock is ever contested
+MXF_NOW = op.near_month("MXF", [f"MXF{c}{d}" for c in op.MONTH_CODES for d in "0123456789"])
+snapshot([{"root": "MXF", "productid": MXF_NOW, "net": 1, "net_current": 1}])
 open(op.LAST_ORDER_PATH, "w").write("{}")
 GO = os.path.join(TMP, "go")
 child = f"""
 import os, sys, time
+from datetime import datetime
 sys.path.insert(0, {ROOT!r}); os.chdir({TMP!r})
-from lib import account_president, order_president as op
+from lib import account_president, order_president as op, president_contracts as pc
+_real_now = pc._now
+pc._now = lambda now: _real_now(now or datetime.fromisoformat({FIXED_NOW.isoformat()!r}))
 account_president._SNAPSHOT = {account_president._SNAPSHOT!r}
 op.LAST_ORDER_PATH, op.SEND_LOCK_PATH = {op.LAST_ORDER_PATH!r}, {op.SEND_LOCK_PATH!r}
 op._REFRESH_FLAG = {op._REFRESH_FLAG!r}
@@ -608,12 +792,14 @@ try:
 except op.PresidentError:
     print("REFUSED")
 """
-procs = [subprocess.Popen([sys.executable, "-c", child], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+procs = [subprocess.Popen([sys.executable, "-c", child], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True) for _ in range(2)]
 _t.sleep(1.0)
 open(GO, "w").close()
-outs = sorted(p.communicate(timeout=60)[0].strip() for p in procs)
-check(outs == ["PASS", "REFUSED"], "two processes closing the same position at once: exactly one passes", outs)
+res = [p.communicate(timeout=60) for p in procs]
+outs = sorted(o.strip() for o, _e in res)
+check(outs == ["PASS", "REFUSED"], "two processes closing the same position at once: exactly one passes",
+      [outs] + [e.strip().splitlines()[-1] for _o, e in res if e.strip()])
 
 # ── 10. P1-C: a slow login does not eat the settle margin ─────────────────────
 saved_settle = president_vault.ORDER_SETTLE_S
@@ -669,6 +855,8 @@ check(took < 5, "killed holder → the lock is free at once (no stale-file wait)
 import contextlib, io  # noqa: E402
 president_vault.in_login_maintenance = lambda now=None: False
 president_worker.maintenance = lambda now=None: None
+# inside one trading window whatever the wall clock says: the loop below never logs out for the hour
+president_worker.session_window = lambda now=None: datetime(2026, 11, 5, 8, 30, tzinfo=president_worker.TAIPEI)
 LOGIN_SCRIPT = []
 
 
@@ -733,8 +921,116 @@ LOGIN_SCRIPT[:] = [Resp(ok=True, error="")]
 api2 = president_vault.login(president_vault.resolve(), president_worker.SDK_LOG_DIR, explicit=True)
 check(FakeUnitrade.logins == n + 2 and not os.path.exists(STOP), "a confirmed login that passes clears the stop")
 api2.logout()
+
+# the daemon: a login that passes on an ID with no futures account backs off twice and stops on the
+# third within an hour (counted across restarts in the backoff file; one empty list can be an SDK hiccup,
+# a timer retry forever is a real login every few minutes); any login that finds the account resets it;
+# a read that fails after a good login is an outage and backs off, climbing until a read succeeds
+_wsaved = (president_worker.time.sleep, president_worker._write_snapshot, president_worker._quote_api,
+           president_worker.read_account, president_worker.BACKOFF_PATH, FakeUnitrade.get_accounts,
+           president_worker.HEARTBEAT_PATH, president_worker._sleep_until_refresh)
+_wslept, _wsnaps = [], []
+president_worker.HEARTBEAT_PATH = os.path.join(TMP, "state", "heartbeat", "president_worker")
+president_worker.time.sleep = _wslept.append
+president_worker._write_snapshot = _wsnaps.append
+president_worker._quote_api = lambda api: None
+president_worker.BACKOFF_PATH = os.path.join(TMP, "president_worker_backoff_main.json")
+
+
+def _main_exit():
+    try:
+        president_worker.main()
+    except SystemExit as e:
+        return e.code
+
+
+class _Ticked(Exception):
+    pass
+
+
+def _ticked():
+    raise _Ticked  # the first good snapshot is written: stop the daemon loop there
+
+
+def _main_run(accounts, read_fails=False, login_raises=None):
+    def get_accounts(self):
+        if login_raises:
+            raise login_raises
+        return list(accounts)
+    FakeUnitrade.get_accounts = get_accounts
+    president_worker.read_account = _read_fails if read_fails else (lambda api, actno: {"ok": True, "equity": 1.0,
+                                                                                        "positions": []})
+    LOGIN_SCRIPT[:] = [Resp(ok=True, error=""), Resp(ok=True, error="")]
+    n, _wslept[:], _wsnaps[:] = FakeUnitrade.logins, [], []
+    try:
+        code = _main_exit()
+    except _Ticked:
+        code = "tick"
+    try:
+        stored = json.load(open(president_worker.BACKOFF_PATH, encoding="utf-8"))
+    except OSError:
+        stored = None
+    return (code, FakeUnitrade.logins - n, list(_wslept), bool(_wsnaps and _wsnaps[-1].get("login_stopped")),
+            stored and stored.get("no_account"))
+
+
+def _read_fails(api, actno):
+    raise RuntimeError("account query down")
+
+
+def _backoff_file(**d):
+    json.dump(d, open(president_worker.BACKOFF_PATH, "w", encoding="utf-8"))
+
+
+president_worker._sleep_until_refresh = _ticked
+try:
+    os.path.exists(president_worker.BACKOFF_PATH) and os.remove(president_worker.BACKOFF_PATH)
+    runs = [_main_run([]), _main_run([]), _main_run([])]
+    check(runs == [(1, 1, [30], False, 1), (1, 1, [60], False, 2),
+                   (president_worker.LOGIN_STOPPED_EXIT, 1, [], True, None)],
+          "no futures account: 1st and 2nd back off (30s, 60s), the 3rd in a row stops (LOGIN_STOPPED_EXIT)", runs)
+    runs = [_main_run([]), _main_run([]), _main_run(["7000001"], read_fails=True), _main_run([]),
+            _main_run([])]
+    check(runs == [(1, 1, [30], False, 1), (1, 1, [60], False, 2), (1, 2, [120], False, 0),
+                   (1, 1, [240], False, 1), (1, 1, [300], False, 2)],
+          "a login that finds the futures account resets the count (two more back off, no stop)", runs)
+    check(_main_run([])[0] == president_worker.LOGIN_STOPPED_EXIT,
+          "…and the third in a row after the reset stops")
+    runs = [_main_run(["7000001"], read_fails=True) for _ in range(5)]
+    check([r[:4] for r in runs] == [(1, 2, [30], False), (1, 2, [60], False), (1, 2, [120], False),
+                                    (1, 2, [240], False), (1, 2, [300], False)],
+          "login passes, account read keeps failing → the backoff climbs 30→60→…→300 (a good login does not reset it)",
+          runs)
+    check(_main_run(["7000001"]) == ("tick", 1, [], False, None),
+          "the first account read that succeeds clears the backoff file")
+    check(_main_run(["7000001"], read_fails=True)[2] == [30], "…so the next outage starts again at 30s")
+
+    _old = _t.time() - president_worker.NO_ACCOUNT_WINDOW_S - 5
+    _backoff_file(failures=2, no_account=2, first_at=_old)
+    r = _main_run([])
+    stored = json.load(open(president_worker.BACKOFF_PATH, encoding="utf-8"))
+    check(r[:5] == (1, 1, [120], False, 1) and stored["first_at"] > _old + president_worker.NO_ACCOUNT_WINDOW_S,
+          "two strikes over an hour old: the next empty list counts as the 1st again (fresh first_at), no stop",
+          (r, stored))
+    _backoff_file(failures=2, no_account=2, first_at=_t.time() - president_worker.NO_ACCOUNT_WINDOW_S + 60)
+    check(_main_run([])[0] == president_worker.LOGIN_STOPPED_EXIT, "two strikes inside the hour + a third → stops")
+    _backoff_file(failures=0, no_account=2, first_at=_old)
+    r = _main_run([], login_raises=RuntimeError("network down"))
+    check(r[0] == 1 and r[4] == 0, "a network error keeps strikes only inside the hour (an hour-old run is dropped)", r)
+    _backoff_file(failures=0, no_account=2, first_at=_t.time() - 60)
+    r = _main_run([], login_raises=RuntimeError("network down"))
+    check(r[0] == 1 and r[4] == 2, "a network error inside the hour keeps the strikes", r)
+    _backoff_file(failures=0, no_account=2, first_at=_old)
+    _main_run([], login_raises=RuntimeError("network down"))
+    check(_main_run([])[:5] == (1, 1, [60], False, 1),
+          "…and the empty list after hour-old strikes kept through a network error is the 1st, not the 3rd")
+finally:
+    (president_worker.time.sleep, president_worker._write_snapshot, president_worker._quote_api,
+     president_worker.read_account, president_worker.BACKOFF_PATH, FakeUnitrade.get_accounts,
+     president_worker.HEARTBEAT_PATH, president_worker._sleep_until_refresh) = _wsaved
+    LOGIN_SCRIPT[:] = []
 creds2 = president_vault.resolve()
-# every failure stops, whatever its class (display only)
+# every failure stops, whatever its class (display only); a TIMEOUT on the second in a row
 for script, kind in (([Resp(ok=False, error="[APGW]something unexpected")], "UNKNOWN"),
                      ([ValueError("unexpected reply layout")], "UNKNOWN"),
                      ([ConnectionError("Failed to establish a new connection")], "TIMEOUT"),
@@ -744,22 +1040,46 @@ for script, kind in (([Resp(ok=False, error="[APGW]something unexpected")], "UNK
                      ([Resp(ok=False, error="Timeout")], "TIMEOUT"),
                      ([Resp(ok=False, error="密碼錯誤,請重新輸入!")], "PASSWORD"),
                      ([Resp(ok=False, error="超過每分鐘限制!")], "UNKNOWN")):
-    os.path.exists(STOP) and os.remove(STOP)
-    LOGIN_SCRIPT[:] = list(script)
+    for _p in (STOP, president_vault._timeouts_path()):
+        os.path.exists(_p) and os.remove(_p)
+    LOGIN_SCRIPT[:] = list(script) * 2
     n = FakeUnitrade.logins
     got = raises(president_vault.LoginError, lambda: president_vault.login(creds2, president_worker.SDK_LOG_DIR))
+    first_retry = kind != "TIMEOUT" or (got.retry and president_vault.stopped() is None)
+    if kind == "TIMEOUT":
+        got = raises(president_vault.LoginError, lambda: president_vault.login(creds2, president_worker.SDK_LOG_DIR))
     got2 = raises(president_vault.LoginError, lambda: president_vault.login(creds2, president_worker.SDK_LOG_DIR))
-    check(got.kind == kind and got2.kind == "STOPPED" and FakeUnitrade.logins == n + 1 and president_vault.stopped() == kind,
-          f"{script[0]!r:.60} → {kind}, logins stop (the next one never reaches the broker)")
+    tries = 2 if kind == "TIMEOUT" else 1
+    check(first_retry and got.kind == kind and got2.kind == "STOPPED" and FakeUnitrade.logins == n + tries
+          and president_vault.stopped() == kind,
+          f"{script[0]!r:.60} → {kind}, logins stop after {tries} (the next one never reaches the broker)")
 real_lt = president_vault.LOGIN_TIMEOUT_S
 president_vault.LOGIN_TIMEOUT_S = 0.2
 os.remove(STOP)
-LOGIN_SCRIPT[:] = [lambda: _t.sleep(0.6) or Resp(ok=True, error="")]
+LOGIN_SCRIPT[:] = [lambda: _t.sleep(0.6) or Resp(ok=True, error="")] * 2
 g1 = raises(president_vault.LoginError, lambda: president_vault.login(creds2, president_worker.SDK_LOG_DIR))
-check(g1.kind == "TIMEOUT" and president_vault.stopped() == "TIMEOUT", "a login thread that never answers → TIMEOUT, stopped")
+g2 = raises(president_vault.LoginError, lambda: president_vault.login(creds2, president_worker.SDK_LOG_DIR))
+check(g1.kind == "TIMEOUT" and g1.retry and g2.kind == "TIMEOUT" and president_vault.stopped() == "TIMEOUT",
+      "a login thread that never answers → TIMEOUT; the second in a row stops")
+# off_hours (the user's close outside the window): a refusal a shut market may cause writes no stop and
+# counts no timeout; a password refusal stops as always
+for script, kind, stops in (([Resp(ok=False, error="[APGW]something unexpected")], "UNKNOWN", False),
+                            ([Resp(ok=False, error="Timeout")], "TIMEOUT", False),
+                            ([Resp(ok=False, error="密碼錯誤,請重新輸入!")], "PASSWORD", True)):
+    for _p in (STOP, president_vault._timeouts_path()):
+        os.path.exists(_p) and os.remove(_p)
+    LOGIN_SCRIPT[:] = list(script) * 3
+    got = [raises(president_vault.LoginError, lambda: president_vault.login(creds2, president_worker.SDK_LOG_DIR,
+                                                                           off_hours=True)) for _ in range(2)]
+    check(got[0].kind == kind and (president_vault.stopped() == kind if stops else
+                                   president_vault.stopped() is None and got[1].kind == kind
+                                   and not os.path.exists(president_vault._timeouts_path())),
+          f"off_hours login refused ({kind}): {'stops' if stops else 'no stop, no timeout count, the next press tries again'}")
+os.path.exists(STOP) and os.remove(STOP)
 president_vault.LOGIN_TIMEOUT_S = real_lt
 check(not hasattr(president_vault, "unblock") and not hasattr(president_vault, "TIMEOUT_BLOCK_AT")
-      and not hasattr(president_vault, "TRANSIENT_TEXTS"), "no release-once, no timeout counting, no TRANSIENT class any more")
+      and not hasattr(president_vault, "TRANSIENT_TEXTS"),
+      "no release-once, no TRANSIENT class (TIMEOUTs are counted by TIMEOUTS_BEFORE_STOP instead)")
 check(president_vault.classify("密碼錯誤 系統維護") == "PASSWORD" and president_vault.classify("登入失敗!") == "UNKNOWN",
       "a credential word wins; the SDK's bare 登入失敗 is UNKNOWN")
 
@@ -817,8 +1137,10 @@ FILL = {}
 def fake_place(env, sym, action, lots, intent, **kw):
     sent_legs.append((sym, action, lots, intent))
     st = FILL.get(intent, "filled")
-    return {"status": st, "fill_qty": float(lots if st == "filled" else 0), "avg_fill_price": 100.0,
-            "symbol": sym + "J6"}
+    fq = FILL.get("fill_qty", lots) if st == "filled" else 0   # fill_qty < lots = a partial fill
+    return {"status": st, "fill_qty": float(fq), "avg_fill_price": 100.0, "symbol": sym + "J6",
+            **({"orderno": FILL["orderno"]} if FILL.get("orderno") else {}),
+            **({"statuscode": FILL["statuscode"]} if FILL.get("statuscode") else {})}
 
 
 real_place = op.place_futures_market_order
@@ -845,6 +1167,503 @@ try:
     r = reconciler.place_order("TMF", -2, exchange="president", reduce_only=True)
     check(sent_legs == [("TMF", "sell", 2, "reduce")] and r["status"] == "sent" and r["executed_qty"] == 0,
           "an unconfirmed close comes back 'sent' with nothing filled", r)
+
+    # ── unfilled lots are parked: no entry for that root until a reconcile round's snapshot claims them ──
+    def pending():
+        return json.load(open(reconciler.PENDING_SENT_PATH, encoding="utf-8"))
+
+    def audits(event):
+        return [json.loads(l) for l in open(guard.AUDIT_PATH, encoding="utf-8") if f'"{event}"' in l]
+
+    def errors():
+        return (json.load(open("manager/order_errors.json", encoding="utf-8"))
+                if os.path.exists("manager/order_errors.json") else [])
+
+    def gp():  # a reconcile round's read (what _get_positions_guarded does around get_positions)
+        reconciler._claim_parked = True
+        try:
+            return reconciler.get_positions()
+        finally:
+            reconciler._claim_parked = False
+
+    def last_order():
+        return json.loads(open("manager/orders.jsonl", encoding="utf-8").read().strip().splitlines()[-1])
+
+    from lib.portfolio import ledger_positions, _rebase_ledger_symbol
+    p = pending()["TMFJ6"]
+    check(p["lots"] == -2 and p["net_expected"] == 2 and p["root"] == "TMF" and p["legs"][0]["status"] == "sent"
+          and audits("order_unfilled_parked")[-1]["lots"] == -2,
+          "…and is parked: the unfilled lots with the account net the book now expects", p)
+    FILL.clear()
+    sent_legs.clear()
+    n_err = len(errors())
+    r = reconciler.place_order("TMF", 1, exchange="president")
+    check(r is False and sent_legs == [] and len(errors()) == n_err,
+          "an entry for that root waits while lots are parked — nothing sent, no order_error")
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 2, "net_current": 2}])  # the close did not fill
+    reconciler.get_positions()
+    check("TMFJ6" in pending(), "a read without claim (seed_ledger's) leaves parked orders alone")
+    gp()
+    check(pending() == {} and audits("unfilled_order_cleared")[-1]["contract"] == "TMFJ6",
+          "a reconcile round's caught-up snapshot at the expected net: the IOC was not taken, cleared")
+    sent_legs.clear()
+    reconciler.place_order("TMF", 1, exchange="president")
+    check(sent_legs == [("TMF", "buy", 1, "entry")], "…and the entry goes out again")
+    # Z (v045 final audit P1-A): in session a close gets only 0000 and then nothing (it died), so the
+    # 0000 hold keeps its row; a second close fills. That fill moves the row's expected net — before,
+    # the next claim read the account at expected + lots and booked the dead close too (book −1 over 0)
+    os.remove(reconciler.PENDING_SENT_PATH) if os.path.exists(reconciler.PENDING_SENT_PATH) else None
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 1, "net_current": 1}])
+    FILL.clear()
+    FILL.update(reduce="sent", statuscode="0000")
+    reconciler.place_order("TMF", -1, exchange="president", reduce_only=True)
+    FILL.clear()
+    gp()
+    held = "TMFJ6" in pending()
+    n_late = len(audits("late_fill_adopted"))
+    r2 = reconciler.place_order("TMF", -1, exchange="president", reduce_only=True)
+    snapshot([])
+    gp()
+    check(held and r2["executed_qty"] == 1 and len(audits("late_fill_adopted")) == n_late
+          and pending()["TMFJ6"]["net_expected"] == 0,
+          "a 0000-only close held, then a second close fills: the fill moves the parked row, the dead close "
+          "is never booked as a late fill", pending())
+    os.remove(reconciler.PENDING_SENT_PATH)
+    FILL.clear()
+    # late fill: the entry reports no fill, the next snapshot shows the lot → booked, never re-sent
+    FILL["entry"] = "sent"
+    FILL["orderno"] = "QK899"
+    snapshot([])
+    sent_legs.clear()
+    r = sent_r = reconciler.place_order("TMF", 1, exchange="president")
+    p = pending()["TMFJ6"]
+    check(r["status"] == "sent" and p["lots"] == 1 and p["net_expected"] == 0, "entry 'sent' on a flat account: +1 parked", p)
+    r = reconciler.place_order("TMF", 1, exchange="president")
+    check(r is False and sent_legs == [("TMF", "buy", 1, "entry")], "the same entry is NOT re-sent next round")
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 1, "net_current": 1}])
+    pos = gp()
+    book = ledger_positions("president").get("TMF") or {}
+    lo = last_order()
+    check(pending() == {} and (book.get("side"), book.get("qty"), book.get("months")) == ("long", 1.0, {"2026-10": 1.0})
+          and audits("late_fill_adopted")[-1]["lots"] == 1 and pos["TMF"]["size"] == 1.0,
+          "the fill arrived late: booked from the snapshot (late_fill_adopted), the book holds 1 lot in 2026-10",
+          (book, pos))
+    check(lo.get("late_fill") is True and lo["exchange"] == "president" and lo["action"] == "BUY"
+          and lo["legs"] == [{"signed_diff": 1.0, "reduce_only": False, "signed_qty": 1.0, "executed_qty": 1.0,
+                              "resolved_symbol": "TMFJ6"}],
+          "…as one orders.jsonl line (late_fill, no fill price) — the replay is what books it", lo)
+    check(lo.get("late_fill_ordernos") == ["QK899"] and sent_r.get("orderno") == "QK899",
+          "…naming the parked send's order number, which place_order also returned for the send's own "
+          "line", (lo, sent_r))
+    FILL.clear()
+    sent_legs.clear()
+    reconciler.place_order("TMF", 1, exchange="president")
+    check(sent_legs == [("TMF", "buy", 1, "entry")], "…entries for the root are open again")
+    # the self_ledger known gap, pinned: a manual +1 in the SAME contract while a bot +1 is parked is
+    # read as the bot's fill (the raw net cannot tell them apart) — change the basis and this test must change
+    FILL["entry"] = "sent"
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 1, "net_current": 1}])
+    reconciler.place_order("TMF", 1, exchange="president")
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 2, "net_current": 2}])  # the user's hand buy, not the bot's
+    gp()
+    check(pending() == {} and ledger_positions("president")["TMF"]["qty"] == 2.0,
+          "KNOWN GAP (expected): a hand +1 in the same contract while +1 is parked is adopted as the bot's")
+    # partial fills: what did not fill is parked against net_before + the part that did
+    FILL.clear()
+    FILL["fill_qty"] = 1
+    sent_legs.clear()
+    r = reconciler.place_order("TMF", 2, exchange="president")
+    p = pending()["TMFJ6"]
+    check(r["executed_qty"] == 1 and p["lots"] == 1 and p["net_expected"] == 3,
+          "entry 2 filled 1: the missing lot is parked, expected net = before (2) + filled (1)", p)
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 3, "net_current": 3}])
+    gp()
+    check(pending() == {}, "…account at expected (3): the missing lot did not fill, cleared")
+    r = reconciler.place_order("TMF", -2, exchange="president", reduce_only=True)
+    p = pending()["TMFJ6"]
+    check(r["executed_qty"] == 1 and p["lots"] == -1 and p["net_expected"] == 2,
+          "close 2 filled 1: the missing lot is parked, expected net = before (3) − filled (1)", p)
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 2, "net_current": 2}])
+    gp()
+    check(pending() == {}, "…cleared at the expected net")
+    FILL.clear()
+    # a guess row (lots with no recorded month) stays a guess after a late fill
+    _rebase_ledger_symbol("TMF", "president", None, qty=1.0)
+    check(ledger_positions("president")["TMF"].get("months_guess") is True, "setup: a guessed-month book row")
+    FILL["entry"] = "sent"
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 1, "net_current": 1}])
+    reconciler.place_order("TMF", 1, exchange="president")
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 2, "net_current": 2}])
+    gp()
+    book = ledger_positions("president")["TMF"]
+    check(book["qty"] == 2.0 and book.get("months_guess") is True and sum(book["months"].values()) == 2.0,
+          "late fill onto a guess row: qty 2, the months still a guess (nothing asserted for the old lot)", book)
+    FILL.clear()
+    # closes while lots are parked: sent (and snapshot-checked by the lib); with nothing held, refused before the broker
+    FILL["entry"] = "sent"
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 2, "net_current": 2}])
+    reconciler.place_order("TMF", 1, exchange="president")
+    FILL.clear()
+    sent_legs.clear()
+    reconciler.place_order("TMF", -1, exchange="president", reduce_only=True)
+    check(sent_legs == [("TMF", "sell", 1, "reduce")] and pending()["TMFJ6"]["lots"] == 1
+          and pending()["TMFJ6"]["net_expected"] == 1,
+          "a close goes out while lots are parked; the parked lots stay, the expected net follows the close (2 → 1)")
+    op.place_futures_market_order = real_place
+    snapshot([])
+    api = use([ACK])
+    e = raises(op.PresidentError, lambda: reconciler.place_order("TMF", -1, exchange="president", reduce_only=True))
+    check(e is not None and not api.sent, "…and with nothing held the lib refuses the close before the broker (no reverse entry)", e)
+    op.place_futures_market_order = fake_place
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 1, "net_current": 1}])
+    gp()
+    check(pending() == {}, "cleanup: cleared at the expected net (the account after the close)")
+    # M1: net_before only from a snapshot that has caught up with the last send — else nothing is sent
+    json.dump({"TMFJ6": __import__("time").time()}, open(op.LAST_ORDER_PATH, "w"))
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 2, "net_current": 2}],
+             query_started_at=__import__("time").time() + 1)
+    sent_legs.clear()
+    r1 = reconciler.place_order("TMF", 1, exchange="president")
+    r2 = reconciler.place_order("TMF", -1, exchange="president", reduce_only=True)
+    check(r1 is False and r2 is False and sent_legs == [] and pending() == {} and "TMF" in reconciler._closes_deferred,
+          "snapshot not caught up with the last send: neither leg is sent nor parked this round (the lib's own check "
+          "would read a newer snapshot than net_before did); the deferred close is noted for the round")
+    open(op.LAST_ORDER_PATH, "w").write("{}")
+    reconciler._next_round()   # the daemon's next round: the deferral is gone
+    # a pending file that does not parse: unknown whether lots are parked → entries wait, closes go, one P1 row
+    open(reconciler.PENDING_SENT_PATH, "w").write("{not json")
+    n_err = len(errors())
+    sent_legs.clear()
+    r1 = reconciler.place_order("TMF", 1, exchange="president")
+    r2 = reconciler.place_order("TMF", 1, exchange="president")
+    check(r1 is False and r2 is False and sent_legs == [] and len(errors()) == n_err + 1
+          and errors()[-1].get("kind") == "tw_entry_hold" and "移除" not in errors()[-1]["error"]
+          and reconciler.PENDING_SENT_PATH not in errors()[-1]["error"],
+          "corrupt pending file: entries wait, one order_errors row per process", errors()[-1:])
+    reconciler.place_order("TMF", -1, exchange="president", reduce_only=True)
+    check(sent_legs == [("TMF", "sell", 1, "reduce")], "…closes still go")
+    gp()
+    check(open(reconciler.PENDING_SENT_PATH, encoding="utf-8").read() == "{not json" and len(errors()) == n_err + 1,
+          "…a reconcile round's read neither raises nor writes over the file")
+    os.remove(reconciler.PENDING_SENT_PATH)
+    sent_legs.clear()
+    reconciler.place_order("TMF", 1, exchange="president")
+    check(sent_legs == [("TMF", "buy", 1, "entry")], "…file removed: entries resume")
+    # the parking survives a process restart (it is only ever read from disk)
+    FILL["entry"] = "sent"
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 2, "net_current": 2}])
+    reconciler.place_order("TMF", 1, exchange="president")
+    FILL.clear()
+    import importlib as _il
+    _il.reload(reconciler)
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 3, "net_current": 3}])
+    gp()
+    check(pending() == {} and ledger_positions("president")["TMF"]["qty"] == 3.0 and audits("late_fill_adopted")[-1]["lots"] == 1,
+          "after a restart (module reloaded) the first round's read claims the parked lot")
+    # neither explanation fits three snapshots running → P1 (order_errors row) + HALT; the row stays, marked halted
+
+    def park_then_escalate():
+        FILL["entry"] = "sent"
+        snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 3, "net_current": 3}])
+        reconciler.place_order("TMF", 1, exchange="president")   # parked +1, expected 3
+        FILL.clear()
+        n_err, halts = len(errors()), len(audits("halt_tripped"))
+        for i in range(1, 4):
+            snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 7, "net_current": 7}],
+                     query_started_at=__import__("time").time() + president_vault.ORDER_SETTLE_S + i)
+            gp()
+            if i < 3:
+                check(not guard.halted() and len(errors()) == n_err and len(pending()["TMFJ6"]["reads"]) == i,
+                      f"unexplained read {i}/3: still waiting, no HALT, no order_error")
+        gp()  # the same snapshot again does not count as another read
+        return n_err, halts
+
+    def full_freeze_reason(text):   # HALT stops closes and stops too (lib/guard): the words must say so
+        return ("自動下單已全部暫停，平倉與停損也不會送" in text and "平倉照常" not in text and "closes still run" not in text
+                and "「啟動下單」" in text and "解除暫停" not in text and "已停止下單" not in text and "恢復下單" not in text)
+
+    n_err, halts = park_then_escalate()
+    e = guard.halt_info() or {}
+    check(guard.halted() and len(errors()) == n_err and "TMFJ6" in e.get("reason", "")
+          and "差額 Blave 不會處理" in e.get("reason", "") and "平掉" not in e.get("reason", "") and full_freeze_reason(e.get("reason", "")) and len(audits("halt_tripped")) == halts + 1
+          and audits("halt_tripped")[-1]["source"] == "reconciler" and pending()["TMFJ6"].get("halted") is True,
+          "the third distinct snapshot that fits neither: HALT by the reconciler (its reason the P1: a full freeze, "
+          "check the position, the difference is the user's (never flatten it), 啟動下單), no order_errors row beside it, the row kept as halted", e)
+    sent_legs.clear()
+    reconciler.place_order("TMF", 1, exchange="president")
+    check(sent_legs == [], "…and HALT holds the entry")
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 3, "net_current": 3}])   # the user flattened the lot in the app
+    gp()
+    check(pending() == {} and audits("unfilled_order_cleared")[-1]["contract"] == "TMFJ6",
+          "while halted, the account back at the expected net clears the row (the user flattened it in the app)")
+    guard.clear_halt("test")
+    n_err, halts = park_then_escalate()
+    check(guard.halted() and pending()["TMFJ6"].get("halted") is True and len(errors()) == n_err, "escalated again (setup)")
+    guard.clear_halt("test")
+    gp()
+    check(pending() == {} and audits("parked_order_dropped")[-1]["contract"] == "TMFJ6"
+          and ledger_positions("president")["TMF"]["qty"] == 3.0,
+          "HALT cleared with the row still unexplained: dropped as the user's, the book unchanged")
+    sent_legs.clear()
+    reconciler.place_order("TMF", 1, exchange="president")
+    check(sent_legs == [("TMF", "buy", 1, "entry")], "…entries resume")
+    # R1: a flip whose close was deferred (snapshot not caught up) sends no entry for that root this round
+    reconciler._next_round()
+    json.dump({"TMFJ6": __import__("time").time()}, open(op.LAST_ORDER_PATH, "w"))
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 3, "net_current": 3}],
+             query_started_at=__import__("time").time() + 1)
+    sent_legs.clear()
+    rc = reconciler.place_order("TMF", -3, exchange="president", reduce_only=True)
+    open(op.LAST_ORDER_PATH, "w").write("{}")   # the snapshot catches up between the two legs
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 3, "net_current": 3}])
+    re_ = reconciler.place_order("TMF", -1, exchange="president")
+    check(rc is False and re_ is False and sent_legs == [] and "TMF" in reconciler._closes_deferred,
+          "close deferred → the same round's entry for that root waits too, even on a caught-up snapshot")
+    reconciler._next_round()
+    reconciler.place_order("TMF", -1, exchange="president")
+    check(sent_legs == [("TMF", "sell", 1, "entry")] and not reconciler._closes_deferred,
+          "…next round the deferral is gone and the entry goes")
+    # R2: a close that comes back unfilled on a halted row restarts the baseline from this snapshot
+    n_err, halts = park_then_escalate()                     # parked +1 vs expected 3, account 7 → halted
+    FILL["reduce"] = "sent"
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 7, "net_current": 7}])
+    reconciler.place_order("TMF", -1, exchange="president", reduce_only=True)
+    FILL.clear()
+    p = pending()["TMFJ6"]
+    check(p["lots"] == -1 and p["net_expected"] == 7 and "halted" not in p and p["reads"] == [] and len(p["legs"]) == 2
+          and audits("order_unfilled_parked")[-1]["rebased"] is True,
+          "the unfilled close on a halted row: baseline reset to this snapshot's net (7), only the new lot tracked", p)
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 6, "net_current": 6}])
+    gp()
+    check(pending() == {} and audits("late_fill_adopted")[-1]["lots"] == -1 and ledger_positions("president")["TMF"]["qty"] == 2.0,
+          "…and the close's late fill is claimed against the new baseline (book 3 → 2)")
+    guard.clear_halt("test")
+    for f in ("manager/ledger_seed.json", "manager/orders.jsonl"):
+        if os.path.exists(f):
+            os.remove(f)
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 2, "net_current": 2}])
+
+    # ── a late-fill claim at every failure point: booked exactly once, never lost silently ──
+    # (audits v035-capital-park P1-1, v035-pres-claim-fix P1-1/P2-1/P2-3). The claim books under
+    # the row's park id, then drops the row; any failure keeps the row for the next round.
+    import builtins
+    import lib.portfolio as _pf
+
+    def book_qty():
+        return (ledger_positions("president").get("TMF") or {}).get("qty") or 0.0
+
+    acct = [0]
+
+    def park_one():
+        FILL["entry"] = "sent"
+        n = acct[0]
+        snapshot([{"root": "TMF", "productid": "TMFJ6", "net": n, "net_current": n}] if n else [])
+        reconciler.place_order("TMF", 1, exchange="president")
+        FILL.clear()
+        acct[0] = n + 1
+        snapshot([{"root": "TMF", "productid": "TMFJ6", "net": n + 1, "net_current": n + 1}])
+        return book_qty()
+
+    def failing_round(exc):
+        try:
+            gp()
+        except exc as e:
+            return e
+        except BaseException as e:  # noqa: B036 — a different failure is a test failure
+            return ("unexpected", e)
+        return None
+
+    def adopted():
+        return len(audits("late_fill_adopted"))
+
+    real_save = reconciler._save_pending_sent
+
+    # 1. the park file refuses the save after the line is booked
+    q0, a0 = park_one(), adopted()
+
+    def locked(_pending):
+        raise PermissionError(13, "locked (fake)")
+
+    reconciler._save_pending_sent = locked
+    e = failing_round(PermissionError)
+    reconciler._save_pending_sent = real_save
+    check(e is None and book_qty() == q0 + 1 and "TMFJ6" in pending() and adopted() == a0 + 1,
+          "save refused after booking: the round goes on (not a read failure), booked once, row still on disk",
+          (e, book_qty(), pending()))
+    gp()
+    check(pending() == {} and book_qty() == q0 + 1 and audits("late_fill_already_booked"),
+          "…next round: the park id is in the book, the row is dropped, not booked again", book_qty())
+
+    # 2. killed between the booked line and the save
+    q0 = park_one()
+    state_ = {"n": 0}
+
+    def killed_on_save(_pending):
+        state_["n"] += 1
+        if state_["n"] == 1:
+            raise KeyboardInterrupt("killed after the book line (fake)")
+        return real_save(_pending)
+
+    reconciler._save_pending_sent = killed_on_save
+    e = failing_round(KeyboardInterrupt)
+    reconciler._save_pending_sent = real_save
+    gp()
+    check(isinstance(e, KeyboardInterrupt) and pending() == {} and book_qty() == q0 + 1 and not guard.halted(),
+          "killed after booking, before the save: next round drops the row by its id, one lot booked", (e, book_qty()))
+
+    # 3. killed before the line is written
+    q0 = park_one()
+    real_book = _pf.book_late_fill
+
+    def killed_on_book(*a, **k):
+        raise KeyboardInterrupt("killed before the book line (fake)")
+
+    _pf.book_late_fill = killed_on_book
+    e = failing_round(KeyboardInterrupt)
+    _pf.book_late_fill = real_book
+    check(isinstance(e, KeyboardInterrupt) and "TMFJ6" in pending() and book_qty() == q0,
+          "killed before booking: the row stays, nothing booked", (e, book_qty(), pending()))
+    gp()
+    check(pending() == {} and book_qty() == q0 + 1, "…next round books it once", book_qty())
+
+    # 4. the book cannot be read before the line is written (book_late_fill's ledger_book)
+    q0, a4 = park_one(), adopted()
+    n_err, before_rows = len(errors()), errors()[-1:]
+    real_lb = _pf.ledger_book
+
+    def unreadable(*a, **k):
+        raise PermissionError(13, "orders.jsonl locked (fake)")
+
+    _pf.ledger_book = unreadable
+    e = failing_round(PermissionError)
+    _pf.ledger_book = real_lb
+    reason = (guard.halt_info() or {}).get("reason", "")
+    check(isinstance(e, PermissionError) and guard.halted() and "記不進帳本" in reason and full_freeze_reason(reason)
+          and errors()[-1:] == before_rows
+          and "TMFJ6" in pending() and book_qty() == q0 and adopted() == a4,
+          "book unreadable: HALT (reason: a full freeze, 啟動下單), no order_errors row, raised, row kept, no late_fill_adopted",
+          (e, reason, errors()[-1:]))
+    guard.clear_halt("test")
+    gp()
+    check(pending() == {} and book_qty() == q0 + 1, "…after resume the next round books it once", book_qty())
+
+    # 5. the append is refused (full disk)
+    def disk_full(path, mode="r", *a, **k):
+        if str(path).endswith("orders.jsonl") and "a" in mode:
+            raise OSError(28, "No space left on device (fake)")
+        return builtins.open(path, mode, *a, **k)
+
+    q0, a5 = park_one(), adopted()
+    _pf.open = disk_full
+    try:
+        e = failing_round(OSError)
+    finally:
+        del _pf.open
+    check(isinstance(e, OSError) and guard.halted() and "TMFJ6" in pending() and book_qty() == q0 and adopted() == a5,
+          "append refused: HALT, raised, row kept, nothing booked, no late_fill_adopted", (e, book_qty(), pending()))
+    guard.clear_halt("test")
+    gp()
+    check(pending() == {} and book_qty() == q0 + 1, "…after resume booked once", book_qty())
+
+    # 6. append refused AND the HALT file refused: only this process is halted; after a restart the
+    #    row is still there, so the fill is booked then instead of being lost with the HALT
+    q0 = park_one()
+    real_halt_path = guard.HALT_PATH
+    open("state/halt_blocker", "w").write("")
+    guard.HALT_PATH = "state/halt_blocker/HALT"
+    _pf.open = disk_full
+    try:
+        e = failing_round(OSError)
+    finally:
+        del _pf.open
+        guard.HALT_PATH = real_halt_path
+        os.remove("state/halt_blocker")
+    check(isinstance(e, OSError) and guard._halt_flag and "TMFJ6" in pending() and book_qty() == q0,
+          "append and HALT file both refused: halted in memory, row kept", (e, pending()))
+    guard._halt_flag = False  # the restart
+    gp()
+    check(pending() == {} and book_qty() == q0 + 1, "…after a restart the row is booked once", book_qty())
+
+    # 7. save refused after booking, then a close of the same contract comes back 'sent' in that
+    #    round: it gets a row of its own, not merged into the booked one (which next round drops)
+    q0 = park_one()
+    reconciler._save_pending_sent = locked
+    e = failing_round(PermissionError)
+    reconciler._save_pending_sent = real_save
+    n = acct[0]
+    FILL["reduce"] = "sent"
+    reconciler.place_order("TMF", -1, exchange="president", reduce_only=True)
+    FILL.clear()
+    row7 = pending().get("TMFJ6") or {}
+    check(e is None and book_qty() == q0 + 1 and row7.get("lots") == -1 and len(row7.get("legs") or []) == 1,
+          "a close parked after a booked-but-unsaved claim opens a new row (−1, one leg)", row7)
+    acct[0] = n - 1  # the close filled late
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": n - 1, "net_current": n - 1}] if n - 1 else [])
+    gp()
+    check(pending() == {} and book_qty() == q0 and not guard.halted(),
+          "…next round books the close's late fill: book back to where it was", (pending(), book_qty()))
+
+    # 8. the park file refuses every claim save: one order_errors row on the third round, not before
+    q0 = park_one()
+    reconciler._save_pending_sent = locked
+    seen = []
+    for _ in range(reconciler.CLAIM_SAVE_FAILS_MAX):
+        failing_round(PermissionError)
+        seen.append(len([x for x in errors() if x.get("kind") == "tw_entry_hold" and "存不進紀錄" in x.get("error", "")
+                        and "平倉照常" in x["error"] and reconciler.PENDING_SENT_PATH not in x["error"]]))
+    reconciler._save_pending_sent = real_save
+    check(seen == [0] * (reconciler.CLAIM_SAVE_FAILS_MAX - 1) + [1] and book_qty() == q0 + 1,
+          "park file refused three rounds in a row: one order_errors row on the third, booked once", seen)
+    gp()
+    check(pending() == {} and book_qty() == q0 + 1, "…the file takes it again: row dropped by its id")
+    # …and that successful save reset the count: three more refused rounds give one more row
+    def save_fail_rows():
+        return [x.get("ts") for x in errors() if x.get("kind") == "tw_entry_hold" and "存不進紀錄" in x.get("error", "")
+                        and "平倉照常" in x["error"] and reconciler.PENDING_SENT_PATH not in x["error"]]
+
+    q0 = park_one()
+    before = save_fail_rows()
+    reconciler._save_pending_sent = locked
+    seen = []
+    for _ in range(reconciler.CLAIM_SAVE_FAILS_MAX):
+        failing_round(PermissionError)
+        seen.append(len(set(save_fail_rows()) - set(before)))
+    reconciler._save_pending_sent = real_save
+    gp()
+    check(seen == [0] * (reconciler.CLAIM_SAVE_FAILS_MAX - 1) + [1],
+          "after a save that went through, the count starts over: one new row on the third refusal", seen)
+
+    # 9. booked-but-unsaved row, then a close parks onto it while orders.jsonl is unreadable: whether
+    #    the row was booked is unknown, so the merge is told and HALTed (not silent)
+    q0 = park_one()
+    reconciler._save_pending_sent = locked
+    failing_round(PermissionError)
+    reconciler._save_pending_sent = real_save
+    n = acct[0]
+    real_lfb = _pf.late_fill_booked
+
+    def lfb_locked(_pid):
+        raise PermissionError(13, "orders.jsonl locked (fake)")
+
+    _pf.late_fill_booked = lfb_locked
+    FILL["reduce"] = "sent"
+    reconciler.place_order("TMF", -1, exchange="president", reduce_only=True)
+    FILL.clear()
+    _pf.late_fill_booked = real_lfb
+    reason = (guard.halt_info() or {}).get("reason", "")
+    check(guard.halted() and "確認不了" in reason and full_freeze_reason(reason)
+          and not any("確認不了" in x.get("error", "") for x in errors()) and audits("order_unfilled_park_unverified"),
+          "a leg parked onto a row whose booking can't be read: HALT (reason: a full freeze), no order_errors row", reason)
+    guard.clear_halt("test")
+    acct[0] = n - 1
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": n - 1, "net_current": n - 1}] if n - 1 else [])
+    gp()
+    guard.clear_halt("test")
+    for f in ("manager/ledger_seed.json", "manager/orders.jsonl"):
+        if os.path.exists(f):
+            os.remove(f)
+    snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 2, "net_current": 2}])
+
     FILL.clear()
     sent_legs.clear()
     reconciler.place_order("TMF", 0.4, exchange="president")
@@ -891,6 +1710,10 @@ try:
           and len(errs) == n_err,
           "an unknown status stays 'unknown' in the result but never reaches order_errors "
           "(every row there is a P1 order_error on the platform)", r)
+    check(pending()["TMFJ6"]["lots"] == 1 and pending()["TMFJ6"]["legs"][-1]["status"] == "unknown",
+          "…its unfilled lot is parked like a 'sent' one")
+    gp()  # the flat snapshot: not filled → cleared
+    check(pending() == {}, "…and cleared by the next reconcile round's snapshot the same way")
     op.place_futures_market_order = fake_place
     json.dump({"TMFJ6": __import__("time").time()}, open(op.LAST_ORDER_PATH, "w"))
     snapshot([{"root": "TMF", "productid": "TMFJ6", "net": 2, "net_current": 2}],
@@ -986,6 +1809,12 @@ UNREACHED = {
     "place_limit_order": "auto-wire (absent = chase falls back to market)", "get_order": "auto-wire",
     "get_bbo": "auto-wire", "get_position_mode": "auto-wire", "_position_mode": "auto-wire",
     "_position_rows": "auto-wire", "get_open_orders": "auto-wire / close_symbol (perp only)",
+    "sweep_orphan_stops": "auto-wire (optional, hasattr — StockCoin's orphan STOP sweep)",
+    "resize_protective_orders": "auto-wire, venue_traits fixed_qty_stops only (venue_wiring.resize_protection)",
+    "stop_alignment": "auto-wire, fixed_qty_stops only (venue_wiring.resize_protection, getattr)",
+    "settle_rejected": "auto-wire, fixed_qty_stops only (venue_wiring._rejected_stops, behind rejected_stops)",
+    "canonical_symbol": "auto-wire, fixed_qty_stops only (venue_wiring._rejected_stops, behind rejected_stops)",
+    "resolve_unknown_order": "venue_wiring.query_parked_order (optional, hasattr — falls back to get_order)",
     # spot inventory: a futures account has none
     "get_spot_balances": "spot", "get_spot_price": "spot", "place_spot_market_order": "spot",
     "place_spot_limit_order": "spot", "cancel_spot_order": "spot", "get_spot_order": "spot",
@@ -1007,8 +1836,10 @@ from lib import order_capital  # noqa: E402
 import inspect  # noqa: E402
 cap = {n for n, f in inspect.getmembers(order_capital, inspect.isfunction)
        if not n.startswith("_") and f.__module__ == "lib.order_capital"}
-# securities are out of scope; reset_session drops capital's process-wide login — president has none
-NOT_FUTURES = {"place_stock_order", "place_odd_lot_order", "place_after_hours_odd_lot_order", "reset_session"}
+# securities are out of scope; reset_session / restart_needed are about capital's process-wide
+# SKCOM login (and its 9997 limit) — president has none
+NOT_FUTURES = {"place_stock_order", "place_odd_lot_order", "place_after_hours_odd_lot_order", "reset_session",
+               "restart_needed"}
 check(cap - NOT_FUTURES <= set(dir(op)), "order_president has order_capital's futures interface",
       sorted(cap - NOT_FUTURES - set(dir(op))))
 

@@ -3,9 +3,11 @@
 # Universe: 台股藍籌 20 支（跨產業）
 # Signal:   60 日價格動能排名，每週選前 5 名等權配置
 # Rebalance: 每週第一個交易日(收盤定權重、隔日開盤成交)
-# Data wait: on the desktop each listed stock not yet cached takes ~36 s per year of daily bars (TWSE, one month
-#           per request). UNIVERSE × years since START is the wait — tell the user before running; over ~25 min,
-#           start with a later START (what is fetched stays cached).
+# Data wait: one fetch_twstock_wide call, Blave CDN first — over 40 ids it reads the whole-market year files (the first run
+#           downloads each year since START once; they stay cached). Only when a ⚠️ line says the exchange path served
+#           them (CDN down) does each stock take ~36 s per year (TWSE, one month per request): then UNIVERSE × years
+#           since START is the wait — tell the user before running; over ~25 min, start with a later START (what is
+#           fetched stays cached).
 
 import sys
 from pathlib import Path
@@ -16,7 +18,7 @@ STRATEGY_NAME = "twstock_momentum"
 INTERVAL      = "1d"
 START         = "2015-01-01"
 END           = None
-FEE           = 0.003          # 單邊(per side):手續費 0.1425% ×2 + 證交稅 0.3%(賣方)平均 ≈ 0.29%
+FEE           = 0.005          # 單邊(per side):Blave 台股預設 0.5%,已含手續費、證交稅、滑價(偏保守,references/trading-costs.md)
 
 MOM_WINDOW     = 120           # 動能回望窗格（交易日）
 TOP_N          = 30            # 每週持有前 N 名
@@ -122,22 +124,16 @@ def _rebalance_mask(idx, freq='W'):
 
 # ── fetch_data ────────────────────────────────────────────────────────────────
 def fetch_data(hdrs):
-    import pandas as pd
-    from lib.data import fetch_twstock_price_adj
+    from lib.data import fetch_twstock_wide
 
-    closes, opens = {}, {}
-    for sid in UNIVERSE:
-        try:
-            price = fetch_twstock_price_adj(sid, START, END, hdrs)
-            closes[sid] = price['Close']
-            opens[sid]  = price['Open']
-        except Exception as e:
-            print(f"  skip {sid}: {e}")
+    # Not caught: BatchIncomplete fails a backtest, and a live tick alerts fetch_error and
+    # retries — never a ranking on a partial universe. An id no source has is simply absent.
+    w = fetch_twstock_wide(UNIVERSE, START, END, hdrs)   # {'Open': date × stock, 'Close': date × stock}
 
-    close_df = pd.DataFrame(closes).sort_index().dropna(how='all')
+    close_df = w['Close'].dropna(how='all')
     if close_df.empty:
         raise RuntimeError("fetch_data: no price data — check UNIVERSE, credentials, and START/END dates")
-    open_df  = pd.DataFrame(opens).reindex(close_df.index)
+    open_df  = w['Open'].reindex(close_df.index)
     return close_df, open_df
 
 

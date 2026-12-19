@@ -23,15 +23,34 @@ Login failures leave this module as a CLASS only (PASSWORD, CERT, CERT_MISMATCH,
 UNKNOWN, TIMEOUT, MAINTENANCE — display only), never the broker's text: when the
 certificate does not match the account, the SDK's message is
 f"{national id} {certificate json}". Every broker string that is passed on goes
-through sanitize() first.
+through sanitize() first. The one kept is an UNKNOWN stop's "detail" (below); classify()
+sends any text with an id shape to CERT_MISMATCH, so that one never holds an id.
 
 統一 locks an account after three wrong logins, so a failed login STOPS logging in
 on this machine: any failure (MAINTENANCE aside — that is never attempted) writes
 state/president_login_stop.json with its class, and every later login refuses
 with STOPPED without contacting the broker — the worker, the order lib, a flatten.
 Only an explicit login (`president_worker.py --once`, the user's 「確認登入」)
-tries again, once per press, and a login that passes removes the stop. There is
-no automatic retry of any kind (Wei 2026-10-07).
+tries again, once per press, and a login that passes removes the stop. One exception
+(Wei 11-16): the user's own close sent outside the trading window (`off_hours`) — an
+UNKNOWN or TIMEOUT refusal then reads as the market being shut and writes no stop; a
+password or certificate refusal stops as always.
+
+One exception (Wei 2026-11-05): a TIMEOUT — the broker unreachable or silent — writes no
+stop the first time in a row; the LoginError carries `retry` and the caller may try once
+more. The second TIMEOUT in a row stops like any other failure; any login that passes
+resets the count (state/president_login_timeouts.json, shared by the worker and the order
+lib). A timeout may have delivered the password (unitrade sends it in its first request
+and folds connect and read timeouts into one "Timeout"), so this spends at most two of
+統一's three tries before the stop, and leaves the third to the user's 「確認登入」.
+
+An UNKNOWN stop keeps the broker's text, sanitized, under "detail" in the stop file —
+local only: the platform report copies kind and at, nothing else.
+
+Every order waits on that press, so the stop itself is the user's P1
+(venue_login_blocked, notifications.md): once per stop, carrying the class only. An explicit
+login that fails is not: the user is looking at the answer. notify_stopped records it in the
+stop file; an append that failed is retried from the reconciler's round.
 
 Desktop app (Windows): there is no vault file. The app keeps the trading and
 certificate passwords in the OS's encrypted store and hands them to the local
@@ -53,7 +72,32 @@ import re
 import secrets
 import time
 from datetime import datetime, time as dtime, timedelta, timezone
+from contextlib import contextmanager
 from urllib.parse import urlparse
+
+try:
+    import fcntl
+    msvcrt = None
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+
+try:
+    if __package__ == "lib":  # never a same-named file elsewhere on sys.path
+        from lib.winreplace import atomic_replace
+    else:  # run as a script: lib/ is sys.path[0]
+        from winreplace import atomic_replace
+except ImportError:  # half-updated workspace (lib/winreplace.py not landed): plain replace
+    atomic_replace = os.replace
+try:
+    if __package__ == "lib":  # never a same-named file elsewhere on sys.path
+        from lib.winreplace import load_json
+    else:  # run as a script: lib/ is sys.path[0]
+        from winreplace import load_json
+except ImportError:  # half-updated workspace (lib/winreplace.py without load_json): no read retry
+    def load_json(path, **open_kw):
+        with open(path, **open_kw) as f:
+            return json.load(f)
 
 _WS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENV_PATH = os.path.join(_WS, ".env")
@@ -72,6 +116,11 @@ LOGIN_MAINTENANCE = (dtime(5, 30), dtime(5, 50))
 _SECRETS = ("president_password", "president_ca_password")
 # a failed login stops further logins until the user confirms one (see the docstring)
 STOP = os.path.join(_WS, "state", "president_login_stop.json")
+TIMEOUTS_BEFORE_STOP = 2
+
+
+def _timeouts_path():
+    return os.path.join(os.path.dirname(STOP), "president_login_timeouts.json")  # beside STOP, wherever it points
 # How long after a send the worker's next read must START before it counts as
 # showing that send (order lib close check, reconciler Read-Your-Writes). An IOC
 # market order is filled or killed at the exchange within the second; what is
@@ -148,10 +197,12 @@ class LoginError(RuntimeError):
                    "(統一 locks the account after three wrong logins)",
         "NON_TEST_SERVER": "the server is not a test server and production is not switched on",
         "UNKNOWN": "the broker refused the login",
+        "BUSY": "another login on this machine is still running — not attempted",
     }
 
-    def __init__(self, kind):
+    def __init__(self, kind, retry=False):
         self.kind = kind
+        self.retry = retry
         super().__init__(f"統一期貨 login failed: {kind} — {self.TEXT.get(kind, '')}")
 
 
@@ -184,7 +235,8 @@ def classify(text):
                             "SSLError", "CERTIFICATE_VERIFY_FAILED", "Max retries", "ConnectionError")) \
             or s.strip() == "Timeout" or "timed out" in s.lower():
         return "TIMEOUT"
-    if any(t in s for t in ("密碼", "查無此使用者", "使用者密碼未設定")):
+    # [SP000101] wrong password, [AG000005] no such login id (統一's own FAQ, PFCEC/unitrade)
+    if any(t in s for t in ("密碼", "查無此使用者", "使用者密碼未設定", "[SP000101]", "[AG000005]")):
         return "PASSWORD"
     return "UNKNOWN"
 
@@ -308,13 +360,77 @@ def replace_json(path, obj):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(obj, f)
-        os.replace(tmp, path)
+        atomic_replace(tmp, path)
     except BaseException:
         try:
             os.remove(tmp)
         except OSError:
             pass
         raise
+
+
+def park_side(path):
+    """A park file's side file: what the park file itself refused (manager/reconciler
+    _keep_outside), by key — a row it lacks, or a settled mark (park_settled) for a row it still
+    holds and the claim settled. Laid over the park file by park_merge; dropped by the next save
+    the park file takes."""
+    return path + ".unsaved"
+
+
+def _first_sent(row):
+    legs = row.get("legs") if isinstance(row, dict) else None
+    return legs[0].get("at") if legs and isinstance(legs[0], dict) else None
+
+
+def park_settled(row):
+    """The mark that hides `row` of the park file: it names the row by its first leg's send time
+    (the reconciler's park id), so a side file left behind never hides a row parked later under
+    the same key. None when the row has no such time: it cannot be told from a later one."""
+    at = _first_sent(row)
+    return None if at is None else {"settled": at}
+
+
+def park_is_settled(v):
+    return isinstance(v, dict) and set(v) == {"settled"}
+
+
+def park_merge(main, outside):
+    """The park file's rows with the outside layer over them: a row replaces the key's row, a
+    settled mark removes the one row it names and nothing else. A side file can be left behind
+    (os.remove refused, a kill between the save and the remove), so neither may touch a row the
+    park file took later: a row parked after the outside one (a later first send) stays.
+    Anything else in the outside layer → ValueError (what it stands for is unknown)."""
+    rows = dict(main)
+    for k, v in outside.items():
+        if park_is_settled(v):
+            if k in rows and _first_sent(rows[k]) == v["settled"]:
+                del rows[k]
+        elif isinstance(v, dict):
+            mine, theirs = _first_sent(v), _first_sent(rows.get(k))
+            if mine is not None and theirs is not None and theirs > mine:
+                continue
+            rows[k] = v
+        else:
+            raise ValueError(f"{k}: not a parked row")
+    return rows
+
+
+def park_layer(path):
+    """One of the two files as a dict, None when it is not there. There and not readable as a
+    JSON object → OSError / ValueError: what it holds is unknown, never "nothing"."""
+    try:
+        d = load_json(path, encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    if not isinstance(d, dict):
+        raise ValueError(f"{path} is not a JSON object")
+    return d
+
+
+def park_rows(path):
+    """The parked rows as a process other than the reconciler reads them (flatten): the park
+    file with its side file laid over it. OSError / ValueError when either does not read."""
+    return park_merge(park_layer(path) or {}, park_layer(park_side(path)) or {})
 
 
 def stopped():
@@ -329,18 +445,72 @@ def stopped():
     return str(st.get("kind") or "UNKNOWN") if isinstance(st, dict) else "UNKNOWN"
 
 
-def _stop(kind):
+def _stop(kind, explicit=False, detail=None):
+    stop = {"kind": kind, "at": int(time.time())}
+    if kind == "UNKNOWN" and detail:
+        stop["detail"] = sanitize(detail)
+    if explicit:
+        stop["notified"] = True
     try:
-        replace_json(STOP, {"kind": kind, "at": int(time.time())})
+        replace_json(STOP, stop)
     except OSError:
+        pass
+    if not explicit:
+        notify_stopped()
+
+
+def _held_rows():
+    """The last snapshot's rows as 'TXFK6 +2', or None when it has none to give: the worker
+    replaces it with ok=false right after a failed login, and a retried notice comes later."""
+    try:
+        rows = load_json(os.path.join(_WS, "state", "president_account.json"), encoding="utf-8").get("positions")
+        return [f"{str(r['productid'])[:12]} {int(r['net']):+d}" for r in rows][:10] if rows else None
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return None
+
+
+def notify_stopped(min_age=0):
+    """The standing stop's P1, once. `min_age`: the reconciler's retry leaves the writer of a
+    stop this long to send it itself. Never raises: a notice must not cost a login path."""
+    try:
+        st = load_json(STOP, encoding="utf-8")
+        if not isinstance(st, dict) or st.get("notified") or time.time() - float(st.get("at") or 0) < min_age:
+            return
+        if __package__ == "lib":
+            from lib.events import emit
+        else:  # run as a script: lib/ is sys.path[0]
+            from events import emit
+        if emit("venue_login_blocked", venue="president", reason=str(st.get("kind") or "UNKNOWN"),
+                positions=_held_rows()) is not None:
+            replace_json(STOP, dict(st, notified=True))
+    except (OSError, ValueError, TypeError, ImportError):
         pass
 
 
 def _clear():
+    for path in (STOP, _timeouts_path()):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _timeout_stops():
+    """Count one more TIMEOUT in a row; True when it is the one that stops. A count that
+    cannot be read or written stops: an unknown count must not buy another try."""
     try:
-        os.remove(STOP)
+        n = int(load_json(_timeouts_path(), encoding="utf-8").get("count") or 0)
+    except FileNotFoundError:
+        n = 0
+    except (OSError, ValueError, AttributeError, TypeError):
+        return True
+    if n + 1 >= TIMEOUTS_BEFORE_STOP:
+        return True
+    try:
+        replace_json(_timeouts_path(), {"count": n + 1, "at": int(time.time())})
     except OSError:
-        pass
+        return True
+    return False
 
 
 def in_login_maintenance(now=None):
@@ -348,8 +518,72 @@ def in_login_maintenance(now=None):
     return LOGIN_MAINTENANCE[0] <= t < LOGIN_MAINTENANCE[1]
 
 
+# The only hours this machine logs in to 統一 (Mon–Fri, Taipei, the machine's own clock): 15 min
+# before each open to 15 min after each close. The worker holds its session only inside one; an
+# order outside one is refused before its login (lib/order_president) — a login after hours is
+# what 2026-11-05's refused re-login was, and a failed login stops every later order.
+DAY_WINDOW = (dtime(8, 30), dtime(14, 0))
+NIGHT_WINDOW = (dtime(14, 45), dtime(5, 15))
+
+
+def session_window(now=None):
+    """Start of the trading window `now` falls in (its scheduled login), or None — after
+    hours and weekends. Holidays are not known here: a holiday window logs in and reads."""
+    now = (now or datetime.now(TAIPEI)).astimezone(TAIPEI)
+    t, today = now.time(), now.date()
+    at = lambda d, hm: datetime.combine(d, hm, tzinfo=TAIPEI)  # noqa: E731
+    if now.weekday() < 5 and DAY_WINDOW[0] <= t < DAY_WINDOW[1]:
+        return at(today, DAY_WINDOW[0])
+    if now.weekday() < 5 and t >= NIGHT_WINDOW[0]:
+        return at(today, NIGHT_WINDOW[0])
+    yesterday = today - timedelta(days=1)
+    if t < NIGHT_WINDOW[1] and yesterday.weekday() < 5:
+        return at(yesterday, NIGHT_WINDOW[0])
+    return None
+
+
 # ── the one login path (worker and order lib) ────────────────────────────────
 LOGIN_TIMEOUT_S = 30
+# a holder runs one login: up to LOGIN_TIMEOUT_S, twice that when it hangs and is joined again
+LOGIN_LOCK_WAIT_S = 2 * LOGIN_TIMEOUT_S + 15
+
+
+@contextmanager
+def _login_lock(wait_s=None):
+    """One login at a time on this machine (worker, orders, 「確認登入」): the STOP and the
+    TIMEOUT count are read after the previous login wrote them, so two logins in flight can
+    never spend a third try together. An OS lock (flock / msvcrt): the OS drops it when its
+    holder dies. LoginError("BUSY") — no stop — when it is not free in time."""
+    path = os.path.join(os.path.dirname(STOP), "president_login.lock")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    deadline = time.time() + (LOGIN_LOCK_WAIT_S if wait_s is None else wait_s)
+    try:
+        while True:
+            try:
+                if fcntl:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.time() > deadline:
+                    raise LoginError("BUSY")
+                time.sleep(0.1)
+        try:
+            yield
+        finally:
+            try:
+                if fcntl:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                else:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
 
 
 class _CwdOs:
@@ -378,7 +612,7 @@ def _pin_sdk_logs(log_dir):
             mod.os = proxy
 
 
-def login(creds, log_dir, explicit=False):
+def login(creds, log_dir, explicit=False, off_hours=False):
     """A logged-in Unitrade, or LoginError. The caller MUST logout() in a
     finally: the SDK starts non-daemon threads (logger, sockets) at login and a
     process that exits without logout() hangs on them forever — failed logins
@@ -386,17 +620,30 @@ def login(creds, log_dir, explicit=False):
     logged out here on every failure path.
 
     A failure stops logins (STOP); after that only `explicit` (the user's
-    「確認登入」 through president_worker --once) contacts the broker again."""
-    import threading
+    「確認登入」 through president_worker --once) contacts the broker again.
 
+    `off_hours`: the user's own close sent outside 統一's trading window (order_president,
+    Wei 11-16). A refusal the broker may give only because it is shut (UNKNOWN, TIMEOUT) writes
+    no stop and counts no timeout — the close is reported as refused by a shut market; a
+    password or certificate refusal stops logins as always (統一 locks after three)."""
     if in_login_maintenance():
         raise LoginError("MAINTENANCE")
+    with _login_lock():
+        return _login_locked(creds, log_dir, explicit, off_hours)
+
+
+OFF_HOURS_KINDS = ("UNKNOWN", "TIMEOUT")
+
+
+def _login_locked(creds, log_dir, explicit, off_hours=False):
+    import threading
+
     if not explicit and stopped():
         raise LoginError("STOPPED")
     if not _pfx_readable(creds.get("ca_path")):
         # the SDK sends the password before it opens the certificate: an unreadable
         # .pfx would spend a broker login try for nothing
-        _stop("CERT")
+        _stop("CERT", explicit)
         raise LoginError("CERT")
 
     from unitrade.unitrade import Unitrade
@@ -416,20 +663,26 @@ def login(creds, log_dir, explicit=False):
     t.start()
     t.join(LOGIN_TIMEOUT_S)
     try:
+        text = None
         if t.is_alive():
-            _stop("TIMEOUT")
-            raise LoginError("TIMEOUT")
-        if "exc" in box:
-            kind = classify(f"{type(box['exc']).__name__} {box['exc']}")
-            _stop(kind)
-            raise LoginError(kind)
-        resp = box["resp"]
-        if not resp.ok:
-            kind = classify(resp.error)
-            _stop(kind)
+            kind = "TIMEOUT"
+        elif "exc" in box:
+            text = f"{type(box['exc']).__name__} {box['exc']}"
+            kind = classify(text)
+        elif not box["resp"].ok:
+            text = str(box["resp"].error)
+            kind = classify(text)
+        else:
+            kind = None
+        if kind is not None:
+            if off_hours and kind in OFF_HOURS_KINDS:
+                raise LoginError(kind)
+            if kind == "TIMEOUT" and not explicit and not _timeout_stops():
+                raise LoginError(kind, retry=True)
+            _stop(kind, explicit, text)
             raise LoginError(kind)
         if not creds["live"] and api.test_mode is not True:
-            _stop("UNKNOWN")
+            _stop("UNKNOWN", explicit)
             raise LoginError("NON_TEST_SERVER")
         _clear()
         return api

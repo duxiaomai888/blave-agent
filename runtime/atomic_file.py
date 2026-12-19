@@ -10,8 +10,15 @@ log tails). Audit 2026-10-02 N1, runtime side.
 existing name, symlink or not), writes it, and `os.replace`s it over `path` —
 replace swaps the directory entry, so a symlink at `path` is replaced, not
 written through. Only a temp this call created is ever removed.
+
+On Windows the replace is retried for about 1.25 s on PermissionError (WinError 5): a reader
+that opened the target without FILE_SHARE_DELETE (CPython's open, Defender scanning the file)
+makes it fail for milliseconds, and a lost status write strands whatever flag it was clearing.
+The reader's side of that window (open() while another process's replace swaps the file) raises
+PermissionError too: read_retry / load_json wait it out with the same delays.
 """
 import contextlib
+import json
 import os
 import re
 import secrets
@@ -21,6 +28,80 @@ import time
 
 _FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
 
+# = lib/winreplace.REPLACE_RETRY_DELAYS (lib/ and runtime/ ship on separate channels). POSIX: no retry.
+REPLACE_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4, 0.5) if os.name == "nt" else ()
+
+
+def replace_retry(src, dst):
+    for delay in REPLACE_RETRY_DELAYS:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    os.replace(src, dst)
+
+
+def read_retry(read, *args, **kwargs):
+    """= lib/winreplace.read_retry. Only PermissionError: a missing file stays FileNotFoundError."""
+    for delay in REPLACE_RETRY_DELAYS:
+        try:
+            return read(*args, **kwargs)
+        except PermissionError:
+            time.sleep(delay)
+    return read(*args, **kwargs)
+
+
+def _load_json(path, open_kw):
+    with open(path, **open_kw) as f:
+        return json.load(f)
+
+
+def load_json(path, **open_kw):
+    """json.load(open(path, **open_kw)), the open inside the retry."""
+    return read_retry(_load_json, path, open_kw)
+
+
+def load_json_for_update(path, **open_kw):
+    """The JSON object a read-modify-write starts from: {} when the file does not exist; a file
+    that does not parse or is not an object is set aside as <path>.corrupt and {} returned (it
+    would otherwise block every later write); still locked after the retries → raises, write
+    nothing."""
+    try:
+        doc = load_json(path, **open_kw)
+    except FileNotFoundError:
+        return {}
+    except ValueError:
+        doc = None
+    if isinstance(doc, dict):
+        return doc
+    replace_retry(path, path + ".corrupt")
+    return {}
+
+
+def _read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def read_bytes(path):
+    return read_retry(_read_bytes, path)
+
+
+def _read_head(path, n):
+    with open(path, "rb") as f:
+        return f.read(n)
+
+
+def read_version(path):
+    """A VERSION file's text, None when missing, unreadable or empty. Only the first 64 bytes:
+    the workspace one is agent-writable and read on every report. utf-8-sig: a BOM left by a
+    Windows editor would otherwise make the version look invalid to the api."""
+    try:
+        return read_retry(_read_head, path, 64).decode("utf-8-sig").strip() or None
+    except (OSError, ValueError):
+        return None
+
 
 @contextlib.contextmanager
 def replacing(path, mode="w", *, perm=None, prepare=None, replace=None, **open_kw):
@@ -29,7 +110,7 @@ def replacing(path, mode="w", *, perm=None, prepare=None, replace=None, **open_k
 
     perm=None → created like open() (0o666 minus umask). An int → created with it
     and fchmod'ed to exactly it (POSIX). prepare(tmp) runs after the write, before
-    the replace (Windows ACLs). replace(tmp, path) defaults to os.replace."""
+    the replace (Windows ACLs). replace(tmp, path) defaults to replace_retry."""
     d, base = os.path.split(path)
     tmp = os.path.join(d, f".{base}.{secrets.token_hex(6)}.tmp")
     fd = os.open(tmp, _FLAGS, 0o666 if perm is None else perm)
@@ -46,7 +127,7 @@ def replacing(path, mode="w", *, perm=None, prepare=None, replace=None, **open_k
             yield f
         if prepare is not None:
             prepare(tmp)
-        (replace or os.replace)(tmp, path)
+        (replace or replace_retry)(tmp, path)
     except BaseException:
         _drop(tmp)
         raise

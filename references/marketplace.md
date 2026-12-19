@@ -2,7 +2,13 @@
 
 Use Blave API credentials from `.env` for all requests.
 Base URL: `https://api.blave.org`
-Headers: `api-key: {blave_api_key}`, `secret-key: {blave_secret_key}`
+Headers: `api-key: {blave_api_key}`, `secret-key: {blave_secret_key}`; on `GET /openclaw/marketplace/strategies/{id}/code` also `X-Blave-Agent-Version: <workspace VERSION>` (the one line in this workspace's `VERSION` file, read it fresh each time) and the query `?lang=<code>` for the language the user writes in — `en`, `zh` (Traditional Chinese), `cn` (Simplified), `ja`, `vi`, `es` or `pt`. The platform then delivers the code's `DISPLAY_NAME` / `DESCRIPTION` in that language when the listing has a translation, and unchanged otherwise.
+
+<a id="agent-too-old"></a>**Version check on code delivery.** Before it hands over a strategy's code, the platform checks whether this machine's lib can run it (e.g. a strategy using `apply_exits(..., stop_level=` / `tp_level=` needs `VERSION` 2026-10-28-l or later). It reads the `X-Blave-Agent-Version` header; without it, the cloud machine's last reported `VERSION`. Too old, or the version unknown → **403** `{"error_code": "AGENT_TOO_OLD", "min_agent_version": "…", "agent_version": "…" | null, "update": "desktop" | "cloud"}`, and no code. Then:
+- Do not install it, do not ask for the code another way, and never rewrite the strategy to fit the old lib.
+- Tell the user in one sentence, in their language, that this strategy needs a newer Agent — no version strings, no endpoint names:
+  - `update: "desktop"` → update the desktop app (or reopen it — the app refreshes this workspace on launch), then install again.
+  - `update: "cloud"` → the cloud machine needs updating first: they say 「更新」 in a new message (or press Update), then install again. Do not start the update yourself — it runs only when the user asks (`references/updating.md`; from the desktop app, `references/cloud-handoff.md` › *Updating the cloud machine*). If it was updated in the last few minutes, the platform may not have its new version yet — wait a minute and try again.
 
 > **「安裝 / install / 載入 / 部署 / deploy 我（買的）策略」= this API.**
 > Loading a purchased/shared/official strategy is ALWAYS a plain HTTP call to the endpoints below — the user is identified by the `.env` Blave key, so they never supply an identifier, code, or install command. The verb the user used (安裝/載入/部署/install/load/deploy) does not change the flow: for a purchased strategy, go straight to `GET /openclaw/marketplace/my/purchases`. (Skills are a separate runtime layer, provisioned automatically — never relevant to loading a strategy.)
@@ -58,21 +64,22 @@ GET /openclaw/marketplace/strategies/{id}
    - `RESULT: clean` / `RESULT: run-as-is` → move it, then step 8. Say each warning the `NEXT:` line lists in plain words (「回測圖上不會有指標線」) — no constant names, no tool names.
    - `RESULT: do-not-run` → not installed: delete `tmp/<filename>.py` (step 9) and say why in one plain sentence (「這支策略的訊號函式沒有回傳值，跑出來的回測會是錯的，所以沒有裝」). If it already sits in `strategies/` (moved before this scan), delete `strategies/<name>/` only when this install created that folder; a folder that existed before this install is the user's and stays.
    - Move = `mv` (never `cp` — a copy leaves the download behind in `tmp/`) to `strategies/<name>/strategy.py` (`mkdir -p strategies/<name>`; `<name>` = the file's `STRATEGY_NAME`). The layout is always `strategies/<name>/strategy.py`, never a flat `strategies/<name>.py` — the template's `sys.path.insert(0, parent.parent.parent)` and the runner's `stats.json` output both assume that depth; a flat file dies with `No module named 'lib'`
+   - **Right after the move, before step 8**, write `strategies/<name>/source.json` containing exactly `{"marketplace_id": <id>}` — `<id>` = the listing id this install fetched (an integer, no quotes). Overwrite it on a re-install. It is how the web's Strategy Library tells which listings are on this machine; without it the listing keeps offering to install it again. Every install writes it: desktop picks, bundles (each split strategy gets the bundle's id) and shared strategies. A fork never writes one — a fork is the user's own strategy.
 8. **Run it — MANDATORY, never skip** (unless step 6 or 7 said `do-not-run`, or the user said no at step 6's `ask-user`): `python3 strategies/<name>/strategy.py` — or `BLAVE_MODE=backtest python3 strategies/<name>/strategy.py` when `<name>` is already a key of `amounts` in `manager/portfolio_config.json` (a re-install over a picked strategy, amount 0 included), otherwise the run is a quiet live tick with no version and no chart (`references/deployment.md` › *Live vs Backtest*). Every run writes `strategies/<name>/stats.json` (metrics + daily returns); that file is what makes the strategy selectable in the web workspace's 下單設定 › 選擇策略 picker — a downloaded-but-never-run strategy is invisible there and reads as a broken install. Report the resulting stats to the user.
 9. **Leave nothing of the download in `tmp/`.** However the flow ended — installed, refused or failed — delete every `tmp/<filename>.py` this install wrote (split bundle files included) before the reply. The same holds for the fork, bundle and shared flows below.
 
-**Listing name vs code.** A library title is the listing name; the code's header comment and `STRATEGY_NAME` may still carry the research name (#101 「BTC 通道動能共振」 ships as `rsi_bb_reversal`, header "RSI + Bollinger Bands"). When the code's `DISPLAY_NAME`, `SYMBOL`, `INTERVAL` and long/short side match what the pick and its listing say, install it — a different header comment or `STRATEGY_NAME` is not a reason to stop. Mention it in one sentence in the reply. When `SYMBOL`, `INTERVAL` or the side does not match, stop before moving it into `strategies/` (step 7) and ask the user. This holds for every install in this file: desktop picks, bundles and shared strategies.
+**Listing name vs code.** A library title is the listing name; the code's header comment and `STRATEGY_NAME` may still carry the research name (#101 「BTC 通道動能共振」 ships as `rsi_bb_reversal`, header "RSI + Bollinger Bands"). `DISPLAY_NAME` / `DESCRIPTION` come in the requested language when the listing has a translation, otherwise in the original (usually Chinese); a name in another language or worded differently from the pick title is not a mismatch, and you do not rename it. When the code's `SYMBOL`, `INTERVAL` and long/short side match what the pick and its listing say, install it — a different header comment, `STRATEGY_NAME` or `DISPLAY_NAME` is not a reason to stop. Mention it in one sentence in the reply, calling the strategy by its `DISPLAY_NAME`. When `SYMBOL`, `INTERVAL` or the side does not match, stop before moving it into `strategies/` (step 7) and ask the user. This holds for every install in this file: desktop picks, bundles and shared strategies.
 
 Purchases and shared-with-me are separate lists — checking only purchases will miss shared strategies.
 
 ## Desktop-downloaded picks
 
-On the desktop app a library pick arrives as 「策略庫的「{title}」（#{id}）已經下載好了，幫我安裝並跑一次回測看看結果」 / "The library strategy "{title}" (#{id}) is downloaded. Install it and run a backtest to see the results." The app has already fetched that strategy's code — with the user's own access (official, purchased or shared), or with no sign-in at all for an official, free strategy that needs no Blave data — and saved it as `tmp/library_<id>.py`. It is a plain install:
+On the desktop app a library pick arrives as 「策略庫的「{title}」（#{id}）已經下載好了，幫我安裝並跑一次回測看看結果」 / "The library strategy "{title}" (#{id}) is downloaded. Install it and run a backtest to see the results." The app has already fetched that strategy's code with the user's own access (official, purchased or shared) and saved it as `tmp/library_<id>.py`. It is a plain install:
 
-1. **Do not call the Strategy Library API for it** — no `/code`, no lists. This workspace may hold no Blave key this turn (no card, or this hour's data fee not covered), and the code is already here.
+1. **Do not call the Strategy Library API for it** — no `/code`, no lists. This workspace may hold no Blave key this turn (no card, no plan that includes data, or the data fee not covered), and the code is already here.
 2. `tmp/library_<id>.py` missing → say the download did not arrive and ask the user to press the button again; never fetch it some other way.
 3. `tmp/library_<id>.security.json` present → the platform's server-side scan of someone else's code. If its `findings` list is not empty, show them to the user and ask before going on, exactly like a `lib/security_check.py` `RESULT: ask-user`.
-4. Continue the install flow above from step 5 (bundle check → security scan → quality scan → move → run) with `tmp/library_<id>.py` as the downloaded file. *Listing name vs code* above applies.
+4. Continue the install flow above from step 5 (bundle check → security scan → quality scan → move → run) with `tmp/library_<id>.py` as the downloaded file. *Listing name vs code* above applies. Step 7's `source.json` is still yours to write; if it is missing, the first backtest of the unchanged download writes it from the app's record in `state/library_picks.json` (leave that file alone).
 5. Step 9 applies: delete `tmp/library_<id>.py` and `tmp/library_<id>.security.json` before the reply.
 
 Whether the backtest needs Blave data changes none of this. A strategy on public klines runs without data access; one that needs Blave data stops at its first Blave call with `DataAccessError`, and only then does the desktop data-access rule apply.
@@ -87,8 +94,8 @@ The older 「幫我下載官方策略「{title}」（#{id}）…」 / 「幫我�
 2. `GET /openclaw/marketplace/strategies/{id}/code` → save to `tmp/<filename>.py`.
 3. **Security scan, then quality scan, both on the download** — `python3 lib/security_check.py --context fork tmp/<filename>.py`, then (Type A/C) `python3 lib/quality_check.py --context fork tmp/<filename>.py` before anything is saved under `strategies/`; decide on each `RESULT:` line as when installing and do what its `NEXT:` line says (`do-not-run` → delete `tmp/<filename>.py`, create no fork).
 4. **Rename before anything runs.** Pick a NEW `STRATEGY_NAME` (ask the user or default to `<orig>_custom`), set `DISPLAY_NAME`/`DESCRIPTION` to describe the user's variant (a fork is a draft — it has no schedule or order settings until the user deploys it), and save to `strategies/<new_name>/strategy.py`. Never overwrite or collide with an installed copy of the original — the fork is a separate strategy from day one.
-5. **Run the baseline backtest immediately** (Type A/C; unless step 3 stopped it — `do-not-run`, or the user said no to an `ask-user`): `python3 strategies/<new_name>/strategy.py` — a `run-as-is` scan runs it unchanged too (its `NEXT:` line). This baseline run is part of the fork request itself, not an extra iteration under Iteration Brakes. It writes `stats.json`, which also makes the fork selectable in the 下單設定 › 選擇策略 picker — without it the fork is invisible there.
-6. **A fork is a draft, not a deployment.** Do not schedule it, do not add it to the 下單組合. From here it is the user's own strategy: follow `references/strategy-code.md`, and backtest again after any change before live use. Iteration Brakes apply as usual after the baseline run. (One exception: a fork built to replace a LIVE strategy is deployed and funded at the end of the fork-and-switch flow in `references/strategy-code.md` › *Editing a live strategy* — that flow's own steps govern when.)
+5. **Run the baseline backtest immediately** (Type A/C; unless step 3 stopped it — `do-not-run`, or the user said no to an `ask-user`): `python3 strategies/<new_name>/strategy.py` — a `run-as-is` scan runs it unchanged too (its `NEXT:` line). This baseline run is part of the fork request itself; the auto flow does not start on it. It writes `stats.json`, which also makes the fork selectable in the 下單設定 › 選擇策略 picker — without it the fork is invisible there.
+6. **A fork is a draft, not a deployment.** Do not schedule it, do not add it to the 下單組合. From here it is the user's own strategy: follow `references/strategy-code.md`, and backtest again after any change before live use. After the baseline run, a change the user asks for starts the Iteration Brakes flow like any logic change; never invent one yourself (step 7). (One exception: a fork built to replace a LIVE strategy is deployed and funded at the end of the fork-and-switch flow in `references/strategy-code.md` › *Editing a live strategy* — that flow's own steps govern when.)
 7. Report the baseline stats, tell the user what the base strategy does (from its description/report), and ask what they want to change — do not invent modifications on your own.
 
 ## Deploying a multi-strategy bundle
@@ -101,7 +108,7 @@ When the downloaded code contains `# ===== STRATEGY N: <name> =====` markers, tr
    - `RESULT: do-not-run` (critical) → delete that file, do NOT run it; continue with the others
    - `RESULT: ask-user` (warnings) → show findings, ask user for confirmation before going on with it
 4. Set `STRATEGY_NAME = "<name_slug>"` in each split file still in `tmp/`, then run `python3 lib/quality_check.py --context install tmp/<name_slug>.py` on each Type A/C file (skip only Type B) and follow its `NEXT:` line — a `do-not-run` stops only that file; continue with the others
-5. Move approved files to `strategies/<name_slug>/strategy.py` (one directory per strategy) — the directory name MUST equal the file's `STRATEGY_NAME` (the runner writes `stats.json` under `strategies/<STRATEGY_NAME>/`, and the web only sees a backtest whose `stats.json` sits next to its `strategy.py`)
+5. Move approved files to `strategies/<name_slug>/strategy.py` (one directory per strategy) — the directory name MUST equal the file's `STRATEGY_NAME` (the runner writes `stats.json` under `strategies/<STRATEGY_NAME>/`, and the web only sees a backtest whose `stats.json` sits next to its `strategy.py`), then write each one's `source.json` with the bundle's id (install flow step 7)
 6. Run each moved file (one stopped at step 3 or 4 is not run): `python3 strategies/<name_slug>/strategy.py` (`BLAVE_MODE=backtest python3 …` for any slug already in the order settings — same rule as step 8 of the install flow)
 
 Example: a file containing two strategies marked as `# ===== STRATEGY 1: BTC SMA Cross =====` and `# ===== STRATEGY 2: ETH RSI Fade =====` should produce `strategies/btc_sma_cross/strategy.py` and `strategies/eth_rsi_fade/strategy.py`.
@@ -174,7 +181,7 @@ Fields: total_return, annual_return, sharpe, max_drawdown, backtest_start, backt
 **Do not include `pnl_curve`** — P&L chart is displayed as an uploaded image, not rendered from data.
 Response: `{"status": "ok", "strategy_id": ..., "pnl_image_url": "https://..." | null}`
 
-`gates` = the quality-gate results of **this same backtest**, which drive the library's "Verified" badge:
+`gates` = the quality-gate results of **this same backtest**, which drive the library's sort order and whether a community listing appears on the landing page (the library shows each gate's result on the detail page; there is no badge):
 ```json
 {
   "mcpt_status": "pass" | "fail" | "not_applicable",
@@ -184,10 +191,10 @@ Response: `{"status": "ok", "strategy_id": ..., "pnl_image_url": "https://..." |
 }
 ```
 - `mcpt_p` / `mcpt_n` are required numbers unless `mcpt_status` is `not_applicable` (Type C portfolios), where they are `null`.
-- `robust.ratio` = plateau Sharpe ÷ selected Sharpe (`lib/param_scan.find_plateau`); `fee.rate` = the strategy's `FEE`, `fee.actual` = the venue's per-side taker cost.
-- The server computes pass/fail and "Verified" itself — do not send a `verified` key (it is ignored).
+- `robust.ratio` = plateau Sharpe ÷ selected Sharpe (`lib/param_scan.find_plateau`); `fee.rate` = `lib.costs.fee_of(s)` (`from lib.costs import fee_of`) — the strategy's `FEE`, else its market default, i.e. the rate the backtest was charged; never `null` (a strategy without `FEE` still has a rate, and a `null` rejects the whole call with 400). `fee.actual` = the venue's per-side taker cost.
+- The server computes pass/fail and the overall result itself — do not send a `verified` key (it is ignored).
 - A malformed `gates` rejects the whole call with 400 and nothing is written.
-- **A full-metrics refresh without `gates` clears the stored gates and the badge disappears.** Whenever you re-post numbers, re-run the gates (MCPT + parameter scan) on that backtest and send them in the same call.
+- **A full-metrics refresh without `gates` clears the stored gates: the listing no longer counts as passed, so it sorts after the passed ones and a community listing leaves the landing page.** Whenever you re-post numbers, re-run the gates (MCPT + parameter scan) on that backtest and send them in the same call.
 - Posting only `stats` (curve refresh, no metric fields) leaves gates untouched.
 
 **Admin flow — after running backtest:**
@@ -356,9 +363,10 @@ Response: `{"status": "ok"}`
 
 **Flow when user wants to share a private strategy with specific users:**
 1. If the strategy isn't uploaded yet → `POST /openclaw/marketplace/strategies/private` first
-2. `POST /openclaw/marketplace/strategies/{id}/share` with the target user IDs
-3. Confirm back to the user which strategy ID was shared with which UIDs
-4. Tell the user to inform the recipient: **請對方跟他的 Blave Agent 說「幫我看一下有沒有人分享策略給我」**，agent 會自動去 shared-with-me 撈取並載入。
+2. Before sharing, check whether the recipient will need Blave data access to run it: for each `.py` in `strategies/<name>/`, `python3 -c "import sys; from lib.quality_check import blave_data_need; print(blave_data_need(open(sys.argv[1], encoding='utf-8').read()))" <file>`. Any `True` → tell the sharer the recipient needs Blave data access, naming what it reads (e.g. whale hunter); otherwise any `None` → say it may need it; all `False` → it runs on public data. The share still goes ahead — this is a heads-up, not a gate.
+3. `POST /openclaw/marketplace/strategies/{id}/share` with the target user IDs
+4. Confirm back to the user which strategy ID was shared with which UIDs
+5. Tell the user to inform the recipient: **請對方跟他的 Blave Agent 說「幫我看一下有沒有人分享策略給我」**，agent 會自動去 shared-with-me 撈取並載入。
 
 Share with specific user IDs:
 ```

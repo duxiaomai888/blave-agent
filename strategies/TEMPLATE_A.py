@@ -3,7 +3,6 @@
 # Symbol:   BTCUSDT
 # Market:   swap | spot — ask the user at creation; fixed once deployed
 # Interval: 1h
-# Logic:    [entry/exit rules]
 
 import sys
 from pathlib import Path
@@ -16,12 +15,17 @@ DESCRIPTION   = "[one plain sentence]"
 VERSION_NOTE  = ""                # one line on what changed since the last backtest;
                                   # every backtest freezes a version and reads this. Leave it
                                   # "" rather than stale — an unchanged note is stored as empty
+# The rules in plain words, shown under the name on the strategy page (strategy-code.md ›
+# Naming & description). One rule per line, prefixed entry: / exit: / stop: (English,
+# lowercase); the rule itself in the user's language, with the real numbers. Fill it in.
+LOGIC = """
+"""
 SYMBOL        = "BTCUSDT"
 MARKET        = "swap"            # "swap" | "spot" — part of the instrument's identity; ask the user, fixed once deployed
 INTERVAL      = "1h"              # the platform's signal-refresh schedule follows this
 START         = "2024-01-01"
 END           = None
-FEE           = 0.0005            # PER SIDE (one-way) — VERIFIED for this symbol/venue, never 0, never copied unchecked (strategy-code.md › Key Rules)
+FEE           = 0.001             # PER SIDE (one-way) — never 0; Blave default for this market incl. slippage (BTCUSDT perp 0.1%), adjust to the user's venue/tier (references/trading-costs.md)
 
 # PARAM1 = ...
 # PARAM2 = ...
@@ -60,7 +64,8 @@ def compute_signals(df):
     # signal[df['SMA_F'] > df['SMA_S']] = 1.0
     # signal[df['SMA_F'] < df['SMA_S']] = 0.0
 
-    # Exits (stop / take-profit / trailing / time) → lib.exits.apply_exits(..., trigger="intrabar" | "close"), never a hand-written loop
+    # Exits (stop / take-profit / trailing / time — % or a price distance such as 2 * ATR — breakeven, cooldown)
+    # → lib.exits.apply_exits(..., trigger="intrabar" | "close"), never a hand-written loop
     if MARKET == "spot":
         signal = signal.clip(lower=0.0)   # spot cannot short — live clamps to flat, so must the backtest
     return signal

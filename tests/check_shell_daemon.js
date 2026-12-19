@@ -1,7 +1,7 @@
 // shell/daemon.js(本機常駐程式的宿主)對**真的** runtime/local_daemon.py 跑一輪:啟動、簽章指令、
 // 拒收沒簽的、狀態檔、收工。跑法:node tests/check_shell_daemon.js(需要 python3;不碰 ~/Blave)
 const fs = require("fs"), os = require("os"), path = require("path");
-const { createDaemonHost, UI_COMMANDS, MAIN_ONLY_COMMANDS, argsOk } = require("../shell/daemon.js");
+const { createDaemonHost, UI_COMMANDS, MAIN_ONLY_COMMANDS, argsOk, closeAllStarted } = require("../shell/daemon.js");
 const ROOT = path.join(__dirname, "..");
 const BASE = fs.mkdtempSync(path.join(os.tmpdir(), "blave-dh-")), WS = path.join(BASE, "workspace");
 fs.mkdirSync(path.join(WS, "manager"), { recursive: true });
@@ -19,7 +19,7 @@ const host = createDaemonHost({ python: PY, script: path.join(ROOT, "runtime", "
   t("daemon 沒跑:resume 直接回 DAEMON_DOWN,不寫檔", (await host.send("resume", {})).error === "DAEMON_DOWN"
     && !fs.existsSync(path.join(WS, "state", "local_cmd", "in")));
   t("畫面沒有的指令不送(delete_strategy)", (await host.send("delete_strategy", { name: "x" })).error === "NOT_ALLOWED");
-  t("白名單不含會動報告排程 / 偏好的指令", !["report_delete", "preferences_set", "manage_backtest", "tz_set"].some((c) => UI_COMMANDS.has(c)));
+  t("白名單不含會動報告排程 / 偏好的指令", !["report_delete", "preferences_set", "tz_set"].some((c) => UI_COMMANDS.has(c)));
   t("設定 › Agent 規則的兩個寫入只准主行程送(trusted),renderer 的 trade-send 送不出來", MAIN_ONLY_COMMANDS.has("preferences_set") && MAIN_ONLY_COMMANDS.has("reply_lang_set")
     && (await host.send("preferences_set", { rules: ["x"] })).error === "NOT_ALLOWED" && (await host.send("reply_lang_set", { lang: "en" })).error === "NOT_ALLOWED");
   // 設定 › Agent 規則:形狀同 api agent_command 的兩支驗證;上限是傳輸天花板(100 × 1000),不是介面的 10 × 150
@@ -39,8 +39,29 @@ const host = createDaemonHost({ python: PY, script: path.join(ROOT, "runtime", "
     && !argsOk("credentials", { env: {} }) && !argsOk("credentials", { env: { PAPER_API_KEY: "paper" }, extra: 1 }));
   t("credentials_remove 只准拿掉認得的 key", argsOk("credentials_remove", { env: ["PAPER_API_KEY", "paper_secret_key"] })
     && !argsOk("credentials_remove", { env: ["blave_api_key"] }) && !argsOk("credentials_remove", { env: [] }));
+  // clear_book(Wei 2026-11-06):畫面說了解除會清帳本才帶;只收 true
+  t("解除／平倉後解除收 clear_book: true,其他值拒;綁定一律不收(換綁不清帳本)",
+    argsOk("credentials_remove", { env: ["PAPER_API_KEY"], clear_book: true })
+    && argsOk("close_then_unbind", { env: ["PAPER_API_KEY"], request_id: "r1", clear_book: true })
+    && [true, false, "true", 1, null].every((v) => !argsOk("credentials", { env: { PAPER_API_KEY: "paper", PAPER_SECRET_KEY: "paper", PAPER_BOUND_TS: "1789920000" }, clear_book: v }))
+    && [false, "true", 1, null].every((v) => !argsOk("credentials_remove", { env: ["PAPER_API_KEY"], clear_book: v })
+      && !argsOk("close_then_unbind", { env: ["PAPER_API_KEY"], clear_book: v })));
   t("amounts:名字、有限非負數、上限", argsOk("amounts", { amounts: { a_b: 1000, c: 0 } }) && !argsOk("amounts", { amounts: { a: -1 } })
     && !argsOk("amounts", { amounts: { a: 1e12 } }) && !argsOk("amounts", { amounts: { "../x": 1 } }) && !argsOk("amounts", { amounts: { a: "1" } }));
+  // 台指期換執行合約(txf-contract-switch §1):contracts 選填、整份;值只收三個家族代號原字、名字要在這次的 amounts 裡
+  { const A = { txf_st: 20, mxf_x: 3, btc: 100 };
+    t("amounts + contracts:整份、空的、不帶都收", argsOk("amounts", { amounts: A, contracts: { txf_st: "TMF", mxf_x: "TXF" } })
+      && argsOk("amounts", { amounts: A, contracts: {} }) && argsOk("amounts", { amounts: A }) && argsOk("amounts", { amounts: A, contracts: { txf_st: "TXF" } })
+      && argsOk("amounts", { amounts: Object.fromEntries(Array.from({ length: 200 }, (_, i) => ["s" + i, 1])), contracts: Object.fromEntries(Array.from({ length: 200 }, (_, i) => ["s" + i, "MXF"])) }));
+    t("amounts + contracts:型別或形狀錯就拒", [
+      { amounts: A, contracts: null }, { amounts: A, contracts: [] }, { amounts: A, contracts: "TMF" }, { amounts: A, contracts: 1 },
+      { amounts: A, contracts: { txf_st: "tmf" } }, { amounts: A, contracts: { txf_st: "TXFR1" } }, { amounts: A, contracts: { txf_st: "BTCUSDT" } },
+      { amounts: A, contracts: { txf_st: 10 } }, { amounts: A, contracts: { txf_st: null } }, { amounts: A, contracts: { txf_st: ["TMF"] } },
+      { amounts: A, contracts: { other: "TMF" } }, { amounts: A, contracts: { constructor: "TMF" } }, { amounts: A, contracts: { __proto__: null, "a.b": "TMF" } },
+      { amounts: { ["x".repeat(65)]: 1 }, contracts: { ["x".repeat(65)]: "TMF" } },
+      { amounts: Object.fromEntries(Array.from({ length: 200 }, (_, i) => ["s" + i, 1])), contracts: Object.fromEntries(Array.from({ length: 201 }, (_, i) => ["s" + i, "MXF"])) },
+      { amounts: A, contracts: { txf_st: "TMF" }, extra: 1 }, { amounts: A, venue: "paper" }, { contracts: { txf_st: "TMF" } },
+    ].every((a) => !argsOk("amounts", a))); }
   t("不收參數的指令帶了參數就拒", argsOk("close_all", {}) && !argsOk("close_all", { venue: "x" }) && (await host.send("close_all", { x: 1 })).error === "BAD_ARGS");
   // 策略版本就地還原:剛好 name + n;名字規則 = runtime / api 那一條(128、不收「.」),版號 1..1e6 的整數
   t("version_restore:在白名單裡,剛好 name + n", UI_COMMANDS.has("version_restore") && argsOk("version_restore", { name: "momo_" + "x".repeat(123), n: 1000000 })
@@ -71,6 +92,10 @@ const host = createDaemonHost({ python: PY, script: path.join(ROOT, "runtime", "
     const mainSrc = fs.readFileSync(path.join(ROOT, "shell", "main.js"), "utf8"), q = mainSrc.slice(mainSrc.indexOf('app.on("before-quit"'));
     t("事件:只有「自動下單還在執行」那個確認框按了結束才記(agent 回合那個框不記)", (q.match(/_tradeHost\.noteQuit\(\)/g) || []).length === 1
       && q.indexOf("_tradeHost.noteQuit()") > q.indexOf("tmLabels.quitTitle") && q.indexOf("_tradeHost.noteQuit()") < q.indexOf("tmLabels.quitTurnTitle")); }
+  // spawn 同步 throw(EPERM 不走 error 事件;start() 會從計時器重入,不接就是主行程未捕捉例外)
+  { const eperm = createDaemonHost({ python: PY, script: "x.py", base: BASE, workspace: WS, env: {}, spawnFn: () => { throw Object.assign(new Error("spawn EPERM"), { code: "EPERM" }); } });
+    let ok = true, r; try { r = eperm.start(); } catch (_) { ok = false; }
+    t("spawn 同步 throw EPERM:start() 不丟、回 false、isRunning=false、lastExit 記 EPERM", ok && r === false && !eperm.isRunning() && eperm.status().lastExit.error === "EPERM"); }
   // spawn 失敗(python 不在):不能是未捕捉例外,isRunning 要回 false,stop() 要馬上回來(稽核 B1)
   const bad = createDaemonHost({ python: path.join(BASE, "no-such-python"), script: "x.py", base: BASE, workspace: WS, env: {} });
   bad.start(); await sleep(300);
@@ -83,6 +108,14 @@ const host = createDaemonHost({ python: PY, script: path.join(ROOT, "runtime", "
   t("狀態檔不含 secret 與任何 key 值", !/[0-9a-f]{64}/.test(JSON.stringify(st.report)));
   const h = await host.send("halt", {});
   t("簽章的 halt → ack ok、HALT 檔出現", h.ok === true && fs.existsSync(path.join(WS, "state", "HALT")));
+  // 暫停並關閉部位的事件列要分得出有沒有真的開始平倉:這個 workspace 沒有 manager/flatten.py,runtime 回 halted_only → closing false
+  { const uiFile = path.join(WS, "state", "ui_events.jsonl"), ca = await host.send("close_all", {});
+    const ev = host.events({ days: 1 }).filter((e) => e.type === "halt_close");
+    t("close_all 只掛了暫停(halted_only):事件 halt_close 帶 closing false", ca.ok === true && ca.result === "close_all=halted_only" && ev.length === 1 && ev[0].closing === false);
+    t("closeAllStarted:started / already_running(含重開停止的前綴)才算在平倉", closeAllStarted("close_all=started") && closeAllStarted("close_all=already_running")
+      && closeAllStarted("close_all=restart_stopped:started") && ["close_all=halted_only", "close_all=halted_capital_manual", "close_all=restart_stopped:nothing_closed",
+        "close_all=restart_stopped:capital_manual", "", null, undefined, { x: 1 }].every((r) => !closeAllStarted(r)));
+    try { fs.unlinkSync(uiFile); } catch (_) {} }
   // 模擬 agent 往 in/ 丟一份沒簽的 resume:daemon 要拒收,HALT 還在
   const forged = "forged" + Date.now();
   const inDir = path.join(WS, "state", "local_cmd", "in");

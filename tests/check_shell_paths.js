@@ -32,12 +32,13 @@ check("dev", false, undefined);
 
 /* 路徑常數依平台(假造 process.platform;沒有 Windows 機器):venv 的 python 在 Windows 是 venv\Scripts\python.exe、
    隨包 Python 是 python-x64\python.exe(python-build-standalone 的 Windows 版沒有 bin/);darwin 一字不變。 */
-function consts(platform, arch, resourcesPath) {
-  const app = { isPackaged: true }, os = { homedir: () => (platform === "win32" ? "C:\\Users\\u" : "/Users/u") };
+function consts(platform, arch, resourcesPath, packaged = true, exists = () => true, __dirname = "/src/shell", logged = []) {
+  const app = { isPackaged: packaged }, os = { homedir: () => (platform === "win32" ? "C:\\Users\\u" : "/Users/u") };
   const path = require("path")[platform === "win32" ? "win32" : "posix"];
-  const process = { platform, arch, resourcesPath, env: {} }, fs = { existsSync: () => true };
+  const process = { platform, arch, resourcesPath, env: {} }, fs = { existsSync: exists };
+  const console = { error: (m) => logged.push(String(m)), log() {}, warn() {} };
   eval(cut("const BASE = ", "// 打包版的 runtime/ 與隨包 Python 都在 .app 裡"));
-  return { BASE, WS, VENV_BIN, VENV_PY, BUNDLED_PY, base: basePython() };
+  return { BASE, WS, VENV_BIN, VENV_PY, BUNDLED_PY, base: basePython(), again: basePython(), logged };
 }
 {
   const w = consts("win32", "x64", "C:\\Users\\u\\AppData\\Local\\Programs\\Blave\\resources");
@@ -47,15 +48,31 @@ function consts(platform, arch, resourcesPath) {
   const d = consts("darwin", "arm64", "/Applications/Blave.app/Contents/Resources");
   t("darwin: VENV_PY = venv/bin/python、BUNDLED_PY = python-arm64/bin/python3(不變)", d.VENV_BIN === "bin" && d.VENV_PY === "/Users/u/Blave/venv/bin/python" && d.BUNDLED_PY === "/Applications/Blave.app/Contents/Resources/python-arm64/bin/python3");
   t("darwin: 隨包 Python 照 process.arch 挑(x64 → python-x64)", consts("darwin", "x64", "/R").BUNDLED_PY === "/R/python-x64/bin/python3");
+  // 建 venv 的 Python(稽核 desktop-python-isolation S2／N4,0.1.57):打包版缺檔不退系統 python;開發版 shell/vendor 那顆在就用它
+  t("打包版隨包 Python 不見:照樣回隨包路徑(建 venv 以 venv_spawn 失敗),不退到 PATH 上的 python / python3",
+    consts("win32", "x64", "C:\\R", true, () => false).base === "C:\\R\\python-x64\\python.exe" && consts("darwin", "arm64", "/R", true, () => false).base === "/R/python-arm64/bin/python3");
+  t("開發版:shell/vendor/python-<arch> 在就用它(Windows 是 python-win-x64);不在才退系統的",
+    consts("darwin", "arm64", "/R", false, (f) => f === "/src/shell/vendor/python-arm64/bin/python3").base === "/src/shell/vendor/python-arm64/bin/python3"
+    && consts("win32", "x64", "C:\\R", false, (f) => f === "C:\\src\\vendor\\python-win-x64\\python.exe", "C:\\src").base === "C:\\src\\vendor\\python-win-x64\\python.exe"
+    && consts("darwin", "arm64", "/R", false, () => false).base === "python3" && consts("win32", "x64", "C:\\R", false, () => false, "C:\\src").base === "python");
+  // 11-23 永豐量測樹缺 shell/vendor,開發版靜默退到系統 Python 3.15:退的那一刻在主行程 log 講一次(打包版與 vendor 在時不講)
+  { const miss = consts("darwin", "arm64", "/R", false, () => false), has = consts("darwin", "arm64", "/R", false, (f) => f === "/src/shell/vendor/python-arm64/bin/python3"),
+      pk = consts("darwin", "arm64", "/R", true, () => false);
+    t("開發版缺 shell/vendor 的 Python:log 一行(帶路徑與 fetch-python.sh),重叫不重講;vendor 在、打包版都不講",
+      miss.logged.length === 1 && miss.logged[0].includes("/src/shell/vendor/python-arm64/bin/python3") && miss.logged[0].includes("fetch-python.sh") && miss.again === "python3"
+      && has.logged.length === 0 && pk.logged.length === 0); }
   // 0.1.12 起 venv 與 pip 在 shell/enginesetup.js(spawn 逐行讀進度);main.js 傳 BASE / VENV_BIN / WIN 進去
   const eng = fs.readFileSync(path.join(SHELL, "enginesetup.js"), "utf8");
-  t("venv 建立與 pip 都走 spawn 陣列,沒有 /bin/sh -c 字串", /await run\(o\.basePython\(\), \["-m", "venv", venvDir\], envPath, o\.venvMs\)/.test(eng) && /const venvDir = path\.join\(o\.base, "venv"\);/.test(eng) && !/shell: true/.test(eng) && !/"\/bin\/sh"/.test(src + eng));
+  t("venv 建立與 pip 都走 spawn 陣列,沒有 /bin/sh -c 字串", /await run\(my, o\.basePython\(\), \["-m", "venv", venvDir\], envPath, o\.venvMs\)/.test(eng) && /const venvDir = path\.join\(o\.base, "venv"\);/.test(eng) && !/shell: true/.test(eng) && !/"\/bin\/sh"/.test(src + eng));
   t("venv 斷掉的 symlink 修復只在非 Windows 做(Scripts\\ 沒有連結)", /for \(const n of !o\.win && fs\.existsSync\(vbin\)/.test(eng) && /const vbin = path\.join\(venvDir, o\.venvBin\)/.test(eng) && /venvBin: VENV_BIN, win: WIN,/.test(src));
-  t("選單列圖示:win32 用 assets/tray.ico、darwin 仍是 trayTemplate.png;Windows 有 setAppUserModelId(不然通知不出 toast)",
-    /WIN \? nativeImage\.createFromPath\(path\.join\(__dirname, "assets", "tray\.ico"\)\)/.test(src) && fs.existsSync(path.join(SHELL, "assets", "tray.ico"))
+  t("選單列圖示:win32 用 assets/tray.ico(加點那張 tray-alert.ico)、darwin 仍是 trayTemplate.png(加點那張 trayAlertTemplate.png);Windows 有 setAppUserModelId(不然通知不出 toast)",
+    /const f = WIN \? \(alert \? "tray-alert\.ico" : "tray\.ico"\) : alert \? "trayAlertTemplate\.png" : "trayTemplate\.png";/.test(src)
+    && ["tray.ico", "tray-alert.ico", "trayTemplate.png", "trayTemplate@2x.png", "trayAlertTemplate.png", "trayAlertTemplate@2x.png"].every((f) => fs.existsSync(path.join(SHELL, "assets", f)))
     && /if \(process\.platform === "win32"\) app\.setAppUserModelId\("org\.blave\.desktop"\);/.test(src));
 }
 
+const PIP_WHEEL_NAME = (/^const PIP_WHEEL_NAME = "([^"]+)";$/m.exec(src) || [])[1];
+t("main.js 的 PIP_WHEEL_NAME 跟 fetch-python.sh 的 PIP_WHL 是同一顆", !!PIP_WHEEL_NAME && fs.readFileSync(path.join(SHELL, "tools", "fetch-python.sh"), "utf8").includes('PIP_WHL="' + PIP_WHEEL_NAME + '"'));
 const dist = path.join(SHELL, "dist");
 // Windows 產物(npm run pack:win → dist/win-unpacked):有才驗——隨包 Python 的 layout、官方檔都在;沒有就 SKIP
 const winDir = path.join(dist, "win-unpacked");
@@ -66,6 +83,7 @@ else {
   t("packaged(win): app.asar 在", fs.existsSync(path.join(res, "app.asar")));
   t("packaged(win): 隨包 python-x64\\python.exe 在(沒有 bin/)", fs.existsSync(path.join(res, "python-x64", "python.exe")) && !fs.existsSync(path.join(res, "python-x64", "bin")));
   t("packaged(win): 沒有 mac 那兩顆 Python 混進來", !fs.existsSync(path.join(res, "python-arm64")));
+  t("packaged(win): 隨包 pip wheel 在 resources\\pip-wheel\\(0.1.55 斷點接續;CI 的 build job 要跟 fetch-python.sh 一樣抓 PIP_WHL)", fs.existsSync(path.join(res, "pip-wheel", PIP_WHEEL_NAME)));
 }
 // universal 打包中途壞掉會留下 mac-universal-{x64,arm64}-temp:那不是產物,不拿它測
 const appDir = fs.existsSync(dist) && fs.readdirSync(dist).filter((d) => /^mac/.test(d) && !/-temp$/.test(d))
@@ -89,6 +107,7 @@ else {
     t(`packaged: python-${a} 的直譯器是 ${machArch[a]}(→ ${fs.existsSync(py) ? archsOf(fs.realpathSync(py)) : "不在"})`,
       fs.existsSync(py) && archsOf(fs.realpathSync(py)) === machArch[a]);
   }
+  t("packaged: 隨包 pip wheel 在 Resources/pip-wheel/(0.1.55 斷點接續;fetch-python.sh fetch_pip)", fs.existsSync(path.join(res, "pip-wheel", PIP_WHEEL_NAME)));
   t("packaged: shell/vendor 兩顆 Python 都抓好了(fetch-python.sh)", PY_ARCHES.every((a) => fs.existsSync(path.join(SHELL, "vendor", `python-${a}`, ".blave-pbs"))));
   // 主程式跑得起來的那顆,實際叫一次(-I:不吃打包機的 PYTHON* 變數)
   const native = sp(path.join(res, `python-${process.arch}`, "bin", "python3"), ["-I", "-c", "import sys, platform; print(sys.version_info[:3], platform.machine())"]);

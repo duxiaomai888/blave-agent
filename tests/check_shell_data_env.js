@@ -68,7 +68,7 @@ t("rename 失敗 → 暫存檔不留", fs.readdirSync(WS).every((x) => !x.starts
   t("未登入 → 兩個都不帶(不管連的是誰、不管 included 傳了什麼)", ["blave", "claude", "codex", undefined].every((k) => row(k, false, true) === "--"));
   t("含不含資料查不到(null / undefined / 非布林)→ 當沒有", [null, undefined, 1, "true"].every((v) => row("claude", true, v) === "--"));
   t("signedIn 不是布林 true → 當沒登入", row("blave", "yes", true) === "--"); }
-t("接線:帳號 token 吃 plan.proxyToken、只進 BLAVE_PROXY_TOKEN", /const acct = plan\.proxyToken \? loadToken\(\) : null;/.test(src) && /\.\.\.llmEnv\(acct, relay\),/.test(src) && /return acct \? \{ BLAVE_PROXY_TOKEN: acct \} : \{\};/.test(src));
+t("接線:Blave AI 吃 plan.proxyToken、環境裡只有帳號轉送口這一輪的 token(BLAVE_PROXY_TOKEN)", /const acct = plan\.proxyToken \? acctRelay\(\)\.issue\(sessionId\) : null;/.test(src) && /\.\.\.llmEnv\(acct, relay\),/.test(src) && /return acct \? \{ BLAVE_PROXY_TOKEN: acct\.token, BLAVE_PROXY_BASE: acct\.base \+ "\/openclaw\/proxy"/.test(src));
 t("接線:資料 key 吃 plan.dataKey,經 syncDataAccess → syncDataEnv 進 workspace .env 的 managed block(syncDataEnv 只有 syncDataAccess 叫)", /const dataAccess = syncDataAccess\(plan\.dataKey, signedIn\);/.test(src) && (src.match(/syncDataEnv\(/g) || []).length === 2 && (src.match(/= syncDataEnv\(want\);/g) || []).length === 1 && !/syncDataAccess\([^)]*useBlave/.test(src));
 t("接線:含不含資料只在有登入時才去問", /turnCreds\(conn\.kind, signedIn, signedIn && await hasBlaveData\(\), cloudHandoffOn\(\)\)/.test(src));
 { const i = src.indexOf("function turnCreds("); let d = 0, end = -1; for (let k = src.indexOf("{", i); k < src.length; k++) { if (src[k] === "{") d++; else if (src[k] === "}" && --d === 0) { end = k + 1; break; } }
@@ -81,7 +81,7 @@ t("登出要清:signOutBlave → clearToken → clearDataKey → 刪本機那份
 // 真的跑 main.js 的 dataAccessOf + hasBlaveData(account_status 用假的)→ turnCreds → syncDataEnv → spawn 那一行的對應
 { const cut = (name) => { const i = src.search(new RegExp("(async )?function " + name + "\\(")); let d = 0, end = -1;
     for (let k = src.indexOf("{", i); k < src.length; k++) { if (src[k] === "{") d++; else if (src[k] === "}" && --d === 0) { end = k + 1; break; } } return src.slice(i, end); };
-  let lastAcct = null, body = null; const ACCT_FRESH_MS = 5 * 60 * 1000;
+  let lastAcct = null, body = null, authRevoked = false; const ACCT_FRESH_MS = 5 * 60 * 1000;
   const accountStatus = async () => { if (body) lastAcct = { at: Date.now(), body }; return body; };
   eval(cut("dataAccessOf")); eval(cut("hasBlaveData").replace(/^async function hasBlaveData/, "var hasBlaveData = async function"));
   const tc = eval("(" + cut("turnCreds") + ")");
@@ -100,6 +100,9 @@ t("登出要清:signOutBlave → clearToken → clearDataKey → 刪本機那份
     ["認不得的 data_access 值 → 退回布林(true)", S({ data_access: "later", data_included: true }), true],
     ["認不得的 data_access 值 → 退回布林(false)", S({ data_access: "later", data_included: false }), false],
     ["data_access 說 none、布林說 true:認新欄位", S({ data_access: "none", data_included: true }), false],
+    // 方案制(api 切換之後):沒有方案 / 扣款失敗都沒有資料,即使舊布林說 true 也認新欄位
+    ["plan_required(方案制:沒有含資料的方案)", S({ data_access: "plan_required", data_included: true, data_hourly: null }), false],
+    ["payment_failed(方案制:方案扣款失敗)", S({ data_access: "payment_failed", data_included: false, data_hourly: null }), false],
   ];
   (async () => {
     fs.rmSync(f, { recursive: true, force: true });
@@ -128,6 +131,7 @@ t("登出要清:signOutBlave → clearToken → clearDataKey → 刪本機那份
       && /if \(!acct\) \{ syncDataAccess\(false, false\); return null; \}/.test(src));
     t("runtime 那頭讀同一個檔:command_listener._local_child_env 每次 spawn 讀 state/data_access.json", (() => { const cl = fs.readFileSync(path.join(__dirname, "..", "runtime", "command_listener.py"), "utf8");
       return /_DATA_ACCESS_FILE = os\.path\.join\("state", "data_access\.json"\)/.test(cl) && /env\.update\(_data_access_flags\(\)\)/.test(cl) && /env\["BLAVE_AGENT_LOCAL"\] = "1"/.test(cl); })());
+    { const m = src.match(/^const acctNoCard = [^\n]*$/m); if (m) eval(m[0].replace(/^const /, "var ")); }   // 改版前沒有這支:照樣跑,讓下面的斷言在舊碼上紅在語意、不是丟例外
     eval(cut("dataAccessWhy").replace(/^function dataAccessWhy/, "var dataAccessWhy = function"));
     const whyOf = (signedIn, b) => { lastAcct = b ? { at: Date.now(), body: b } : null; return dataAccessWhy(signedIn); };
     t("WHY:沒登入 → signed_out(不看 account_status)", whyOf(false, S({ data_access: "none", reason: "NO_CREDIT" })) === "signed_out");
@@ -135,8 +139,25 @@ t("登出要清:signOutBlave → clearToken → clearDataKey → 刪本機那份
     t("WHY:登入、reason NO_CREDIT → no_balance", whyOf(true, S({ can_run: false, data_access: "none", reason: "NO_CREDIT" })) === "no_balance");
     t("WHY:登入、data_access none 而 reason 空 → no_balance", whyOf(true, S({ data_access: "none", reason: null })) === "no_balance");
     t("WHY:登入、舊 api 只有 data_included:false(沒有 data_access)→ unknown(那個布林是「不含資料」不是「餘額不夠」,N4)", whyOf(true, S({ data_included: false, reason: null })) === "unknown");
-    t("WHY:登入、account_status 查不到 → unknown", whyOf(true, null) === "unknown");
+    t("WHY:登入、account_status 查不到(網路錯、逾時)→ unknown", whyOf(true, null) === "unknown");
+    // spec login-upgrade-buttons-0150 §1.2:token 在、account_status 401／ACCOUNT_TOKEN_INVALID(accountStatus 設 authRevoked)→ relogin,不講方案
+    authRevoked = true;
+    t("WHY:登入、account_status 回 401(authRevoked)→ relogin;手上的舊答案也不沿用", whyOf(true, null) === "relogin" && whyOf(true, S({ data_access: "plan_required" })) === "relogin");
+    t("WHY:沒登入照舊 signed_out(authRevoked 不管)", whyOf(false, null) === "signed_out");
+    authRevoked = false;
+    t("WHY:accountStatus 只在 401／ACCOUNT_TOKEN_INVALID 設 authRevoked,網路錯走 catch 不動它", /if \(r\.status === 401 \|\| \(r\.status === 403 && r\.body && r\.body\.error_code === "ACCOUNT_TOKEN_INVALID"\)\) \{ if \(currentWho\(\) === who\) authRevoked = true; return null; \}/.test(src)
+      && /\} catch \(_\) \{ return null; \}\n\}/.test(cut("accountStatus")));
     t("WHY:登入、答案太舊不沿用 → unknown", (() => { lastAcct = { at: Date.now() - ACCT_FRESH_MS - 1, body: S({ data_access: "none", reason: "NO_CARD" }) }; return dataAccessWhy(true) === "unknown"; })());
+    t("WHY:方案制 plan_required → no_plan;有試用資格又沒卡 → no_card(綁卡就有試用資料)", whyOf(true, S({ data_access: "plan_required", reason: "NO_CARD" })) === "no_plan"
+      && whyOf(true, S({ data_access: "plan_required", reason: "NO_CARD", trial_eligible: true })) === "no_card" && whyOf(true, S({ data_access: "plan_required", reason: null })) === "no_plan");
+    // paywall-redesign-2026-10-21 §2.2:沒卡看 has_card(跟 can_run 脫鉤);舊 api 沒這欄退回 reason
+    t("WHY:方案制、has_card:false、還有綁卡前額度(can_run=true、reason 空)、有試用資格 → no_card(舊碼看 reason,這裡會講成 no_plan)",
+      whyOf(true, S({ can_run: true, data_access: "plan_required", reason: null, has_card: false, trial_eligible: true })) === "no_card");
+    t("WHY:方案制、has_card:false 但試用資格用掉 → no_plan;has_card:true(就算 reason 還是 NO_CARD)→ no_plan", whyOf(true, S({ data_access: "plan_required", has_card: false, trial_eligible: false })) === "no_plan"
+      && whyOf(true, S({ data_access: "plan_required", has_card: true, trial_eligible: true })) === "no_plan" && whyOf(true, S({ can_run: false, data_access: "plan_required", has_card: true, reason: "NO_CARD", trial_eligible: true })) === "no_plan");
+    t("WHY:方案制、額度用完(can_run=false、reason NO_CARD、has_card:false)、有試用資格 → no_card", whyOf(true, S({ can_run: false, data_access: "plan_required", reason: "NO_CARD", has_card: false, trial_eligible: true })) === "no_card");
+    t("WHY:切換前(data_access none)不看 has_card:照舊只看 reason", whyOf(true, S({ data_access: "none", reason: null, has_card: false })) === "no_balance");
+    t("WHY:方案制 payment_failed → plan_failed", whyOf(true, S({ data_access: "payment_failed", reason: null })) === "plan_failed");
     t("WHY:帳號有資料、本機卻沒 key 檔 → unknown(不是錢的問題)", whyOf(true, S({ data_access: "billed", reason: null })) === "unknown");
     fs.rmSync(WS, { recursive: true, force: true });
     console.log(red ? `\n${red} 紅` : "\nALL PASS"); process.exit(red ? 1 : 0);

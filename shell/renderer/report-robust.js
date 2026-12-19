@@ -7,8 +7,8 @@
  *
  * 這支**不依賴桌面版的全域**,環境全在 opts:`t` = i18n;`onScan(name, opener, begin, info)` = 掃描鈕的送出(確認框按下時先叫 begin(),暖機那段也算已送出;
  * info = scanInfo():rescan / stale / 這次會用的期間與手續費 / 上次的兩軸)
- * (回 Promise<turn|false>:跑起來的那一回合的序號,送出成功才鎖成「已送出」);`busy` = 回合進行中;
- * `turn` = 目前回合序號(「已送出」只認送出那一輪);`scope` = 這一袋是哪一邊(本機 / 雲端同名策略不互相污染);
+ * (回 Promise<{sid, seq}|false>:跑起來的那一輪,送出成功才鎖成「已送出」);`live(紀錄)` = 那一輪還在不在跑;
+ * `scope` = 這一袋是哪一邊(本機 / 雲端同名策略不互相污染);
  * `buildMeta(o)` = 回測那一行 meta 的組法(交進去的是回測的 symbol / interval + 掃描自己的期間;沒給就只寫手續費與「掃描 R×C」);`resync()` / `refocus()` 同 report-wf.js。之後 web 也能載同一支。
  *
  * scan.json 是機器端 lib/param_scan.write_scan 寫的、雲端那份又經 api 轉過一手:兩邊都
@@ -21,6 +21,9 @@
   const ROB_MAX_DIM = 40;          // 每軸格數上限(同 api 的 _clean_scan);再大不是給人看的,也防 DOM 爆量
   const ROB_STEPS = [0.5, 1.0, 1.75];   // |Sharpe| 四階色深門檻(同雲端)
   const ROB_ALPHA = [0.12, 0.23, 0.34, 0.45];   // 四階 alpha = 雲端 color-mix 的 12/23/34/45%
+  /* 熱圖外層(.rob-heat-body)的寬上限:一格最寬 120,寬欄時格子不拉成橫帶(designer desktop-widescreen-2026-11-24 §2.3)。
+     列標 84 + 每欄 120 + border-spacing(欄數 + 2 個,同 table min-width 的算法),再加 frame 的內距與框 34、直軸名 15 + 間距 8。表照舊 width:100%,窄時照舊橫捲 */
+  const heatCap = (nCols) => 84 + nCols * 120 + (nCols + 2) * 4 + 34 + 23;
 
   const isNum = (v) => typeof v === "number" && isFinite(v);
 
@@ -142,9 +145,11 @@
     const peak = cellIdx(raw.peak, R, C) || argmax(grid);
     const plateau = cellIdx(raw.plateau, R, C) || argmax(nbr);
     if (!peak || !plateau) return null;   // 全格沒交易,沒東西可講
+    // 單參數策略:第二軸只有一格、名字 "_"(references/lib.md › Single-constant;同 report-wf.js)。第二個常數固定 0,定位與過時判定只看第一個
+    const single = C === 1 && raw.col_param === "_";
     // cur:null=未知;{i,j}=在網格上;{i:null,j:null,vals}=在掃描範圍外
     let cur = null, stale = false;
-    const rvNow = constFromCode(code, raw.row_param), cvNow = constFromCode(code, raw.col_param);
+    const rvNow = constFromCode(code, raw.row_param), cvNow = single ? 0 : constFromCode(code, raw.col_param);
     if (rvNow !== null && cvNow !== null) {
       const i = locate(rows, rvNow), j = locate(cols, cvNow);
       cur = i >= 0 && j >= 0 ? { i: i, j: j } : { i: null, j: null, vals: [rvNow, cvNow] };
@@ -162,9 +167,9 @@
     const ctx = { start: day10(raw.start), end: day10(raw.end), fee: isNum(raw.fee) && raw.fee >= 0 ? pct4(raw.fee) : null, gen: isNum(raw.generated_at) ? raw.generated_at : null };
     const now = nowOf(stats);
     const changed = scanChanges(ctx, now);
-    if (changed.period || changed.fee) stale = true;
+    if (changed.period || changed.fee || raw.code_stale === true) stale = true;
     if (stale) cur = null;
-    return { stale, changed, ctx, now, rowParam: raw.row_param, colParam: raw.col_param, rows, cols, grid, nbr, w, peak, plateau, cur, rd: decimals(rows), cd: decimals(cols) };
+    return { stale, changed, ctx, now, rowParam: raw.row_param, colParam: raw.col_param, single, rows, cols, grid, nbr, w, peak, plateau, cur, rd: decimals(rows), cd: decimals(cols) };
   }
   // 費率顯示:至少兩位、最多四位(0.05 → 0.05、0.045 → 0.045);兩位以內跟回測 meta 的 fmtFixed 一樣
   function feeTxt(v) {
@@ -185,7 +190,8 @@
    * ——pv 的 U+2212 會被原樣抄進 Python(同 web robAskRescan);確認框顯示照用 pv */
   function gridInfo(sc) {
     const lo = (a) => Math.min.apply(null, a), hi = (a) => Math.max.apply(null, a), R = sc.rows, C = sc.cols;
-    return { rp: sc.rowParam, r0: pv(lo(R), sc.rd), r1: pv(hi(R), sc.rd), cp: sc.colParam, c0: pv(lo(C), sc.cd), c1: pv(hi(C), sc.cd), R: String(R.length), C: String(C.length),
+    if (sc.single) return { single: true, rp: sc.rowParam, r0: pv(lo(R), sc.rd), r1: pv(hi(R), sc.rd), R: String(R.length), raw: { rp: sc.rowParam, r0: String(lo(R)), r1: String(hi(R)) } };
+    return { single: false, rp: sc.rowParam, r0: pv(lo(R), sc.rd), r1: pv(hi(R), sc.rd), cp: sc.colParam, c0: pv(lo(C), sc.cd), c1: pv(hi(C), sc.cd), R: String(R.length), C: String(C.length),
       raw: { rp: sc.rowParam, r0: String(lo(R)), r1: String(hi(R)), cp: sc.colParam, c0: String(lo(C)), c1: String(hi(C)) } };
   }
   // 目前參數的落點:穩健格本身優先於尖峰(兩者同格時不是風險),再看是否在 plateau 的鄰域內
@@ -212,7 +218,15 @@
     if (s.indexOf("e") >= 0) return s.replace("-", MINUS);   // 科學記號:toFixed 會印成一串 0
     return (v < 0 ? MINUS : "") + Math.abs(v).toFixed(d);
   }
-  function pair(sc, i, j) { return pv(sc.rows[i], sc.rd) + " / " + pv(sc.cols[j], sc.cd); }
+  function pair(sc, i, j) {
+    if (sc.single) return pv(sc.rows[i], sc.rd);
+    return pv(sc.rows[i], sc.rd) + " / " + pv(sc.cols[j], sc.cd);
+  }
+  // 掃描範圍外的目前值(cur.vals):寫法同 pair
+  function pairVals(sc, vals) {
+    if (sc.single) return pv(vals[0], sc.rd);
+    return pv(vals[0], sc.rd) + " / " + pv(vals[1], sc.cd);
+  }
   function f2(v) {
     if (!isNum(v)) return DASH;
     const s = Math.abs(v).toFixed(2);
@@ -262,7 +276,8 @@
     tipEl.setAttribute("role", "tooltip");
     tipEl.setAttribute("aria-hidden", "true");
     document.body.appendChild(tipEl);
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape") hideTip(); });
+    // 泡泡是最上層:window capture 比任何框與選單的 Esc 都先跑,收掉看得見的那顆就不往下傳(一下只收一層)
+    window.addEventListener("keydown", (e) => { if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229 && hideTip()) { e.preventDefault(); e.stopPropagation(); } }, true);
     // 錨點不在畫面上了(換頁、重畫)就收不到 leave / blur;視窗退到背景也一樣
     const gone = () => { if (tipAnchor && !tipAnchor.getClientRects().length) hideTip(); };
     document.addEventListener("pointermove", gone);
@@ -283,11 +298,13 @@
     tip.setAttribute("aria-hidden", "false");
   }
   function hideTip() {
-    if (!tipEl) return;
+    if (!tipEl) return false;
+    const shown = tipEl.classList.contains("is-on");
     tipAnchor = null;
     tipEl.classList.remove("is-on");
     tipEl.setAttribute("aria-hidden", "true");
     document.querySelectorAll(".rob-tbl td.is-hover").forEach((td) => td.classList.remove("is-hover"));
+    return shown;
   }
   // 有說明的標籤:觸發點用 app.css 的 .mp-tip 樣式(點線底線),泡泡走上面的單例;內容鏡射在 aria-describedby 指到的單例上
   function tipLabel(text, tip) {
@@ -318,7 +335,11 @@
       meta.appendChild(g);
     };
     if (sc.ctx.fee !== null) group(opts.t("bt.fee"), feeTxt(sc.ctx.fee) + "%");
-    group(opts.t("rob.metaScan"), sc.rows.length + "×" + sc.cols.length);
+    if (sc.single) {   // 「掃描 20 格」:沒有第二軸就不寫 N×1
+      const g = el("span", "mgrp");
+      g.appendChild(el("span", "", opts.t("rob.metaScan")));
+      meta.appendChild(fillMono(g, opts.t("rob.cells"), { n: String(sc.rows.length) }));
+    } else group(opts.t("rob.metaScan"), sc.rows.length + "×" + sc.cols.length);
     return meta;
   }
 
@@ -341,7 +362,9 @@
     const card = el("div", "rob-card");
     const where = robWhere(sc), pk = sc.peak, pl = sc.plateau;
     const atPlateau = !sc.stale && !!sc.cur && sc.cur.i === pl.i && sc.cur.j === pl.j;
-    const TAG = atPlateau ? ["is-neutral", t("rob.tag.atPlateau")] : {
+    // 單參數:en 不能再寫 pair / parameters,換 *1 那組 key(zh 同字);其餘落點句沿用
+    const k1 = sc.single ? "1" : "";
+    const TAG = atPlateau ? ["is-neutral", t("rob.tag.atPlateau" + k1)] : {
       peak: ["is-risk", t("rob.tag.peak")],
       inside: ["is-neutral", t("rob.tag.inside")],
       outside: ["is-neutral", t("rob.tag.outside")],
@@ -353,9 +376,9 @@
     const parts = where === "stale" ? staleParts(sc) : [];
     if (parts.length) card.appendChild(staleSentence(parts, t));
     else card.appendChild(el("p", "rob-verdict", atPlateau ? t("rob.verdict.atPlateau") : {
-      peak: t("rob.verdict.peak"),
-      inside: t("rob.verdict.inside"),
-      outside: t("rob.verdict.outside"),
+      peak: t("rob.verdict.peak" + k1),
+      inside: t("rob.verdict.inside" + k1),
+      outside: t("rob.verdict.outside" + k1),
       outscan: t("rob.verdict.outscan"),
       stale: t("rob.verdict.stale"),
     }[where]));
@@ -364,10 +387,10 @@
     const tbl = el("table", "rob-cmp-tbl");
     const thead = el("thead"), hr = el("tr");
     hr.appendChild(el("th"));
-    hr.appendChild(el("th", "prm mono", sc.rowParam + " / " + sc.colParam));
+    hr.appendChild(el("th", "prm mono", sc.single ? sc.rowParam : sc.rowParam + " / " + sc.colParam));
     hr.appendChild(el("th", null, t("rob.cmp.sharpe")));
     const thN = el("th");
-    thN.appendChild(tipLabel(t("rob.cmp.nbr"), t("rob.cmp.nbrTip", { k: String(2 * sc.w + 1) })));
+    thN.appendChild(tipLabel(t("rob.cmp.nbr"), t("rob.cmp.nbrTip" + k1, { k: String(2 * sc.w + 1) })));
     hr.appendChild(thN);
     thead.appendChild(hr);
     tbl.appendChild(thead);
@@ -388,7 +411,7 @@
     tbody.appendChild(row("plateau", t("rob.cmp.plateau"), pair(sc, pl.i, pl.j), sc.grid[pl.i][pl.j], sc.nbr[pl.i][pl.j]));
     if (sc.cur && !atPlateau && where !== "peak") {
       const c = sc.cur;
-      if (c.i === null) tbody.appendChild(row(null, t("rob.cmp.cur"), pv(c.vals[0], sc.rd) + " / " + pv(c.vals[1], sc.cd), null, null));
+      if (c.i === null) tbody.appendChild(row(null, t("rob.cmp.cur"), pairVals(sc, c.vals), null, null));
       else tbody.appendChild(row(null, t("rob.cmp.cur"), pair(sc, c.i, c.j), sc.grid[c.i][c.j], sc.nbr[c.i][c.j]));
     }
     tbl.appendChild(tbody);
@@ -402,6 +425,7 @@
 
   // 真 <table>(th scope):原始 Sharpe / 鄰域平均切換、▲ 尖峰 ● 穩健、目前參數(虛線框)、tooltip、legend
   function buildHeat(sc, t) {
+    const k1 = sc.single ? "1" : "";   // 單參數:aria / 鄰域 label / 「目前參數」圖例換 *1 key(en 單數、不寫第二軸)
     const wrap = el("div", "rob-heat");
     const head = el("div", "rob-heat-head");
     const label = el("div", "bt-label rob-heat-label", t("rob.heatRaw"));
@@ -418,16 +442,25 @@
     wrap.appendChild(head);
 
     const frame = el("div", "rob-frame");
-    const tbl = el("table", "rob-tbl");
-    tbl.setAttribute("aria-label", t("rob.heatAria", { rp: sc.rowParam, cp: sc.colParam }));
+    const tbl = el("table", "rob-tbl" + (sc.single ? " is-single" : ""));   // is-single = 一欄不拉滿的唯一 CSS 鉤子
+    tbl.setAttribute("aria-label", sc.single ? t("rob.heatAria1", { rp: sc.rowParam }) : t("rob.heatAria", { rp: sc.rowParam, cp: sc.colParam }));
     // 每欄 52px 的可讀下限放在 table 的 min-width(同 .bt-heat):欄數多才撐過 frame 橫捲,不縮字。
-    // fixed layout 先扣掉 border-spacing 再分欄:角落欄 + cols 共 cols+1 欄,spacing 是 cols+2 個
-    tbl.style.minWidth = Math.max(340, 84 + sc.cols.length * 52 + (sc.cols.length + 2) * 4) + "px";
+    // fixed layout 先扣掉 border-spacing 再分欄:角落欄 + cols 共 cols+1 欄,spacing 是 cols+2 個。
+    // 單參數不設:340 的地板會頂掉 .is-single 的 max-width,390 寬還會逼出橫捲
+    if (!sc.single) tbl.style.minWidth = Math.max(340, 84 + sc.cols.length * 52 + (sc.cols.length + 2) * 4) + "px";
+    /* 軸名不擠在左上角那一格(QA 0159 R3-2;spec p3-0160 §5):橫軸名在熱圖上方、跨所有欄,直軸名直排在左側,都不截;
+       真的放不下才截尾,title 放全名。照舊用常數名(跟程式碼分頁、agent 講的參數名對得上) */
     const thead = el("thead"), hr = el("tr");
+    if (!sc.single) {
+      const ar = el("tr", "rob-ax-row"), ac = el("th", "rob-ax-c");
+      ar.appendChild(el("th", "corner"));
+      ac.colSpan = sc.cols.length; ac.scope = "colgroup";
+      const cs = el("span", "mono", sc.colParam + " →"); cs.title = sc.colParam; ac.appendChild(cs);
+      ar.appendChild(ac); thead.appendChild(ar);
+    }
     const corner = el("th", "corner");
-    corner.append(el("span", "r mono", sc.rowParam + " ↓"), el("span", "mono", sc.colParam + " →"));
     hr.appendChild(corner);
-    sc.cols.forEach((c) => { const th = el("th", null, pv(c, sc.cd)); th.scope = "col"; hr.appendChild(th); });
+    sc.cols.forEach((c) => { const th = el("th", null, sc.single ? "" : pv(c, sc.cd)); th.scope = "col"; hr.appendChild(th); });
     thead.appendChild(hr);
     tbl.appendChild(thead);
 
@@ -453,7 +486,7 @@
         td.dataset.glyph = isPl ? "plateau" : isPk ? "peak" : "";
         const raw = sc.grid[i][j];
         const val = raw === null ? t("rob.tipNa") : t("rob.tipSharpe", { s: f2(raw), n: f2(sc.nbr[i][j]) });
-        td.setAttribute("aria-label", sc.rowParam + " " + pv(r, sc.rd) + " · " + sc.colParam + " " + pv(c, sc.cd) + ": " + val + (roles.length ? "(" + roles.join(" · ") + ")" : ""));
+        td.setAttribute("aria-label", sc.rowParam + " " + pv(r, sc.rd) + (sc.single ? "" : " · " + sc.colParam + " " + pv(c, sc.cd)) + ": " + val + (roles.length ? "(" + roles.join(" · ") + ")" : ""));
         if (roles.length) td.tabIndex = 0;
         tr.appendChild(td);
         cells.push(td);
@@ -462,7 +495,12 @@
     });
     tbl.appendChild(tbody);
     frame.appendChild(tbl);
-    wrap.appendChild(frame);
+    const body = el("div", "rob-heat-body"), axR = el("div", "rob-ax-r mono", sc.rowParam + " →");   // 直排時「→」轉成朝下
+    axR.title = sc.rowParam; axR.setAttribute("aria-hidden", "true");   // 讀屏從表的 aria-label 與每格 aria-label 拿參數名
+    const R = window.BlaveReport || {};
+    if (!sc.single) body.style.maxWidth = heatCap(sc.cols.length) + "px";   // 單參數由 .is-single 的 328 收
+    body.append(axR, R.scrollFade ? R.scrollFade(frame, t("rp.tab.rob")) : frame);
+    wrap.appendChild(body);
 
     const legend = el("div", "rob-legend");
     function item(sw, frag) {
@@ -480,10 +518,10 @@
     legend.appendChild(item(sw("plateau"), fillMono(el("span"), t("rob.legend.plateau"), { prm: pair(sc, sc.plateau.i, sc.plateau.j) })));
     if (sc.cur && sc.cur.i !== null) {
       const c = sc.cur;
-      if (c.i === sc.plateau.i && c.j === sc.plateau.j) legend.appendChild(item(sw("plateau", true), document.createTextNode(t("rob.legend.curPlateau"))));
-      else legend.appendChild(item(sw(null, true), document.createTextNode(c.i === sc.peak.i && c.j === sc.peak.j ? t("rob.legend.curPeak") : t("rob.legend.cur"))));
+      if (c.i === sc.plateau.i && c.j === sc.plateau.j) legend.appendChild(item(sw("plateau", true), document.createTextNode(t("rob.legend.curPlateau" + k1))));
+      else legend.appendChild(item(sw(null, true), document.createTextNode(c.i === sc.peak.i && c.j === sc.peak.j ? t("rob.legend.curPeak" + k1) : t("rob.legend.cur" + k1))));
     } else if (sc.cur) {
-      legend.appendChild(item(null, fillMono(el("span"), t("rob.legend.curOff"), { prm: pv(sc.cur.vals[0], sc.rd) + " / " + pv(sc.cur.vals[1], sc.cd) })));
+      legend.appendChild(item(null, fillMono(el("span"), t("rob.legend.curOff" + k1), { prm: pairVals(sc, sc.cur.vals) })));
     }
     legend.appendChild(item(null, document.createTextNode(t("rob.legend.na"))));
     wrap.appendChild(legend);
@@ -507,7 +545,7 @@
       bNbr.setAttribute("aria-pressed", mode === "nbr" ? "true" : "false");
       label.textContent = "";
       if (mode === "raw") label.textContent = t("rob.heatRaw");
-      else fillMono(label, t("rob.heatNbr"), { k: String(2 * sc.w + 1) });
+      else fillMono(label, t("rob.heatNbr" + k1), { k: String(2 * sc.w + 1) });
       paint(mode);
     }
     bRaw.addEventListener("click", () => setMode("raw"));
@@ -518,7 +556,8 @@
       const i = +td.dataset.i, j = +td.dataset.j, raw = sc.grid[i][j];
       showTip(td, (tip) => {
         const l1 = el("div");
-        l1.append(el("span", "mono", sc.rowParam + " " + pv(sc.rows[i], sc.rd)), el("span", "tl", " · "), el("span", "mono", sc.colParam + " " + pv(sc.cols[j], sc.cd)));
+        l1.appendChild(el("span", "mono", sc.rowParam + " " + pv(sc.rows[i], sc.rd)));
+        if (!sc.single) l1.append(el("span", "tl", " · "), el("span", "mono", sc.colParam + " " + pv(sc.cols[j], sc.cd)));
         tip.appendChild(l1);
         const l2 = el("div");
         if (raw === null) l2.textContent = t("rob.tipNa");
@@ -552,8 +591,13 @@
     });
     if (hi <= frame.clientWidth) return;
     const pitch = (() => { const c = frame.querySelectorAll("tbody tr:first-child td"); return c.length > 1 ? c[1].getBoundingClientRect().left - c[0].getBoundingClientRect().left : 0; })();
-    let want = Math.max(0, Math.min(lo - 84 - 24, hi - frame.clientWidth + 16));   // 84 = 釘住的列標欄、24 = 它的間距 + frame 內距
-    if (pitch > 0) want = Math.floor(want / pitch) * pitch;   // 對齊欄距:第一欄不要半切(設計師複核 09-25 建議 N4)
+    const loCap = lo - 84 - 24;   // 84 = 釘住的列標欄、24 = 它的間距 + frame 內距
+    let want = Math.max(0, Math.min(loCap, hi - frame.clientWidth + 16));
+    if (pitch > 0) {   // 對齊欄距:第一欄不要半切(設計師複核 09-25 建議 N4)
+      const down = Math.floor(want / pitch) * pitch;
+      // 往下取整最多退回 pitch-1,會吃掉右邊 16 的餘量把最右的標記切掉;那時多捲一欄(不把第一個標記推到列標底下才行)
+      want = hi - down > frame.clientWidth && down + pitch <= loCap ? down + pitch : down;
+    }
     frame.scrollLeft = want;
   }
 
@@ -563,10 +607,28 @@
    * 而且就是送出的那一回合、而且掃描結果 / 程式碼 / 明確回測沒變——三者缺一就回原本的鈕:新結果到了 sig 變;
    * 掃描回合結束沒產出、之後任何無關回合開始時 turn 對不上;scope 讓本機 / 雲端的同名策略不互相污染 */
   const sent = new Map();
+  /* 三個驗證分頁的鈕態(canon › 驗證分頁重跑鈕):參數掃描、樣本外驗證、成交測試共用這一份;web workspace.html 同名常數,check_web_desktop_parity.js 逐列比。
+   * kind:out = 描邊、quiet = 文字鈕;實心留給頁首主鈕,這裡沒有。disabled:true = 真 disabled。回合中不鎖,沒有這一態(掃描、樣本外排在後面,更新績效、成交測試照跑);
+   * labelKey 是槽位,各分頁的字串 key 不同(start／rerun／sent／update) */
+  const VAL_BTN = {
+    behind: { kind: "out", disabled: false, labelKey: "update" },
+    sent: { kind: "out", disabled: true, labelKey: "sent" },
+    empty: { kind: "out", disabled: false, labelKey: "start" },
+    stale: { kind: "out", disabled: false, labelKey: "rerun" },
+    fresh: { kind: "quiet", disabled: false, labelKey: "rerun" },
+  };
+  const VAL_BTN_ORDER = ["behind", "sent", "empty", "stale", "fresh"];
+  const VAL_BTN_CLS = { out: "btn-out", quiet: "btn-quiet" };
+  // flags = { behind, sent, empty, stale }:照優先序取第一個成立的態;都不成立就是 fresh
+  function valBtn(flags) {
+    const f = flags || {}, state = VAL_BTN_ORDER.find((k) => k === "fresh" || !!f[k]), row = VAL_BTN[state];
+    return { state, cls: VAL_BTN_CLS[row.kind], kind: row.kind, labelKey: row.labelKey, disabled: row.disabled === true };
+  }
+
   const shown = new WeakMap();   // container → 這一次畫的那一份(robSync 就地改鈕或整片重畫、onScan 回來時對一下容器沒換成別支)
   const sentKey = (opts, name) => (opts.scope || "") + ":" + name;
-  // pending = 確認框按下、submitMessage 還沒回來(暖機):那段 running 已是 true,認它才不會顯示「agent 正在回覆上一則訊息」(稽核 P2-1)
-  const isSent = (st, opts) => { const s = sent.get(sentKey(opts, st.name)); return !!opts.busy && !!s && s.sig === st.sig && (s.pending || s.turn === opts.turn); };
+  // pending = 確認框按下、submitMessage 還沒回來(暖機);之後認送出的那一輪(opts.live):別條開跑不算,同一條接著聊的下一輪也不算
+  const isSent = (st, opts) => { const s = sent.get(sentKey(opts, st.name)); return !!s && s.sig === st.sig && (s.pending || (typeof opts.live === "function" && opts.live(s))); };
 
   // 送給呼叫端組確認框與訊息的:這次會用的期間 / 手續費(現在的回測),重新掃描另帶上次的兩軸
   function scanInfo(stats, sc) {
@@ -580,62 +642,77 @@
     btn.append(sp, document.createTextNode(text));
   }
 
-  // 就地把鈕與那一行說明對到現在的回合狀態;不重建節點(焦點留在鈕上)。結果頁的「已送出」由整片重畫處理,這裡不換字
+  // 就地把鈕對到現在的狀態;不重建節點(焦點留在鈕上)。結果頁的「已送出」由整片重畫處理,這裡不換字
   function syncBtn(st, opts) {
-    const on = isSent(st, opts);
-    // 拿著焦點的鈕要停用(暖機 / 別的回合開了):先把焦點交給分頁鈕,不讓它掉到 <body>(設計複稽核 R2,0.1.9 就有)
-    if (opts.busy && !st.btn.disabled && document.activeElement === st.btn && typeof opts.refocus === "function") opts.refocus();
-    st.btn.disabled = !!opts.busy;
-    if (st.kind === "empty") st.btn.textContent = opts.t(on ? "rob.btnSent" : "rob.btnScan");
-    const wantCap = !!opts.busy && !on;   // 回合進行中 submit 會直接回 false,按了沒反應像壞掉:鎖鈕 + 一行說明
-    if (wantCap && !st.cap) { st.cap = el("p", "rob-cap", opts.t("rob.busy")); st.box.appendChild(st.cap); }
-    else if (!wantCap && st.cap) { st.cap.remove(); st.cap = null; }
+    const on = isSent(st, opts), v = valBtn({ sent: on, empty: st.kind === "empty", stale: st.stale });
+    st.btn.className = v.cls + (st.kind === "result" ? " rob-go" : "");
+    // 回合中不鎖(別條在跑照送,另開分頁);已送出是真 disabled:拿著焦點的鈕要停用,先交給分頁鈕
+    if (v.disabled && !st.btn.disabled && document.activeElement === st.btn && typeof opts.refocus === "function") opts.refocus();
+    st.btn.disabled = v.disabled;
+    if (st.kind === "empty") {
+      if (on) busyLabel(st.btn, opts.t("rob.btnBusy")); else st.btn.textContent = opts.t("rob.btnScan");
+      st.sr.textContent = on ? opts.t("rob.btnBusy") : "";   // 鈕字換了讀屏不一定唸(同 report-wf.js setWait)
+    }
   }
   function wireBtn(container, st, info, opts) {
     st.btn.addEventListener("click", () => {
       if (typeof opts.onScan !== "function") return;
       const key = sentKey(opts, st.name), sig = st.sig;
       const begin = () => sent.set(key, { sig, turn: null, pending: true });   // 呼叫端在確認框按下、送出之前叫
-      Promise.resolve(opts.onScan(st.name, st.btn, begin, info)).catch(() => false).then((turn) => {
-        if (!turn && turn !== 0) {
-          // 沒送出去:收掉 pending,照現在的回合狀態就地換鈕(忙碌就是停用 + 那一行說明)
+      Promise.resolve(opts.onScan(st.name, st.btn, begin, info)).catch(() => false).then((at) => {
+        if (!at) {
+          // 沒送出去:收掉 pending,就地換回鈕
           const cur = sent.get(key);
           if (cur && cur.pending) { sent.delete(key); if (typeof opts.resync === "function") opts.resync(); }
           if (document.activeElement === document.body && typeof opts.refocus === "function") opts.refocus();   // 同 report-wf.js(R2)
           return;
         }
-        sent.set(key, { sig, turn });
+        sent.set(key, { sig, sid: at.sid, turn: at.seq });
         const now = shown.get(container);   // 送出成功 = 那一回合已開
-        if (now === st && st.kind === "empty") syncBtn(st, { ...opts, busy: true, turn });
+        if (now === st && st.kind === "empty") syncBtn(st, opts);
         // 結果頁:結論卡與熱圖收掉、只留 meta 與鈕(回合開始時 robSync 多半已經畫好了,那時 now.sent 已是 true)
-        else if (now && now.kind === "result" && now.data === st.data && !now.sent) renderRobust(container, st.data, { ...opts, busy: true, turn });
+        else if (now && now.kind === "result" && now.data === st.data && !now.sent) renderRobust(container, st.data, opts);
       });
     });
   }
+  /* 空狀態 = Setup fog(canon › Components › Setup fog;spec param-scan-empty-2026-11-09 A 案):示意底是掃完那一頁的真版面
+   * (meta、結論卡、熱圖),用結果頁同一支 builder 畫固定假資料,不讀用戶的任何東西。|Sharpe| 都 <1.75:色階只到第三階 34%,模糊後不出亮塊 */
+  const FOG_SCAN = { row_param: "p1", col_param: "p2", row_vals: [10, 15, 20, 25, 30, 35], col_vals: [1, 1.5, 2, 2.5, 3, 3.5, 4], window: 1, fee: 0.0005, start: "2021-01-01", end: "2026-11-01",
+    grid: [[-0.4, -0.1, 0.3, 0.6, 0.4, 0.1, -0.2], [-0.2, 0.2, 0.7, 1.1, 0.9, 0.5, 0], [0.1, 0.5, 1, 1.4, 1.2, 0.6, 0.2],
+      [0, 0.4, 0.9, 1.3, 1.6, 0.4, -0.3], [-0.3, 0.1, 0.5, 0.8, 0.3, -0.2, -0.5], [-0.6, -0.3, 0, 0.2, -0.1, -0.4, -0.7]] };
+  function fogUnder(opts) {
+    const sc = sanitizeScan(FOG_SCAN, null, "p1 = 25\np2 = 2.5\n"), root = el("div", "bt rob");
+    root.append(buildMeta({ symbol: "BTCUSDT", interval: "1h" }, sc, opts), buildCard(sc, opts.t), buildHeat(sc, opts.t).node);
+    return root;
+  }
   function renderEmpty(el0, data, sig, opts) {
-    const box = el("div", "rob-empty");
-    box.appendChild(el("p", "rob-empty-txt", opts.t("rob.empty")));
-    const btn = el("button", "btn-fill");
+    const fog = el("div", "fog rob-fog"), under = el("div", "fog-under"), card = el("div", "fog-card");
+    under.setAttribute("aria-hidden", "true");
+    under.inert = true;
+    try { under.appendChild(fogUnder(opts)); } catch (e) { console.warn("[robust]", e); }
+    const btn = el("button", "btn-out"), sr = el("span", "sr-only");
     btn.type = "button";
-    box.appendChild(btn);
-    const st = { kind: "empty", name: data.name, data, sig, box, btn, cap: null };
+    sr.setAttribute("role", "status");
+    card.append(el("p", "", opts.t("rob.fog")), btn, sr);
+    fog.append(under, card);
+    const st = { kind: "empty", name: data.name, data, sig, box: fog, btn, sr };
     wireBtn(el0, st, scanInfo(data.stats && typeof data.stats === "object" ? data.stats : null, null), opts);
     shown.set(el0, st);
     syncBtn(st, opts);
     el0.textContent = "";
-    el0.appendChild(box);
+    el0.appendChild(fog);
   }
   /* 結果頁頂列:meta(掃描自己的條件)+「重新掃描」(位置同樣本外驗證的「重新驗證」,右上)。
-   * 新鮮 = 描邊鈕(焦點留給結論卡);過時 = 填色鈕;已送出 = 填色、停用、鈕裡轉圈 */
+   * 鈕型照 VAL_BTN(syncBtn 套);已送出時鈕裡轉圈 */
   function buildTop(container, data, stats, sc, opts, snt) {
     const top = el("div", "rob-top");
     try { top.appendChild(buildMeta(stats, sc, opts)); } catch (e) { console.warn("[robust]", e); }
-    const btn = el("button", (snt || sc.stale ? "btn-fill" : "btn-out") + " rob-go");
+    const btn = el("button", "rob-go");
     btn.type = "button";
-    if (snt) busyLabel(btn, opts.t("rob.btnSent"));
+    if (snt) busyLabel(btn, opts.t("rob.btnBusy"));
     else btn.textContent = opts.t("rob.btnRescan");
     top.appendChild(btn);
-    const st = { kind: "result", name: data.name, data, sig: sentSig(data), box: top, btn, cap: null, sent: snt };
+    const st = { kind: "result", name: data.name, data, sig: sentSig(data), box: top, btn, sent: snt, stale: !!sc.stale };
     wireBtn(container, st, scanInfo(stats, sc), opts);
     shown.set(container, st);
     syncBtn(st, opts);
@@ -691,9 +768,9 @@
     const sc = sanitizeScan(d && d.scan, d && d.stats, d && d.code);
     if (!sc) return null;
     const pl = sc.plateau, at = !sc.stale && !!sc.cur && sc.cur.i === pl.i && sc.cur.j === pl.j, where = robWhere(sc);
-    return { rows: sc.rows.length, cols: sc.cols.length, tag: at ? "rob.tag.atPlateau" : where === "stale" ? null : "rob.tag." + where };
+    return { rows: sc.rows.length, cols: sc.cols.length, single: sc.single, tag: at ? "rob.tag.atPlateau" + (sc.single ? "1" : "") : where === "stale" ? null : "rob.tag." + where };
   };
   // 純計算函式掛出來給核對腳本用(tests/check_shell_robust.js);畫面不靠這個
   // report-wf.js(樣本外驗證)的軸、常數讀法、數字格式也從這裡拿(同一套,不另抄)
-  window.BlaveReport._rob = { sanitizeScan, staleParts, staleTpl, scanChanges, feeTxt, gridInfo, scanInfo, ROB_END_GRACE_DAYS, robWhere, constFromCode, locate, nbrMean, argmax, decimals, sentSig, pv, f2, numList, ROB_MAX_DIM };
+  window.BlaveReport._rob = { sanitizeScan, staleParts, staleTpl, scanChanges, feeTxt, gridInfo, scanInfo, ROB_END_GRACE_DAYS, robWhere, constFromCode, locate, heatCap, nbrMean, argmax, decimals, sentSig, pv, f2, numList, ROB_MAX_DIM, valBtn };
 })();

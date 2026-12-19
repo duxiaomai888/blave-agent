@@ -115,6 +115,8 @@ def _crypto_closes(b, symbols):
         except _data.DataAccessError:
             # Only when the kline source is Blave: the desktop sets BLAVE_KLINE_SOURCE=binance (public).
             raise Skip(_skip_text("日 K(BLAVE_KLINE_SOURCE 不是 binance)")) from None
+        except _data.BinanceUnavailable:
+            raise Skip("Binance 拒絕這個網路所在的地區(451),日 K 抓不到,這份產不出來。") from None
         except _data.BatchIncomplete as e:   # a report degrades; the missing coins get a note below
             klines = e.partial
         closes = {}
@@ -287,7 +289,7 @@ def _close_gate(b, idx):
             b.ctx["休市表出處"] = src
             skip += f"。休市表出處(轉述時原文照附):{src}"
     elif last_day != date:
-        skip = (f"{date} 的加權指數收盤尚未入庫,或今日臨時停市(颱風停市不在休市表內);"
+        skip = (f"{date} 的加權指數收盤尚未入庫,或今日臨時停市(臨時停市當晚或隔天早上才補進休市表);"
                 f"最近一個有收盤資料的交易日是 {last_day}")
     if skip:
         b.notes.append(skip)
@@ -323,8 +325,9 @@ def _price_twstock(b, stock_id, bars):
         df["Volume"] = df["Volume"] / 1000.0
         if df.index.tz is None:
             df.index = df.index.tz_localize("Asia/Taipei")
-        # publish(lang="en") swaps it through lib.data.PUBLIC_SOURCE_EN.
-        foot.append(("src_free", _data._TW_PUBLIC_SOURCE_ZH if src in ("TWSE", "TPEx") else f"資料來源:{src}"))
+        # Whichever free source answered, the numbers are the exchanges' and no vendor is ever
+        # named on a report. publish(lang="en") swaps it through lib.data.PUBLIC_SOURCE_EN.
+        foot.append(("src_free", _data._TW_PUBLIC_SOURCE_ZH))
     df = T._clean_ohlc(df) if df is not None else df
     if df is None or len(df) < 2:
         raise ValueError(f"{stock_id} 日 K 不足兩個交易日")
@@ -364,13 +367,15 @@ def _price_crypto(b, sym, bars):
                                None, b.headers)
     except _data.DataAccessError:
         raise Skip(_skip_text("日 K(BLAVE_KLINE_SOURCE 不是 binance)")) from None
+    except _data.BinanceUnavailable:
+        raise Skip("Binance 拒絕這個網路所在的地區(451),日 K 抓不到,這份產不出來。") from None
     df = T._clean_ohlc(df) if df is not None else df
     if df is None or len(df) < 2:
         raise ValueError(f"{s} 日 K 不足")
     c = df["Close"].dropna()
     last, chg = float(c.iloc[-1]), float(c.iloc[-1] / c.iloc[-2] - 1)
     _data_day(b, label, str(c.index[-1].date()))
-    b.ctx[_mark(b, label, "價格")] = f"{T._num(last, 2)} USDT({T._pct(chg * 100)})"
+    b.ctx[_mark(b, label, "價格")] = f"{T._num(last, 2)} USDT({_CRYPTO_DAY}{T._pct(chg * 100)})"
     lv = _levels_into(b, df, last, label)
     b.cache["levels"] = (lv, last, "crypto", label)
     # 60 日均仍用整段收盤算,K 線只畫最後 bars 根。
@@ -379,7 +384,7 @@ def _price_crypto(b, sym, bars):
                                       f"60 日均 {T._num(lv['60 日均'], 2)}" if "60 日均" in lv else None),
                        reflines=T._level_lines(lv))
     foot = [("src", "價格:Binance USDT 永續日 K,最後一根為今日未收盤 bar。")]
-    return Brick([ck], [T.kpi(label, T._num(last, 2), T._tone(chg), unit="USDT", delta=T._pct(chg * 100))], foot,
+    return Brick([ck], [T.kpi(label, T._num(last, 2), T._tone(chg), unit="USDT", delta=_CRYPTO_DAY + T._pct(chg * 100))], foot,
                  headline=T._headline(label, chg, last, lv.get("前 20 日高"), "前 20 日高"))
 
 
@@ -395,6 +400,11 @@ def _level_ref(lv):
     if "前 20 日高" not in lv:
         return None
     return ("參考線為前 20 日高 " + T._num(lv["前 20 日高"], 2) + " / 低 " + T._num(lv["前 20 日低"], 2) + "(不含當日)")
+
+
+# 加密日 K 的漲跌是「今日未收盤 bar ÷ 昨收」,Binance 日 K 在台北 08:00 換日。不標窗口時,跟同一份報告裡
+# coin_snapshot／異動表的滾動 24 小時並排會像同一個數字講兩個值(QA 0158 P2-4)
+_CRYPTO_DAY = "08:00 起 "
 
 
 def quote_table(b, symbols=("BTC", "ETH", "SOL"), kpi_n=2, top_mcap=0):
@@ -417,9 +427,9 @@ def quote_table(b, symbols=("BTC", "ETH", "SOL"), kpi_n=2, top_mcap=0):
         rows.append({"symbol": label, "price": T._num(last, 2), "r1": T._pct(r1 * 100),
                      "r7": T._pct(r7 * 100) if r7 is not None else None,
                      "r30": T._pct(r30 * 100) if r30 is not None else None})
-        ctx[label] = f"{T._num(last, 2)},1 日 {T._pct(r1 * 100)}" + (f",30 日 {T._pct(r30 * 100)}" if r30 is not None else "")
+        ctx[label] = f"{T._num(last, 2)},{_CRYPTO_DAY}{T._pct(r1 * 100)}" + (f",30 日 {T._pct(r30 * 100)}" if r30 is not None else "")
         if len(kpis) < kpi_n:
-            kpis.append(T.kpi(label, T._num(last, 2), T._tone(r1), unit="USDT", delta=T._pct(r1 * 100)))
+            kpis.append(T.kpi(label, T._num(last, 2), T._tone(r1), unit="USDT", delta=_CRYPTO_DAY + T._pct(r1 * 100)))
     ctx["資料日"] = str(next(iter(closes.values())).index[-1].date())
     base = next(iter(closes))
     base_c = closes[base]
@@ -715,13 +725,17 @@ _INDICATORS = {
     "爆倉指標": ("fetch_liquidation", True), "巨鯨警報": ("fetch_whale_hunter", True),
     "多空力道": ("fetch_taker_intensity", True),
 }
-# 不是 z-score 的那一支(實測值約 20–30):不能跟 z-score 同軸,單獨一張、不標單位。
+# 原始值的那一支(實測值約 20–30):刻度跟 Blave 自製指標不同,不能同軸,單獨一張、不標單位。
 _RAW_INDICATORS = ("頂尖交易員曝險",)
+# 爆倉指標的 0 不是平常水準(canon 例外句),讀法另寫。
+_SCALE_READ = "數值沒有上下限，0 附近是平常水準，絕對值越大越反常；±2 以上少見、±3 以上極端，各幣用同一把尺；門檻請用回測自己掃"
+_LIQ_READ = "爆倉指標:正值代表空單爆倉較多、負值代表多單較多，0 不等於這個幣的平常水準"
+_GLOSS = {"頂尖交易員曝險": "正 = 淨多", "爆倉指標": "正 = 空單爆倉較多"}
 
 
 def blave_indicators(b, names=("市場方向", "資金稀缺", "頂尖交易員曝險"), symbol=None, kpi=None, raw_chart=True,
                      days=None):
-    """#15 Blave 指標: the z-score series share one line chart (≤4); 頂尖交易員曝險 (raw value)
+    """#15 Blave 指標: the Blave-built indicator series share one line chart (≤4); 頂尖交易員曝險 (raw value)
     gets its own unless `raw_chart=False`. Market-wide names need no symbol; 爆倉 / 巨鯨 /
     多空力道 are per coin. `kpi`: which names go to the KPI row (default all). `days`: the
     chart's window when it is not the recipe's `lookback_days` (which also sets the quote
@@ -747,7 +761,7 @@ def blave_indicators(b, names=("市場方向", "資金稀缺", "頂尖交易員�
     for n in names:
         mine = []
         got[n] = T._indicator(replay, (n,), _mark(b, coin, n) if per_coin(n) else n, b.ctx, mine, b.notes, b.missing,
-                              gloss="正 = 淨多" if n in _RAW_INDICATORS else "0 = 歷史平均")
+                              gloss=_GLOSS.get(n, "0 = 平常"))
         if kpi is None or n in kpi:
             kpis += mine
     z = [(n, "benchmark", x) for n, x in got.items() if x is not None and n not in _RAW_INDICATORS]
@@ -756,21 +770,22 @@ def blave_indicators(b, names=("市場方向", "資金稀缺", "頂尖交易員�
         z[0] = (z[0][0], "primary", z[0][2])
         z0 = z[0][2]
         lead = f"{coin} {z[0][0]}" if per_coin(z[0][0]) else z[0][0]
-        blocks.append(T.line_chart(f"{lead} {float(z0.iloc[-1]):+.2f}(0 = 歷史平均),7 日均 {float(z0.tail(7).mean()):+.2f}", z[:4],
-                                   caption=T._cap("標準化分數,0 = 樣本均值", "日頻資料只到前一個完整日",
+        blocks.append(T.line_chart(f"{lead} {float(z0.iloc[-1]):+.2f}({_GLOSS.get(z[0][0], '0 = 平常')}),7 日均 {float(z0.tail(7).mean()):+.2f}", z[:4],
+                                   caption=T._cap(_SCALE_READ, _LIQ_READ if any(n == "爆倉指標" for n, _, _ in z[:4]) else None,
+                                                  "日頻資料只到前一個完整日",
                                                   f"{z[0][0]} {T._vs7(z[0][2])}")))
     raw = [(n, x) for n, x in got.items() if x is not None and n in _RAW_INDICATORS]
     for n, x in (raw if raw_chart else []):
         blocks.append(T.line_chart(f"{n} {float(x.iloc[-1]):+.2f}(正 = 淨多),7 日均 {float(x.tail(7).mean()):+.2f}",
                                    [("曝險", "primary", x)],
-                                   caption=T._cap("Blave 頂尖交易員曝險指標原始值(非標準化),日頻資料只到前一個完整日",
+                                   caption=T._cap("Blave 頂尖交易員曝險指標原始值,日頻資料只到前一個完整日",
                                                   T._vs7(x))))
     if symbol:
         if z:
-            foot.append(("src", "爆倉 / 巨鯨 / 多空力道為 Blave 指標 z-score。"))
+            foot.append(("src", "爆倉 / 巨鯨 / 多空力道為 Blave 自製指標。"))
     else:
         if z:
-            foot.append(("src", "市場方向 / 資金稀缺為 Blave 指標(z-score)" + (";" if raw else "。")))
+            foot.append(("src", "市場方向 / 資金稀缺為 Blave 自製指標" + (";" if raw else "。")))
         if raw:
             foot.append(("src", "頂尖交易員曝險為指標原始值。"))
         if z or raw:
@@ -1043,7 +1058,7 @@ def _movers_crypto(b, n):
     b.ctx["24 小時跌幅最大"] = f"{down.index[0].replace('USDT', '')} {T._pct(float(bot['change_pct']))}"
     title = f"24 小時漲幅最大 {b.ctx['24 小時漲幅最大']},跌幅最大 {b.ctx['24 小時跌幅最大']}"
     cap = (f"Binance USDT 永續,24 小時成交額前 100 名中漲幅前 {n} 與跌幅前 {n};滾動 24 小時"
-           + (";異常漲跌為 Blave 指標 z-score(日頻,只到前一個完整日)" if signal else ""))
+           + (";異常漲跌為 Blave 自製指標(日頻,只到前一個完整日)" if signal else ""))
     return Brick([T.table(title, cols, rows, caption=cap)], foot=[("src", "漲跌幅:Binance 公開 24 小時行情。")])
 
 
@@ -1245,9 +1260,9 @@ def _volume_vs_20d(b, pair, df):
 
 
 LIQ_MAP_BUCKETS = 50    # 200 桶 4 併 1;連續軸讀的是叢集,契約可讀性建議 ≤60(caption 交代口徑)
-_LIQ_MAP_CAPTION = ("Binance 已發生強平單按成交價位分桶(近 24 小時);單位:百萬 USD;按「Binance 約佔全市場 3 成」"
-                    "的假設放大(×3.3)。綠＝空單爆倉(上漲觸發)、紅＝多單爆倉(下跌觸發);豎虛線＝發稿時現價。"
-                    "曲線虛線＝自排行榜持倉估算的累積清算量,為模型估計、非實際掛單。")
+_LIQ_MAP_CAPTION = ("已發生爆倉按成交價位分桶(近 24 小時),為 Blave 自製的全市場估計;單位:百萬 USD。"
+                    "綠＝空單爆倉(上漲觸發)、紅＝多單爆倉(下跌觸發);豎虛線＝發稿時現價。"
+                    "曲線虛線＝估算的累積清算量,為模型估計、非實際掛單。")
 
 
 def liq_map(b, symbol):
@@ -1255,8 +1270,8 @@ def liq_map(b, symbol):
     variant "profile", contract 1.5) — two layers on the same buckets. Solid bars = force-order
     liquidations that HAPPENED in the last 24 h, each bucket carrying both sides un-netted
     (neg = long liqs/red, pos = short liqs/green); dashed line = the MODEL-ESTIMATED liquidation exposure
-    (leaderboard positions + OI), drawn by the web as a cumsum from the current-price refline.
-    Blave-only (needs data access); the exchange share scaling (×3.3) is in the caption."""
+    drawn by the web as a cumsum from the current-price refline. Blave-only (needs data
+    access); the caption says the solid bars are a Blave-built estimate for the whole market."""
     pair = _coin_pair(symbol)
     coin = pair.replace("USDT", "")
     state, m = _cached(b, ("liq_map", pair), lambda: _data.fetch_liquidation_map(pair, b.headers))
@@ -1306,7 +1321,7 @@ def liq_map(b, symbol):
     if pf is None:
         b.notes.append(f"{coin} 爆倉地圖桶形不合法,省略")
         return Brick()
-    return Brick([pf], foot=[("liqmap", "爆倉地圖:實心為已發生強平(Binance,×3.3 放大);虛線為排行榜持倉的模型估計,非實際掛單。")])
+    return Brick([pf], foot=[("liqmap", "爆倉地圖:實心為已發生爆倉,為 Blave 自製的全市場估計;虛線為模型估計,非實際掛單。")])
 
 
 # Blave 有收的交易所(爆倉矩陣 / 未平倉表 / 資金費率);其他交易所的事件只能講價格與新聞

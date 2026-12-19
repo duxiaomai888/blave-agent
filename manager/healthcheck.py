@@ -14,12 +14,9 @@ Data model (all under state/, which the nightly config sync never overwrites):
                               or loop tick (daemons)
   state/healthcheck_alerts.json  last-alert timestamps (cooldown bookkeeping)
 
-Cron (add ONCE — see references/deployment.md):
-  */30 * * * * cd $BLAVE_AGENT_HOME/workspace && python3 manager/healthcheck.py
-  (when unset, $BLAVE_AGENT_HOME's default is runtime-dependent — /root/.openclaw on old
-  BlaveClaw machines, /opt/blave-agent on Blave Agent machines; resolve it per
-  references/deployment.md. This script itself only uses workspace-relative paths and
-  lib/notify.py's own resolution, so only the cron entry's cd needs the resolved value.)
+Not installed on any machine (silent machines are watched by the platform instead), and the
+agent never installs it — references/deployment.md › Deployment Healthcheck. It only uses
+workspace-relative paths and lib/notify.py's own $BLAVE_AGENT_HOME resolution.
 
 Self-healing: any `run_strategy.sh <name>` OR `wait_for_bar.py <name>` entry
 found in crontab is auto-registered, so strategies deployed before this
@@ -38,6 +35,12 @@ import time
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+try:
+    from lib.winreplace import load_json  # noqa: E402
+except ImportError:  # half-updated workspace (lib/winreplace.py without load_json): no read retry
+    def load_json(path, **open_kw):
+        with open(path, **open_kw) as f:
+            return json.load(f)
 
 REGISTRY_PATH = "state/deployments.json"
 HEARTBEAT_DIR = "state/heartbeat"
@@ -51,8 +54,7 @@ def _load_json(path, default):
     if not os.path.exists(path):
         return default
     try:
-        with open(path) as f:
-            return json.load(f)
+        return load_json(path)
     except Exception as e:
         print(f"[healthcheck] failed to read {path}: {e}")
         return default
@@ -162,11 +164,11 @@ def _autoregister(registry, cron_entries):
     return changed
 
 
-def _check_entry(name, entry, cron_entries, now):
+def _check_entry(name, entry, cron_entries, now, hb_path=None):
     """Return a problem string, or None if the deployment looks healthy."""
     expect_min = entry.get("expect_every_minutes", 60)
     threshold_s = (2 * expect_min + GRACE_MINUTES) * 60
-    hb_path = os.path.join(HEARTBEAT_DIR, name)
+    hb_path = hb_path or os.path.join(HEARTBEAT_DIR, name)
 
     # cron-type: the schedule entry itself must still exist
     if entry.get("type") == "cron" and cron_entries is not None and name not in cron_entries:
@@ -235,12 +237,35 @@ def health_report():
         else:
             lines.append(f"  {name:<20} 🕐 registered, waiting for first run")
 
+    # several exchange accounts (spec multi-account-per-host v3 §4.2): each added account's reconciler
+    # beats in its own folder; one its own pause stopped is paused, not lost
+    if "reconciler" in registry:
+        for acct in _added_accounts():
+            name, hb = f"reconciler[{acct}]", f"state/accounts/{acct}/heartbeat/reconciler"
+            problem = _check_entry(name, registry["reconciler"], cron_entries, now, hb_path=hb)
+            if problem and (paused or os.path.exists(f"state/accounts/{acct}/HALT")):
+                lines.append(f"  {name:<20} ⏸ paused")
+            elif problem:
+                problems[name] = problem
+                lines.append(f"  {name:<20} ⚠️ {problem}")
+            else:
+                lines.append(f"  {name:<20} ✅ running")
+
     # orphan heartbeats: shown for information, never alerted
     if os.path.isdir(HEARTBEAT_DIR):
         for fn in sorted(os.listdir(HEARTBEAT_DIR)):
             if fn not in registry and not fn.endswith(".gated"):  # reconciler.gated = a proof marker
                 lines.append(f"  {fn:<20} ▫️ runs but not registered as a deployment")
     return lines, problems
+
+
+def _added_accounts():
+    """The added exchange accounts bound here (`binance__a2`…); [] on a machine with one."""
+    try:
+        from lib import accounts
+        return sorted(a for a, r in accounts.accounts().items() if r.get("bound") and accounts.is_scoped(a))
+    except Exception:
+        return []
 
 
 def main():

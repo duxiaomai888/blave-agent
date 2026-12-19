@@ -48,17 +48,21 @@ def check(cond, msg):
 CHOKE = {
     "binance": "_request", "bingx": "_request", "bybit": "_request",
     "gateio": "_request", "okx": "_request",
-    "paper": "_gate", "capital": "_send", "sinopac": "place_odd_lot_order",
-    "president": "_send",
+    # sinopac: futures only — request files for lib/sinopac_worker.py, checked again there (below)
+    "paper": "_gate", "capital": "_send", "sinopac": "_submit_futures",
+    "president": "_send", "stockcoin": "_request", "bitget": "_request", "bitunix": "_request",
 }
-HTTP = {"binance", "bingx", "bybit", "gateio", "okx"}
+HTTP = {"binance", "bingx", "bybit", "gateio", "okx", "stockcoin", "bitget", "bitunix"}
 # non-GET _send calls outside _request, each with the reason it is not an order
 SEND_OUTSIDE_REQUEST_OK = {
     ("gateio", "set_leverage"): "leverage change — neither opens nor closes anything",
+    ("binance", "sign_stock_agreement"): "signs the TradFi-Perps agreement (user-consented) — no order",
 }
 # paper: the ledger's own SL/TP firing = the venue-held stop the spec leaves alone
 PAPER_UNGATED_OK = {"_settle"}
-ACCOUNT_POST_OK = {("account_binance", "/sapi/v1/asset/get-funding-asset")}  # a read
+ACCOUNT_POST_OK = {("account_binance", "/sapi/v1/asset/get-funding-asset"),  # reads
+                   ("account_bitunix", "/api/spot/v1/deposit/page"),
+                   ("account_bitunix", "/api/spot/v1/withdraw_transfer/page")}
 # non-GET paths with no intent, each not an order
 UNCLASSIFIED_OK = {("bingx", "/openApi/swap/v2/trade/getVst"): "demo VST top-up"}
 
@@ -238,6 +242,17 @@ for v in libs:
     check(public and not unreached, f"{v}: every public place_/open_/close_ function reaches "
                                     f"{choke.name}() {unreached or ''}")
 
+# the sinopac worker is where futures orders reach the broker: same rule as the lib
+_wt = _tree(os.path.join(ROOT, "lib", "sinopac_worker.py"))
+_wstray = []
+for n in ast.walk(_wt):
+    if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "place_order":
+        fn = _func_of(n)
+        gates = [c for c in ast.walk(fn) if _is_guard_call(c, "check_restart_stop")]
+        if not gates or min(c.lineno for c in gates) > n.lineno:
+            _wstray.append(f"place_order in {fn.name} without a prior check")
+check(not _wstray, f"sinopac_worker: api.place_order only after guard.check_restart_stop {_wstray or ''}")
+
 for path in sorted(glob.glob(os.path.join(ROOT, "lib", "account_*.py"))):
     name = os.path.basename(path)[:-3]
     if name == "account_TEMPLATE":
@@ -310,11 +325,52 @@ CASES = {  # lib: (call builder, {intent: request}) — intents as each lib clas
         "reduce": ("POST", "/api/v5/trade/order", {"instId": "BTC-USDT-SWAP", "side": "sell",
                                                    "reduceOnly": "true"}),
         "cancel": ("POST", "/api/v5/trade/cancel-order", {"instId": "BTC-USDT-SWAP", "ordId": "1"})}),
+    "stockcoin": (lambda m, meth, path, body: m._request(meth, path, {}, body), {
+        "entry": ("POST", "/futures/order", {"symbol": "BTC-PERP-USDT", "side": "BUY_OPEN", "orderType": "LIMIT"}),
+        "reduce": ("POST", "/futures/order", {"symbol": "BTC-PERP-USDT", "side": "SELL_CLOSE", "orderType": "LIMIT"}),
+        "protective": ("POST", "/futures/order", {"symbol": "BTC-PERP-USDT", "side": "SELL_CLOSE",
+                                                  "orderType": "STOP"}),
+        "cancel": ("DELETE", "/futures/order", {"symbol": "BTC-PERP-USDT", "orderId": 1})}),
+    "bitget": (lambda m, meth, path, body: m._request(meth, path, {}, body), {
+        "entry": ("POST", "/api/v2/mix/order/place-order", {"symbol": "BTCUSDT", "side": "buy",
+                                                            "tradeSide": "open"}),
+        "reduce": ("POST", "/api/v2/mix/order/place-order", {"symbol": "BTCUSDT", "side": "buy",
+                                                             "tradeSide": "close"}),
+        "protective": ("POST", "/api/v2/mix/order/place-tpsl-order", {"symbol": "BTCUSDT",
+                                                                      "planType": "pos_loss"}),
+        "cancel": ("POST", "/api/v2/mix/order/cancel-order", {"symbol": "BTCUSDT", "orderId": "1"})}),
+    # Bitunix: a hedge close is side BUY + tradeSide CLOSE on a long, a one-way close reduceOnly
+    "bitunix": (lambda m, meth, path, body: m._request(meth, path, {}, body), {
+        "entry": ("POST", "/api/v1/futures/trade/place_order", {"symbol": "BTCUSDT", "side": "BUY",
+                                                                "tradeSide": "OPEN", "orderType": "LIMIT"}),
+        "reduce": ("POST", "/api/v1/futures/trade/place_order", {"symbol": "BTCUSDT", "side": "BUY",
+                                                                 "tradeSide": "CLOSE", "positionId": "1",
+                                                                 "orderType": "LIMIT"}),
+        "reduce_one_way": ("POST", "/api/v1/futures/trade/place_order", {"symbol": "BTCUSDT", "side": "SELL",
+                                                                         "reduceOnly": True,
+                                                                         "orderType": "LIMIT"}),
+        "protective": ("POST", "/api/v1/futures/tpsl/position/place_order", {"symbol": "BTCUSDT",
+                                                                              "positionId": "1", "slPrice": "1"}),
+        "cancel": ("POST", "/api/v1/futures/trade/cancel_orders", {"symbol": "BTCUSDT",
+                                                                    "orderList": [{"orderId": "1"}]}),
+        "cancel_all": ("POST", "/api/v1/futures/trade/cancel_all_orders", {"symbol": "BTCUSDT"})}),
+    # Bitget UTA (v3): a hedge close is side sell + posSide long, no tradeSide — the gate reads it as reduce
+    "bitget_uta": (lambda m, meth, path, body: m._request(meth, path, {}, body), {
+        "entry": ("POST", "/api/v3/trade/place-order", {"category": "USDT-FUTURES", "symbol": "BTCUSDT",
+                                                        "side": "buy", "posSide": "long"}),
+        "reduce": ("POST", "/api/v3/trade/place-order", {"category": "USDT-FUTURES", "symbol": "BTCUSDT",
+                                                         "side": "sell", "posSide": "long"}),
+        "protective": ("POST", "/api/v3/trade/place-strategy-order", {"symbol": "BTCUSDT", "type": "tpsl",
+                                                                      "stopLoss": "1"}),
+        "cancel": ("POST", "/api/v3/trade/cancel-order", {"category": "USDT-FUTURES", "orderId": "1"})}),
 }
 import importlib  # noqa: E402
 
+MODULE = {"bitget_uta": "bitget"}  # a second request dialect of the same lib
+importlib.import_module("lib.account_bitget").VERIFIED_MODES = frozenset({"uta", "classic"})  # its own gate sits in front
+importlib.import_module("lib.account_bitunix").VERIFIED_MODES = frozenset({"one_way", "hedge"})  # same
 for v, (call, reqs) in CASES.items():
-    m = importlib.import_module(f"lib.order_{v}")
+    m = importlib.import_module(f"lib.order_{MODULE.get(v, v)}")
     sent = []
     real_send = m._send
     m._send = lambda *a, **k: sent.append(a) or {}
@@ -380,24 +436,23 @@ finally:
     president._session, president._checked_close = real_session, real_held
     record(False)
 
-# Sinopac (shioaji faked: only the module import needs it)
-sys.modules.setdefault("shioaji", types.ModuleType("shioaji"))
+# Sinopac futures (the lib never loads shioaji): past the not-yet-verified refusal, the restart gate stops them before any request file
 import lib.order_sinopac as sinopac  # noqa: E402
 
-opened = []
-real_api = sinopac._get_api
-sinopac._get_api = lambda env: opened.append(1) or (None, None)
+real_verified, real_dir = sinopac.FUTURES_VERIFIED, sinopac.ORDERS_DIR
+sinopac.FUTURES_VERIFIED = True
+sinopac.ORDERS_DIR = os.path.join(TMP, "state", "sinopac_orders")
 record(True)
 try:
-    for action in ("buy", "sell"):
+    for action, intent in (("buy", "entry"), ("sell", "reduce")):
         try:
-            sinopac.place_odd_lot_order({}, "2330", action, 1)
+            sinopac.place_futures_market_order({}, "TXF", action, 1, intent)
             ok = False
         except guard.Halted:
-            ok = not opened
-        check(ok, f"sinopac: record present → {action} refused before the broker session opens")
+            ok = not os.path.isdir(sinopac.ORDERS_DIR) or not os.listdir(sinopac.ORDERS_DIR)
+        check(ok, f"sinopac futures: record present → {intent} refused before any request file")
 finally:
-    sinopac._get_api = real_api
+    sinopac.FUTURES_VERIFIED, sinopac.ORDERS_DIR = real_verified, real_dir
     record(False)
 
 # Type B style: a strategy calling the lib directly (paper)
@@ -423,8 +478,8 @@ check(any(a["event"] == "order_denied_restart" for a in audit_lines),
 import subprocess  # noqa: E402
 import time  # noqa: E402
 
-callers, writers = [], []
-for sub in ("lib", "manager", "runtime", "examples", "allocators"):
+callers, writers, relays, relay_flags = [], [], [], []
+for sub in ("lib", "manager", "runtime", "examples", "allocators", "strategies"):
     for fp in glob.glob(os.path.join(ROOT, sub, "**", "*.py"), recursive=True):
         src = open(fp, encoding="utf-8").read()
         rel = os.path.relpath(fp, ROOT)
@@ -432,10 +487,20 @@ for sub in ("lib", "manager", "runtime", "examples", "allocators"):
             callers.append(rel)
         if "close_all_pass.json" in src and rel != "lib/guard.py":
             writers.append(rel)
+        if "close_all_relay(" in src and rel != "lib/guard.py":
+            relays.append(rel)
+        if "close_all_granted(" in src and rel != "lib/guard.py":
+            relay_flags.append(rel)
 check(callers == ["manager/flatten.py"],
       f"the close-all pass is claimed by manager/flatten.py and nothing else ({callers})")
 check(writers == ["runtime/command_listener.py"],
       f"…and written by the command listener's close_all and nothing else ({writers})")
+# 永豐 futures: flatten's close goes out of lib/sinopac_worker.py, another process. The request says
+# whether its sender held the pass (lib/order_sinopac); the worker honours it for that one reduce
+# (tests/check_halt_freeze.py P4 pins the shape, tests/check_sinopac_futures.py the behaviour)
+check(relays == ["lib/sinopac_worker.py"] and relay_flags == ["lib/order_sinopac.py"],
+      f"the relayed close-all pass: read by lib/order_sinopac.py, honoured by lib/sinopac_worker.py, "
+      f"nothing else ({relays}, {relay_flags})")
 
 PASS_FILE = os.path.join(TMP, guard.CLOSE_ALL_PASS_PATH)
 reduce_req = CASES["binance"][1]["reduce"]
@@ -478,6 +543,13 @@ try:
     check(attempt(reduce_req) == "sent", "…this process's closes go through")
     check(attempt(entry_req) == "refused" and attempt(prot_req) == "refused",
           "…entries and SL/TP stay refused even with the pass")
+    guard._close_all_granted = False
+    with guard.close_all_relay("X", "test"):
+        relayed = (attempt(reduce_req), attempt(entry_req), attempt(prot_req))
+    check(relayed == ("sent", "refused", "refused") and attempt(reduce_req) == "refused",
+          "the relayed pass (the 永豐 worker, for one request): a reduce inside the block goes, entries "
+          f"and SL/TP do not, and nothing after it {relayed}")
+    guard._close_all_granted = True
     check(guard.claim_close_all_pass() is False, "a pass is one-time: a second claim fails")
     check(os.path.exists(RECORD), "the record stays — the machine is still stopped after the close-all")
 finally:
@@ -700,6 +772,41 @@ check("tb" not in paused and "tb" in running,
       f"without the record the same state is reported ({running[:60]})")
 check("tc" in paused and "no crontab entry" in paused,
       f"H2: during the pause a STRUCTURAL problem (crontab line gone) is still reported ({paused[:90]})")
+
+# Part 3 — 群益／統一／永豐 cancels (0.1.37 audit s2 third round): today cancel_order / modify_order are
+# NotImplementedError stubs (sinopac has none). The day one is implemented it must pass the same gate as every
+# order — the turn order lock lives in check_restart_stop, and an agent turn's "cancel the old stop, place the
+# new one" must stop at its first step when another turn is placing orders. Enumerated, so a new cancel-like
+# function is red until it is either a stub or reaches the gate.
+CANCEL_RE = re.compile(r"(cancel|modify|amend|replace|change)", re.I)
+for venue in ("capital", "president", "sinopac"):
+    path = os.path.join(ROOT, "lib", f"order_{venue}.py")
+    src3 = open(path, encoding="utf-8").read()
+    tree3 = ast.parse(src3)
+    fns = {n.name: n for n in tree3.body if isinstance(n, ast.FunctionDef)}
+    gated = {name for name, n in fns.items() if "check_restart_stop(" in ast.get_source_segment(src3, n)}
+
+    def reaches_gate(n, seen=()):
+        seg = ast.get_source_segment(src3, n)
+        if "check_restart_stop(" in seg:
+            return True
+        for c in ast.walk(n):
+            if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id in fns and c.func.id not in seen:
+                if reaches_gate(fns[c.func.id], seen + (n.name,)):
+                    return True
+        return False
+
+    def stub(n):
+        body = [x for x in n.body if not (isinstance(x, ast.Expr) and isinstance(x.value, ast.Constant))]
+        return len(body) == 1 and isinstance(body[0], ast.Raise) and "NotImplementedError" in ast.get_source_segment(src3, body[0])
+
+    for name, n in fns.items():
+        if name.startswith("_") or not CANCEL_RE.search(name):
+            continue
+        check(stub(n) or reaches_gate(n),
+              f"order_{venue}.{name}: a cancel / modify must reach guard.check_restart_stop (the turn order lock) "
+              f"or stay a NotImplementedError stub")
+    check(bool(gated), f"order_{venue}: at least one function calls guard.check_restart_stop (the gate exists)")
 
 os.chdir(cwd)
 shutil.rmtree(TMP, ignore_errors=True)

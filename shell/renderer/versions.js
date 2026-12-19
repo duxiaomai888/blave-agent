@@ -6,7 +6,7 @@
    - 每個視角各記一份「正在看哪一版」;換策略、切視角、新版到了一律回目前版。
    - items 與 blob 每一欄都是機器上的 agent 寫的:型別檢查後一律 textContent。
    用到 app.js 的 $ / t / RP / RPC / rpBag / rpShowTab / confirmBox / submitMessage / running / trackFeature / trapTab / paneSt / paneToggle、
-   trade.js 的 ENV / TR_BAGS / trMD / trStamp / trFmt / trUnit、handoff.js 的 hoPaint——都在呼叫時才取。 */
+   trade.js 的 ENV / TR_BAGS / trMD / trFmt / trUnit、report-sharelist.js 的 shlFmtTime、handoff.js 的 hoPaint——都在呼叫時才取。 */
 const VER = window.blaveVersions || null;
 const VS = { local: null, cloud: null };
 const verNewSide = () => ({ key: null, name: null, data: null, open: null, blob: null, state: "", seq: 0, shownAt: 0, cache: new Map(), err: null, pend: null });
@@ -15,8 +15,10 @@ VS.local = verNewSide(); VS.cloud = verNewSide();
 const verSideOf = (B) => (B === RPC ? "cloud" : "local");
 function verEl(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
 function verEntry(S, n) { return VER ? VER.entries(S.data).find((i) => i.n === n) || null : null; }
-function verDateShort(at) { return typeof at === "number" && isFinite(at) && at > 0 ? trMD(new Date(at * 1000)) : "—"; }
-function verDateLong(at) { return typeof at === "number" && isFinite(at) && at > 0 ? trStamp(at) : "—"; }
+// 清單、橫幅、比較框同一口徑:MM/DD HH:mm、不是今年加年份(同公開連結清單 report-sharelist.js 的 shlFmtTime)
+function verDate(at) { return (typeof at === "number" && at > 0 && shlFmtTime(at, Date.now())) || "—"; }
+// 觸發鈕只放得下日期:看舊版時 MM/DD(設計稽核 0.1.19 ⑤;時間與年份在橫幅與清單)
+function verDateDay(at) { return typeof at === "number" && isFinite(at) && at > 0 ? trMD(new Date(at * 1000)) : "—"; }
 /* 這支策略的下單金額(守門依據,canon §6 的真閘門在機器端 restore())。讀不到那一邊的回報 = null:不猜,徽章只畫「目前」、
    還原走一般確認框。金額表的 key 是 STRATEGY_NAME,多半等於資料夾名;兩個都看 */
 function verAmount(side, B) {
@@ -26,6 +28,13 @@ function verAmount(side, B) {
   let v = 0;
   [B.name, B.data && B.data.strategyName].forEach((n) => { const x = n && Object.prototype.hasOwnProperty.call(a, n) ? Number(a[n]) : 0; if (isFinite(x) && x > v) v = x; });
   return v;
+}
+// 在下單設定裡(amounts 有這個 key,金額 0 也算:「選到就跑」,排程與每天報告前的績效 sweep 都以 key 為成員,同 runtime _deployed_names);讀不到回報 → null
+function verPicked(side, B) {
+  const st = typeof TR_BAGS !== "undefined" && TR_BAGS[side] ? TR_BAGS[side].st : null;
+  const a = st && st.report && st.report.config && st.report.config.amounts;
+  if (!a || typeof a !== "object") return null;
+  return [B.name, B.data && B.data.strategyName].some((n) => !!n && Object.prototype.hasOwnProperty.call(a, n));
 }
 
 /* ── 就地還原的疊層(canon §5;spec-strategy-versions-restore-in-place-0.1.9 §3):按下確認的當下就把 vN 當「目前」、狀態「重跑中」,
@@ -96,8 +105,9 @@ function verPaintTrigger(S) {
   const pd = S.data && S.open === null && VER ? VER.pending(S.data) : null;
   const old = !!S.data && (S.open !== null || !!(pd && pd.status === "running"));
   $("rp-desc").hidden = old;
+  if (typeof rpPaintLogic === "function") rpPaintLogic();   // 策略邏輯跟說明同進退(app.js)
   if (!S.data) { wrap.hidden = true; $("ver-sep").hidden = true; return; }
-  const n = S.open === null ? S.data.current : S.open, label = S.open === null ? t("ver.current") : verDateShort((verEntry(S, n) || {}).at);
+  const n = S.open === null ? S.data.current : S.open, label = S.open === null ? t("ver.current") : verDateDay((verEntry(S, n) || {}).at);
   $("ver-trig-n").textContent = "v" + n;
   const l = $("ver-trig-l"); l.textContent = label; l.classList.toggle("mono", S.open !== null);
   $("ver-trig").setAttribute("aria-label", t("ver.aria", { v: "v" + n, label }));
@@ -117,7 +127,7 @@ function verPaintBanner(S) {
   const w = verEl("span", "w"), parts = t("ver.viewing").split("{v}");
   w.append(parts[0] || "", verEl("b", "mono", "v" + S.open), parts[1] || "");
   const zh = LANG === "zh";
-  w.append(zh ? "（" : " (", verEl("span", "mono", verDateLong(e.at)), zh ? "）" : ")");
+  w.append(zh ? "（" : " (", verEl("span", "mono", verDate(e.at)), zh ? "）" : ")");
   txt.appendChild(w);
   const note = typeof e.note === "string" ? e.note.trim() : "";
   if (note) { const nt = verEl("span", "nt", "· " + note); nt.title = note; txt.appendChild(nt); }
@@ -171,31 +181,35 @@ function verPaintRerun(S, pd) {
 // 回滾的原因行(spec §7):時光機橫幅文字與鈕的下方;離開時光機(verReset)或再按一次還原就收掉
 function verPaintErr(S) {
   const el = $("ver-banner-err"); if (!el) return;
-  el.textContent = "";
+  // data-busy 只屬於 busy.restore 那句(busyFixLink 記的):換成別的原因先拿掉,回合結束 busySync 才不會連它一起收(同 b920ac9 xpNote)
+  el.textContent = ""; delete el.dataset.busy;
   if (!S.err || S.open === null) { el.hidden = true; return; }
   const m = verEl("span", "fault-mark"); m.setAttribute("aria-hidden", "true");
   const txt = verEl("span");
   t(S.err.key).split("{v}").forEach((p, i) => { if (i) txt.appendChild(verEl("span", "mono", "v" + S.err.v)); if (p) txt.append(p); });
   el.append(m, txt); el.hidden = false;
+  if (S.err.key === "busy.restore") { if (S.err.sid) el.dataset.sid = S.err.sid; else delete el.dataset.sid; busyFixLink(el, "view"); }
 }
-// 點到 aria-disabled 的鈕(回合進行中):把 turn.busy 寫進那一列的原因行,同回滾原因行的 recipe;回合結束(verBusy)就收掉
+// 點到 aria-disabled 的「再跑一次」(回合進行中):原因寫進那一列的原因行＋「查看」(busy.js),同回滾原因行的 recipe;回合結束(verBusy)就收掉
 function verBusyNote(el) {
   if (!el) return;
   el.textContent = "";
+  const sid = verTurnOf(rpBag()); if (sid) el.dataset.sid = sid; else delete el.dataset.sid;   // 〔查看〕帶去擋路那條
   const m = verEl("span", "fault-mark"); m.setAttribute("aria-hidden", "true");
-  el.append(m, verEl("span", "", t("turn.busy"))); el.hidden = false;
+  el.append(m, verEl("span", "", t("busy.rerun"))); busyFixLink(el, "view"); el.hidden = false;
+  busyHit("rerun");
 }
-// 回合進行中:「還原成這一版」「再跑一次」是 aria-disabled(同頁首 #rp-ho:鍵盤停得上去、讀屏唸得到原因)。app.js 在上鎖 / 解鎖的同一處叫它
+// 有回合碰這一支:「還原成這一版」「再跑一次」是 aria-disabled(同頁首 #rp-ho:鍵盤停得上去、讀屏唸得到原因)。回合開始／結束、畫這一支、回合碰到新策略時叫它
 function verBusy() {
-  const busy = typeof running !== "undefined" && running === true;
+  const busy = !!verTurnOf(rpBag());   // 只鎖同一支(Wei 11-03,判準見 chattabs.js);刪策略另外維持全機鎖
   if (!busy) {
     const nb = $("ver-rerun-busy"); if (nb) nb.hidden = true;
     const S = VS[verSideOf(rpBag())];
-    if (S.err && S.err.key === "turn.busy") { S.err = null; verPaintErr(S); }
+    if (S.err && S.err.key === "busy.restore") { S.err = null; verPaintErr(S); }
   }
   ["ver-restore", "ver-retry"].forEach((id) => {
     const b = $(id); if (!b) return;
-    if (busy) { b.setAttribute("aria-disabled", "true"); b.title = t("turn.busy"); } else { b.removeAttribute("aria-disabled"); b.removeAttribute("title"); }
+    if (busy) { b.setAttribute("aria-disabled", "true"); b.title = t(id === "ver-restore" ? "busy.restore" : "busy.rerun"); } else { b.removeAttribute("aria-disabled"); b.removeAttribute("title"); }
   });
 }
 
@@ -211,11 +225,12 @@ function verMenuOpen(viaKey) {
   VER.entries(S.data).forEach((it) => {
     const b = verEl("button", "vmi"); b.type = "button"; b.setAttribute("role", "menuitem"); b.tabIndex = -1;
     if (it.n === shown) b.setAttribute("aria-current", "true");
+    // 第一行:版號 → 徽章 → 摘要 → 日期。「目前」是版號的屬性,貼著版號;摘要空不空都不影響它的位置(設計 strategy-versions-current 方案 A)
     const top = verEl("span", "vmi-top");
-    top.append(verEl("span", "vmi-num mono", "v" + it.n), verEl("span", "vmi-note", typeof it.note === "string" ? it.note : ""));
+    top.appendChild(verEl("span", "vmi-num mono", "v" + it.n));
     const kind = VER.badge(it.n, S.data, amt, S.data.drift);
     if (kind) top.appendChild(verEl("span", "vtag " + (kind === "live" ? "live" : kind === "drift" ? "drift" : "cur"), t(kind === "live" ? "ver.live" : kind === "drift" ? "ver.drift" : "ver.current")));
-    top.appendChild(verEl("span", "vmi-date mono", verDateShort(it.at)));
+    top.append(verEl("span", "vmi-note", typeof it.note === "string" ? it.note : ""), verEl("span", "vmi-date mono", verDate(it.at)));
     b.appendChild(top);
     // 檔案已改的原因寫在列裡(不藏 tooltip);這台電腦直接讀 drift.json,沒有延遲那半句
     if (kind === "drift") b.appendChild(verEl("span", "vmi-warn", t(cloud ? "ver.driftCloud" : "ver.driftLocal")));
@@ -299,25 +314,32 @@ function verBack() {
   rpShowTab(rpTab(B));
 }
 /* app.js rpShowTab 的第一行:時光機開著就由這裡畫(回 true),否則回 false 照原本的畫。
-   進出場紀錄 / 參數掃描 / 樣本外驗證真的 disabled,原因講在分頁列正下方那一行(#rp-nobt,「沒有回測」同一個槽) */
+   進出場紀錄 / 參數掃描 / 樣本外驗證真的 disabled,原因講在分頁列正下方那一行(#rp-nobt,「沒有回測」同一個槽)。
+   成交測試照 spec lag-test-tab §3.5 #1–#2:看舊版本點得開、只有一句 vpanel-note(版本不存 exec_test,重跑也補不回,不給鈕);
+   還原後重跑中跟其他三個一起 disabled、同一句 ver.frozenRerun(重跑完這頁是空狀態,要再按〔開始測試〕) */
 /* 重跑中 / 沒完成(pending,看的是目前版)也由這裡畫:stats.json 已移開、或還是別的碼的結果,回測分頁畫 vN 存的 blob(spec §3、§10 最後一條) */
 function verShowTab(tab) {
   const B = rpBag(), side = verSideOf(B), S = VS[side], nobt = $("rp-nobt");
   const pd = S.data && S.open === null && S.name === B.name && VER ? VER.pending(S.data) : null;
   if (!S.data || (S.open === null && !pd) || S.name !== B.name) { nobt.textContent = t("rp.noBt"); return false; }
   const n = S.open !== null ? S.open : S.data.current;
-  const cur = tab === "code" ? "code" : "bt";
+  const cur = tab === "code" ? "code" : tab === "xt" && S.open !== null ? "xt" : "bt";
   B.tab = cur; B.drawn = {};   // 面板被 blob 蓋過:回到一般畫法時要重畫
   $("rp-tabs").hidden = false;
   $("rp-tabs").querySelectorAll(".rp-tab").forEach((b) => {
     b.setAttribute("aria-selected", b.dataset.tab === cur ? "true" : "false");
-    b.disabled = b.dataset.tab === "tr" || b.dataset.tab === "rob" || b.dataset.tab === "wf";
+    b.disabled = b.dataset.tab === "tr" || b.dataset.tab === "rob" || b.dataset.tab === "wf" || (b.dataset.tab === "xt" && S.open === null);
   });
   if (typeof rpTabRevealSelected === "function") rpTabRevealSelected();
   const why = !pd ? "ver.frozenTab" : pd.status === "failed" ? "ver.frozenRerunFailed" : "ver.frozenRerun";
   nobt.classList.remove("is-miss"); nobt.dataset.i18n = why; nobt.textContent = t(why); nobt.hidden = false;   // 時光機開著:講的是舊版,缺金鑰那態讓位
   const w = $("rp-wait");
-  for (const k of ["bt", "tr", "rob", "wf", "code"]) $("rp-" + k).hidden = true;
+  for (const k of ["bt", "tr", "rob", "wf", "xt", "code"]) $("rp-" + k).hidden = true;
+  if (cur === "xt") {
+    w.hidden = true; w.textContent = ""; $("rp-xt").hidden = false;
+    if (window.BlaveReport && window.BlaveReport.renderXt) window.BlaveReport.renderXt($("rp-xt"), null, { t, old: true });
+    return true;
+  }
   if (!S.blob) {
     if (!S.state) { verLoad(side, n); if (S.blob) return true; }   // 重跑中那一版的 blob 多半已在快取(時光機剛看過),零等待
     verStatePaint(S); return true;
@@ -379,7 +401,7 @@ async function verLoad(side, n) {
    不經 agent、不展開聊天欄。這台電腦的 lib 跟 app 同包,不出更新框(真的舊了由 ack 的 UPDATE_REQUIRED 接住) */
 function verSend(msg) {
   if (typeof paneSt !== "undefined" && paneSt.chat.off) paneToggle("chat", false);   // 聊天欄收著就先展開:過程在那裡
-  return submitMessage(msg);
+  return csSendAway(msg, { src: "button" });
 }
 function verBoxCtx(side, B) {
   const cloud = side === "cloud", display = VER.safeName(B.data.displayName) || B.name;   // 規則只有一份,在 strategy_versions.js(稽核 S4)
@@ -416,9 +438,16 @@ function verNeedUpdate(side, B, n, opener) {
   confirmBox({ title: t("ver.rsTitle", { v: "v" + n }), lines: [t("ver.needUpdate")], ok: t("minv.btn"), opener: opener || c.opener, env: c.env, footWhere: c.footWhere,
     onOk: () => setOpen().then(() => { setCat("display"); const b = $("set-upc-btn"); if (b && !b.hidden) b.focus(); }) });
 }
+// 擋還原／再跑一次的那一條。雲端那袋多算所有對著雲端的回合:SSH 指令的摘要最認不準
+function verTurnOf(B) { return csStratTurn(B.name) || (B === RPC ? csCloudTurn() : null); }
+function verRestoreLocked(S, B, v) {
+  const sid = verTurnOf(B); if (!sid) return false;
+  S.err = { key: "busy.restore", v, sid }; verPaintErr(S);
+  return true;
+}
 function verRestoreAsk() {
   const B = rpBag(), side = verSideOf(B), S = VS[side];
-  if (!S.data || S.open === null || running) return;
+  if (!S.data || S.open === null || verTurnOf(B)) return;
   const n = S.open, cur = S.data.current;
   S.err = null; verPaintErr(S);
   const amt = verAmount(side, B);
@@ -428,13 +457,13 @@ function verRestoreAsk() {
   // 沒回測過的修改會先另存:事前不知道檔案有沒有被改過,所以每次都講(Wei 拍板 Q1)
   confirmBox({ title: t("ver.rsTitle", { v: "v" + n }), lines: [t("ver.rsB1", { v: "v" + n }), t("ver.rsB2", { v: "v" + n, cur: "v" + cur })],
     extra: verEl("p", "cf-note", t("ver.rsNote")), ok: t("ver.rsOk"), opener: c.opener, env: c.env, footWhere: c.footWhere,
-    onOk: () => verDoRestore(side, B.name, n, cur, false) });
+    onOk: () => { if (verRestoreLocked(S, B, n)) return; verDoRestore(side, B.name, n, cur, false); } });   // 框開著的期間回合可能碰到這支
 }
 // 「再跑一次」(沒完成時):同一條指令、同一個 {name, n};按下當下切回重跑中。不記埋點(spec §11)。回 true = 指令送出了
 // 雲端主機的 lib 太舊 → 同還原那一條出更新框、不送(主機換回舊 lib 時,留著的 rerun.json 還會畫出這顆鈕)
 function verRetry() {
   const B = rpBag(), side = verSideOf(B), S = VS[side], pd = S.data && S.open === null && VER ? VER.pending(S.data) : null;
-  if (!pd || pd.status !== "failed" || running) return false;
+  if (!pd || pd.status !== "failed" || verTurnOf(B)) return false;
   S.rerr = null;
   if (side === "cloud" && !VER.canRestoreInPlace(S.data)) { verPaintRerun(S, pd); verNeedUpdate(side, B, pd.n, $("ver-retry")); return false; }
   const raw = B.data && B.data.versions, rr = raw && raw.rerun;
@@ -468,7 +497,7 @@ async function verDoRestore(side, name, n, prev, retry, failedAt) {
   if (a.kind === "ok") {
     if (!retry) trackFeature("version_restore");   // ack 成功才算(含 inplace:false:還原確實做了);再跑一次不計
     if (a.result.inplace === false) { verRollback(side, name, n, "ver.rsAsNew"); return; }
-    armed(); return;
+    armed(); verSideRefresh(side, name); return;
   }
   if (a.kind === "wait") { armed(); return; }
   if (a.code === "LIVE") {
@@ -501,6 +530,18 @@ function verRollback(side, name, n, reason) {
   const a = document.activeElement;
   if (!a || a === document.body || a === $("ver-trig")) { const b = $("ver-restore"); if (b) b.focus(); }
 }
+/* 側欄那一列的名字(顯示名稱)跟著版本走,但還原不經回合、回合結束那一次 stratRefresh 不會跑:ack 成功與重跑完成各重讀一次側欄。
+   這台電腦:重建列後 stratSelect(force) 接回選取(頁還開著才做,人已經切去別頁不拉回來);雲端:清單在主行程那份狀態裡,叫它重抓、立刻輪詢一輪 */
+function verSideRefresh(side, name) {
+  const B = side === "cloud" ? RPC : RP;
+  if (side === "cloud") {
+    if (!window.blave || typeof window.blave.cloudRefresh !== "function") return;
+    window.blave.cloudRefresh().catch(() => {}).then(() => { if (typeof ENV !== "undefined") ENV.cloudDirty = true; if (typeof trPoll === "function") trPoll(); });
+    return;
+  }
+  if (typeof stratRefresh !== "function") return;
+  stratRefresh(false).catch(() => {}).then(() => { if (B.name === name && rpBag() === B && !$("rp").hidden && typeof stratSelect === "function") stratSelect(name, true); });
+}
 /* 重跑期間的輪詢(spec §13):這台電腦每 2 秒讀本機檔、雲端每 5 秒打 /cloud/strategy(detail 桶);內容沒變就不重畫(圖不閃)。
    疊層還在、或重跑中才跑;沒完成是穩定狀態不輪;最多 16 分鐘(機器端逾時 15 分鐘 + 餘裕)。看不到那一邊時照讀、不畫 */
 function verPollNeed(side, B) {
@@ -511,7 +552,7 @@ function verPollNeed(side, B) {
 }
 function verPollStop(side) { const P = VP[side]; if (P) clearTimeout(P.timer); VP[side] = null; }
 function verPollEnsure(side, B) {
-  if (!verPollNeed(side, B)) { if (VP[side] && VP[side].name === B.name) verPollStop(side); return; }
+  if (!verPollNeed(side, B)) { if (VP[side] && VP[side].name === B.name && !VP[side].capped) { verPollStop(side); verSideRefresh(side, B.name); } return; }
   if (VP[side] && VP[side].name === B.name) return;
   verPollStop(side);
   const P = { name: B.name, until: Date.now() + VER_POLL_MAX_MS, timer: null };
@@ -557,13 +598,14 @@ async function verPollTick(side, P) {
   }
   verOverlayExpire(side, P.name, B);
   if (VP[side] !== P) return;
-  if (!verPollNeed(side, B)) { verPollStop(side); if (shown) { rpPaintHead(B); rpShowTab(rpTab(B)); } return; }
+  if (!verPollNeed(side, B)) { verPollStop(side); verSideRefresh(side, P.name); if (shown) { rpPaintHead(B); rpShowTab(rpTab(B)); } return; }
   P.timer = setTimeout(() => verPollTick(side, P), VER_POLL_MS[side]);
 }
 $("ver-back").addEventListener("click", verBack);
 $("ver-restore").addEventListener("click", () => {
   if ($("ver-restore").getAttribute("aria-disabled") !== "true") { verRestoreAsk(); return; }
-  const S = VS[verSideOf(rpBag())]; S.err = { key: "turn.busy", v: S.open }; verPaintErr(S);   // 設計稽核 S8
+  const S = VS[verSideOf(rpBag())]; S.err = { key: "busy.restore", v: S.open, sid: verTurnOf(rpBag()) }; verPaintErr(S);   // 設計稽核 S8;只鎖同一支(Wei 11-03)
+  busyHit("restore");
 });
 
 /* ── 比較兩個版本(唯讀、沒有腳;預設 A = 正在看的舊版或上一版、B = 目前版) ── */
@@ -572,7 +614,7 @@ function vcFill(sel, S, pick) {
   sel.textContent = "";
   VER.entries(S.data).forEach((it) => {
     const o = document.createElement("option"); o.value = String(it.n);
-    o.textContent = "v" + it.n + " · " + verDateLong(it.at) + (it.n === S.data.current ? " · " + t("ver.current") : "");
+    o.textContent = "v" + it.n + " · " + verDate(it.at) + (it.n === S.data.current ? " · " + t("ver.current") : "");
     sel.appendChild(o);
   });
   sel.value = String(pick);
@@ -582,7 +624,7 @@ function vcOpen() {
   if (!S.data || !VER || !VER.canCompare(S.data)) return;   // 一版時 items[1] 不存在
   // B = 目前版(current,還原後不一定是最大號);A = 正在看的舊版,不在時光機時取版號最大、不是目前的那一版(spec §8)
   const items = VER.entries(S.data), cur = S.data.current;
-  vcSide = side;
+  vcSide = side; vcRaw = false;
   vcFill($("vc-a"), S, S.open !== null ? S.open : (items.find((i) => i.n !== cur) || items[1]).n);
   vcFill($("vc-b"), S, cur);
   $("view-ws").inert = true;
@@ -640,11 +682,22 @@ function vcRender(out, d) {
   if (VER.windowsDiffer(A, B)) out.appendChild(verEl("p", "vc-note", t("ver.cmpWindow", { a: (A.start || "—") + "→" + (A.end || "—"), b: (B.start || "—") + "→" + (B.end || "—") })));
   const hunks = Array.isArray(d.hunks) ? d.hunks : [];
   if (!hunks.length) { out.appendChild(verEl("p", "vc-sec", t("ver.cmpNoDiff"))); return; }
+  const g = vgModel(d.guide);
+  if (g) { const sec = verEl("section", "vg"); out.appendChild(sec); vgPaint(sec, g, hunks); return; }
+  // 沒有導讀(舊版本、舊機器、agent 沒寫、串不起來):現行畫面,上面多一行 B 版的摘要;摘要空就不出
+  const note = typeof B.note === "string" ? B.note.trim() : "";
+  if (note) { const p = verEl("p", "vg-note"); p.append(verEl("span", "mono", "v" + B.n), note); out.appendChild(p); }
   out.appendChild(verEl("p", "vc-sec", t("ver.cmpCode", { n: String(hunks.length) })));
+  out.appendChild(vcDiffBox(hunks, vcHk));
+  if (d.truncated) out.appendChild(verEl("p", "vc-note", t("ver.cmpTruncated")));   // 顯示的不是整份差異時要說,不能讓人以為其餘相同
+}
+// 段落標頭寫「第 N 行」、不寫 @@ 原文(canon agent-workspace/strategy-report.md 策略版本第 5 條);N = 新檔的行號
+const vcHk = (h) => t("ver.gLine", { n: String(h.b_start) });
+function vcDiffBox(hunks, head) {
   const box = verEl("div", "vc-diff");
   hunks.forEach((h) => {
     if (!h || typeof h !== "object") return;
-    box.appendChild(verEl("div", "hk", "@@ −" + h.a_start + "," + h.a_count + " +" + h.b_start + "," + h.b_count + " @@"));
+    box.appendChild(verEl("div", "hk", head(h)));
     (Array.isArray(h.lines) ? h.lines : []).forEach((ln) => {
       if (!Array.isArray(ln)) return;
       const tag = ln[0] === "add" ? "add" : ln[0] === "del" ? "del" : "";
@@ -653,8 +706,78 @@ function vcRender(out, d) {
       box.appendChild(row);
     });
   });
-  out.appendChild(box);
-  if (d.truncated) out.appendChild(verEl("p", "vc-note", t("ver.cmpTruncated")));   // 顯示的不是整份差異時要說,不能讓人以為其餘相同
+  return box;
+}
+/* 導讀(spec version-guide-2026-11-26 版型 A;canon strategy-versions §4 › 導讀)。資料是 api 或主行程跑 version_guide.py 算的,
+   字是機器上的 agent 寫的:逐欄驗型別、一律 textContent;任何一組形狀不對就整份當沒有導讀,退回現行的完整差異 */
+function vgHunks(x) {
+  if (!Array.isArray(x)) return [];
+  return x.filter((h) => h && Number.isInteger(h.b_start) && h.b_start > 0 && Array.isArray(h.lines))
+    .map((h) => ({ b_start: h.b_start, lines: h.lines.filter((ln) => Array.isArray(ln) && ["ctx", "add", "del"].includes(ln[0]) && typeof ln[1] === "string") }))
+    .filter((h) => h.lines.length);
+}
+function vgModel(g) {
+  if (!g || typeof g !== "object" || !Array.isArray(g.groups) || !g.groups.length || !Number.isInteger(g.to)) return null;
+  const groups = [];
+  for (const x of g.groups) {
+    if (!x || typeof x !== "object" || !Number.isInteger(x.n) || !Array.isArray(x.items)) return null;
+    const items = x.items.filter((it) => it && typeof it.title === "string" && it.title)
+      .map((it) => ({ title: it.title, body: typeof it.body === "string" ? it.body : "", hunks: vgHunks(it.hunks) }))
+      .filter((it) => it.hunks.length);
+    if (!items.length) return null;
+    groups.push({ n: x.n, at: typeof x.at === "number" ? x.at : null, items, rest: vgHunks(x.rest) });
+  }
+  return { to: g.to, groups };
+}
+let vcRaw = false;   // 〔看全部程式碼〕;每次開框回到導讀
+function vgPaint(sec, g, hunks) {
+  sec.textContent = "";
+  const head = verEl("div", "vg-head"), h = verEl("h6"), sw = verEl("button", "pf-act", t(vcRaw ? "ver.gBack" : "ver.gAll"));
+  sw.type = "button";
+  sw.addEventListener("click", () => {
+    vcRaw = !vcRaw; if (vcRaw) trackFeature("vguide_full");
+    vgPaint(sec, g, hunks).focus();   // 換畫面後焦點留在同一位置的鈕上
+  });
+  head.append(h, sw); sec.appendChild(head);
+  if (vcRaw) {
+    head.classList.add("is-quiet"); h.textContent = t("ver.cmpCode", { n: String(hunks.length) });
+    sec.appendChild(vcDiffBox(hunks, vcHk));
+    return sw;
+  }
+  trackFeature("vguide_shown");   // 導讀真的畫出來才算:停在〔看全部程式碼〕時換版不送,按〔回到導讀〕才送
+  const multi = g.groups.length > 1, k = g.groups.reduce((s, x) => s + x.items.length, 0);
+  sec.classList.add(multi ? "is-chain" : "is-one");   // 串接時左欄放版號(三位數),一般放序號
+  const tip = verEl("span", "has-tip", multi ? t("ver.gHeadChain", { a: String(g.groups[0].n), b: String(g.to), k: String(k) }) : t("ver.gHead", { n: String(g.to), k: String(k) }));
+  const why = verEl("span", "sr-only", t("ver.gTip")); why.id = "vg-tip";
+  tip.tabIndex = 0; tip.title = t("ver.gTip"); tip.setAttribute("aria-describedby", why.id);
+  h.append(tip, why);
+  const code = (parts, open) => {
+    const det = document.createElement("details"); det.className = "vg-code"; det.open = open;
+    const sm = verEl("summary", "", t("ver.gCode")), cv = verEl("span", "cv7"); cv.setAttribute("aria-hidden", "true"); sm.appendChild(cv);
+    det.append(sm, vcDiffBox(parts, vcHk));
+    return det;
+  };
+  g.groups.forEach((x) => {
+    const ol = verEl("ol", "vg-list vg-grp");
+    x.items.forEach((it, i) => {
+      const li = verEl("li", "vg-item"), main = verEl("div"), tt = verEl("strong", "vg-t", it.title);
+      li.appendChild(verEl("span", "vg-n", multi ? (i === 0 ? "v" + x.n : "") : String(i + 1)));
+      if (multi && i === 0 && x.at) tt.appendChild(verEl("span", "when", verDate(x.at)));
+      main.appendChild(tt);
+      if (it.body) main.appendChild(verEl("p", "vg-b", it.body));
+      const det = code(it.hunks, false);
+      det.addEventListener("toggle", () => { if (det.open) trackFeature("vguide_expand"); });
+      main.appendChild(det); li.appendChild(main); ol.appendChild(li);
+    });
+    if (x.rest.length) {   // 導讀沒講到的差異:沒有字可讀,程式碼是唯一的資訊,預設展開
+      const li = verEl("li", "vg-item"), main = verEl("div");
+      li.appendChild(verEl("span", "vg-n", ""));
+      main.append(verEl("strong", "vg-t is-rest", t("ver.gRest", { k: String(x.rest.length) })), code(x.rest, true));
+      li.appendChild(main); ol.appendChild(li);
+    }
+    sec.appendChild(ol);
+  });
+  return sw;
 }
 $("vc-close").addEventListener("click", vcClose);
 $("vc-scrim").addEventListener("mousedown", (e) => { if (e.target === $("vc-scrim")) vcClose(); });

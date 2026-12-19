@@ -16,6 +16,11 @@ for k in ("BLAVE_DATA_ACCESS", "BLAVE_DATA_ACCESS_WHY", "BLAVE_AGENT_LOCAL", "BL
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import numpy as np, pandas as pd
 from lib import data as d
+try:  # these fetch the real api from the repo: its Date samples (lib/tw_clock) go to scratch, not the repo's state/
+    from lib import tw_clock as _twc
+    _twc.SKEW_PATH = os.path.join(tempfile.mkdtemp(prefix="skew-", dir=os.environ.get("SCRATCHPAD") or None), "clock_skew.json")
+except ImportError:
+    pass
 import lib.report_templates as T
 import lib.report_bricks as B
 
@@ -103,7 +108,13 @@ try:
     T.load_pack(pack.report_id); check(False, "cross-turn load")
 except ValueError as e:
     check("earlier turn" in str(e), "publish(id) 拿到別一輪建的 pack:拒,要重建")
+    check(type(e).__name__ == "ReportRefused", f"別一輪的 pack:ReportRefused → {type(e).__name__}")
 os.environ["BLAVE_TURN_ID"] = "turn-b"
+try:
+    T.load_pack("crypto-market-2026090"); check(False, "typo id")
+except ValueError as e:
+    check(type(e).__name__ == "ReportRefused" and "no kept pack" in str(e) and pack.report_id in str(e),
+          f"打錯 id:ReportRefused,訊息列出這一輪留著的 pack id → {e}")
 os.environ.pop("BLAVE_TURN_ID")
 fetches.clear()
 T.crypto_market_brief("2026-09-02", H, fresh=False)
@@ -226,6 +237,7 @@ try:
     T.load_pack("nope-20260902"); check(False, "no pack")
 except ValueError as e:
     check("no kept pack" in str(e), "沒有留著的 pack:講清楚要先建")
+    check(type(e).__name__ == "ReportRefused", f"沒有留著的 pack:丟 ReportRefused(預期類別,不出錯誤回報)→ {type(e).__name__}")
 
 # ── 研究報告:research_pack 給一份資料,不用自己寫抓資料的腳本 ──
 

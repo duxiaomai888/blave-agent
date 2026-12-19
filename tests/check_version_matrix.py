@@ -42,6 +42,8 @@ listed in KNOWN_BUGS: reported "xfail"; it fails the run the day it passes.
 
 Run:  cd blave-agent && .venv/bin/python tests/check_version_matrix.py
       … --old-ref <ref>   … --old-src /path/worktree   … --only V1-01,V2-03   … --keep
+      … --doc /path/version-matrix-2026-09-24.md   (a worktree outside the monorepo;
+        or BLAVE_SPECS_DIR=<monorepo>/.claude/output/specs, which tests/run_all.sh passes through)
 """
 import argparse
 import concurrent.futures
@@ -59,8 +61,11 @@ import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-DOC = os.path.join(os.path.dirname(ROOT), ".claude", "output", "specs",
-                   "version-matrix-2026-09-24.md")
+# The doc lives outside this repo (monorepo root, not in git). A worktree elsewhere points at it with
+# BLAVE_SPECS_DIR=<monorepo>/.claude/output/specs (same variable as check_paper_scenarios.py) or --doc <file>;
+# --doc wins. Unset = the monorepo layout. Read-only either way.
+SPECS_DIR = os.environ.get("BLAVE_SPECS_DIR") or os.path.join(os.path.dirname(ROOT), ".claude", "output", "specs")
+DOC = os.path.join(SPECS_DIR, "version-matrix-2026-09-24.md")
 CHILD_TIMEOUT_S = 240
 OLD_REF = "8804133"  # 電腦版 0.0.4 — the last commit before the 0.0.5 batch
 # registered before check_paper_scenarios' blocking hook (a raising hook ends the
@@ -563,8 +568,10 @@ def v1_08(w):
     # the broker-password code denies (agent_turn.SECRET_CODE_FILES) are inert too where
     # the old lib has no such broker file
     secret = {f"Edit(/{f})" for f in getattr(at, "SECRET_CODE_FILES", ())}
-    w.eq([r for r in missing if r not in secret], ["Edit(/lib/exits.py)"],
-         "the only rule naming a file the old lib lacks is the exits.py edit deny (inert), besides broker-code denies")
+    # lib/iterate.py (0.1.58 auto-iterate): inert on an old workspace too — the runtime only sets a tier, writes the ledger
+    # and runs the close when the workspace has lib/iterate.py (agent_turn.iterate_tier / _iterate_on)
+    w.eq([r for r in missing if r not in secret], ["Edit(/lib/exits.py)", "Edit(/lib/iterate.py)"],
+         "the only rules naming a file the old lib lacks are the exits.py and iterate.py edit denies (inert), besides broker-code denies")
     texts = []
     for fn, args in ((getattr(at, "_viewing_env_segment", None), (True,)),
                      (getattr(at, "_viewing_env_segment", None), (False,)),
@@ -672,20 +679,16 @@ def v0_05(w):
 
 @cell("V1-11", lib="old", rt="new")
 def v1_11(w):
-    """Cloud bind on the old lib. OKX / BingX / Bybit (_WITHDRAW_CHECKED): the
-    runtime asks lib.account_<id>.withdraw_enabled, the old lib has none →
-    refused before anything is written, the text says 更新 (fail-closed by
-    design; the fleet sits in this state from the runtime publish until the
-    user updates the workspace). Then park/unpark for a real-venue account
-    on Gate.io (no withdrawal check, so no venue call): same keys back → the
-    old lib's snapshot and guard state return; other keys → dropped. The
-    restored files are the old lib's own format."""
-    for vid in sorted(w.cl._WITHDRAW_CHECKED):
+    """Cloud bind on the old lib. OKX / BingX / Bybit: no venue call before the
+    write since the withdrawal gate was dropped (Wei 2026-10-15) — the old lib
+    binds like any other venue. Then park/unpark for a real-venue account on
+    Gate.io: same keys back → the old lib's snapshot and guard state return;
+    other keys → dropped. The restored files are the old lib's own format."""
+    for vid in ("BINGX", "BYBIT", "OKX"):
         r = w.cmd("credentials", env=GATE_KEYS[vid])
-        w.check(isinstance(r, Exception) and "no permission check" in str(r) and "更新" in str(r),
-                f"{vid} on the cloud, old lib: refused, told to update ({str(r)[:100]})")
-        w.check(not os.path.exists(".env") or f"{vid}_API_KEY" not in open(".env").read(),
-                f"{vid}: nothing written")
+        w.check(not isinstance(r, Exception), f"{vid} on the cloud, old lib: bound, no venue call ({str(r)[:100]})")
+        w.check(os.path.exists(".env") and f"{vid}_API_KEY" in open(".env").read(), f"{vid}: written")
+        w.cmd("credentials_remove", env=list(GATE_KEYS[vid]))
     keys = dict(GATE_KEYS["GATEIO"])
     r = w.cmd("credentials", env=keys)
     w.check(not isinstance(r, Exception), f"bind Gate.io on the cloud ({r})")
@@ -1008,6 +1011,8 @@ def alive():
 def log(m):
     open(LOG, "a").write(f"{{time.time():.3f}} {{m}}\\n")
 a = [x for x in sys.argv[1:] if not x.startswith("-")]
+if a and a[0] == "show":  # no 永豐 unit in this matrix: real systemd answers MainPID 0
+    print(0); sys.exit(0)
 if a and a[0] == "is-active":
     print("active" if alive() else "inactive"); sys.exit(0 if alive() else 3)
 if a and a[0] in ("restart", "start", "stop"):
@@ -1427,6 +1432,49 @@ def v6_03(ctx):
     return (0 if ok else 1), "\n".join(out), None
 
 
+@cell("V6-08", lib="old", rt="-", kind="static")
+def v6_08(ctx):
+    """A half-updated workspace: the NEW manager/wait_for_bar.py on the OLD lib, which has no
+    lib/bar_ready.py (update_workspace writes file by file — refused / kept leave the tree part
+    new, part old — and the scheduler starts a fresh wait_for_bar every minute). The tick must
+    still load (on its own fallback copy of the rule), run the strategy and record the bar; an
+    import-time crash would stop every Type A/C signal before main() could alert."""
+    ws = make_ws(ctx.src["old"], ctx.src["new"], ctx.base, prefix="ws68-")
+    shutil.copy2(os.path.join(ctx.src["new"], "manager", "wait_for_bar.py"),
+                 os.path.join(ws, "manager", "wait_for_bar.py"))
+    out, ok = [], True
+    half = not os.path.exists(os.path.join(ws, "lib", "bar_ready.py"))
+    out.append(("ok   " if half else "FAIL ") + "the old lib has no lib/bar_ready.py (the half-updated state)")
+    ok &= half
+    d = os.path.join(ws, "strategies", "vm_demo")
+    os.makedirs(d)
+    with open(os.path.join(d, "strategy.py"), "w") as f:
+        f.write(
+            "INTERVAL = '1d'\n"
+            "def fetch_data(hdrs):\n"
+            "    import pandas as pd\n"
+            "    idx = pd.date_range(end=pd.Timestamp.now('UTC').tz_localize(None).normalize(), periods=5, freq='D')\n"
+            "    return pd.DataFrame({'Close': 1.0}, index=idx)\n"
+            "if __name__ == '__main__':\n"
+            "    open('strategies/vm_demo/ran', 'w').write('1')\n")
+    env = _child_env(ctx.base, ctx.blocked)
+    env["BLAVE_AGENT_WORKSPACE"] = env["BLAVE_AGENT_HOME"] = env["BLAVECLAW_HOME"] = env["BLAVE_AGENT_BASE"] = ws
+    p = subprocess.run([sys.executable, os.path.join("manager", "wait_for_bar.py"), "vm_demo"], cwd=ws, env=env,
+                       capture_output=True, text=True, timeout=CHILD_TIMEOUT_S)
+    tail = (p.stdout + p.stderr).strip()[-400:]
+    good = p.returncode == 0 and "Traceback" not in p.stdout + p.stderr
+    out.append(("ok   " if good else "FAIL ") + f"wait_for_bar.py loads and exits 0 (rc={p.returncode}) {tail if not good else ''}")
+    ran = os.path.exists(os.path.join(d, "ran"))
+    try:
+        st = json.load(open(os.path.join(ws, "state", "bar_wait", "vm_demo.json")))
+    except (OSError, ValueError):
+        st = {}
+    out.append(("ok   " if ran and st.get("last_processed_bar") else "FAIL ")
+               + f"…and the tick ran the strategy and recorded the bar (ran={ran}, {st.get('last_processed_bar')})")
+    ok &= good and ran and bool(st.get("last_processed_bar"))
+    return (0 if ok else 1), "\n".join(out), ws
+
+
 @cell("V6-04", lib="old", rt="new")
 def v6_04(w):
     """A strategy written against the NEW local lib, sent to a cloud machine still
@@ -1493,7 +1541,8 @@ def read_doc():
 
 def enumerate_check():
     if not os.path.exists(DOC):
-        return [f"doc not found: {DOC}"]
+        return [f"doc not found: {DOC} — set BLAVE_SPECS_DIR to the folder that holds it "
+                "(<monorepo>/.claude/output/specs) or pass --doc <file>"]
     bad, rows = [], read_doc()
     for cid, r in sorted(rows.items()):
         if r["dup"]:
@@ -1528,6 +1577,9 @@ def resolve_old(a, base):
 
 
 def parent(a):
+    global DOC
+    if a.doc:
+        DOC = os.path.abspath(a.doc)
     bad = enumerate_check()
     print("== enumeration: doc ↔ cells")
     for b in bad:
@@ -1570,7 +1622,8 @@ def parent(a):
     print()
     print(f"{len(ids) - len(failed) - len(xfail)}/{len(ids)} cells pass"
           + (f"; known bugs reproduced: {','.join(sorted(xfail))}" if xfail else "")
-          + (f"; FAILED: {','.join(sorted(failed))}" if failed else ""))
+          + (f"; FAILED: {','.join(sorted(failed))}" if failed else "")
+          + (f"; enumeration FAILED ({len(bad)})" if bad else ""))
     return 1 if failed or bad else 0
 
 
@@ -1585,6 +1638,8 @@ def main():
     ap.add_argument("--old-src")
     ap.add_argument("--old-ref", default=OLD_REF)
     ap.add_argument("--new-src", default=ROOT)
+    ap.add_argument("--doc", help="the matrix doc (default: $BLAVE_SPECS_DIR, else ../.claude/output/specs/ of this "
+                    "repo; a worktree outside the monorepo has to set one of the two)")
     ap.add_argument("--tmp", help="parent dir for scratch workspaces (default: system temp)")
     ap.add_argument("--only")
     ap.add_argument("-j", "--jobs", type=int, default=4)

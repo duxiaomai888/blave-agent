@@ -12,6 +12,11 @@ os.environ["BLAVE_REPORT_PACKS"] = "off"   # 每格自己的假資料:不重用�
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import numpy as np, pandas as pd
 from lib import data as d
+try:  # these fetch the real api from the repo: its Date samples (lib/tw_clock) go to scratch, not the repo's state/
+    from lib import tw_clock as _twc
+    _twc.SKEW_PATH = os.path.join(tempfile.mkdtemp(prefix="skew-", dir=os.environ.get("SCRATCHPAD") or None), "clock_skew.json")
+except ImportError:
+    pass
 import lib.report_templates as T
 
 
@@ -397,7 +402,7 @@ def no_access_case(name, pack, names, nar, lang="zh"):
     check(pack.skip is None and os.path.exists(path) and types[-1] == "footnote" and types.count("footnote") == 1
           and all(math.isfinite(v) for v in walk_numbers(doc))
           and [m["name"] for m in pack.missing] == list(names) and all(m["reason"] == "no_data_access" for m in pack.missing)
-          and len(item) == 1 and txt.startswith(expect) and all(n in txt for n in names) and "14" in txt
+          and len(item) == 1 and txt.startswith(expect) and all(n in txt for n in names) and "14" not in txt and ("免費試用" in txt or "free trial" in txt)
           and "無 Blave 資料權限(no_data_access)" in pack.describe() and "不要因此不產報告" in pack.describe(),
           f"{name}(access=0,{'有判讀' if nar else '純數據包'},{lang}):仍 publish、missing={list(names)}、尾註列缺的資料;describe 叫 agent 照樣發")
     return b
@@ -496,8 +501,9 @@ d.fetch_market_direction = gate
 # B1(稽核):免費日線真的壞(交易所 / FinMind 連不上)時走真實鏈路 — _twstock_daily 退到 Blave、閘門丟
 # DataAccessError 但帶 cause → 範本丟真正的錯誤,不 skip、不講綁卡。
 d.fetch_twstock_price = saved["fetch_twstock_price"]   # 真的那支:走 _twstock_daily 的來源鏈
-real_free, real_cache = d._fetch_twstock_daily_free, d._CACHE_DIR
+real_free, real_cache, real_cdn = d._fetch_twstock_daily_free, d._CACHE_DIR, d._fetch_twstock_daily_cdn
 d._fetch_twstock_daily_free = lambda *a, **k: (_ for _ in ()).throw(ConnectionError("twse.com.tw unreachable"))
+d._fetch_twstock_daily_cdn = lambda *a, **k: (_ for _ in ()).throw(d.TwCdnUnavailable("test: CDN not reachable"))
 d._CACHE_DIR = __import__("pathlib").Path(tempfile.mkdtemp(prefix="rpt-cache-"))
 atexit.register(shutil.rmtree, str(d._CACHE_DIR), True)
 os.environ["BLAVE_AGENT_LOCAL"] = "1"
@@ -512,7 +518,7 @@ os.environ["BLAVE_TWSTOCK_DAILY_SOURCE"] = "blave"     # 強制走 Blave:第二�
 p = T.symbol_brief("2330", "2026-09-02", H)
 check(bool(p.skip) and "日 K" in p.skip, "BLAVE_TWSTOCK_DAILY_SOURCE=blave 強制走 Blave:沒有免費鏈,仍是無權限 skip")
 os.environ.pop("BLAVE_TWSTOCK_DAILY_SOURCE"); os.environ.pop("BLAVE_AGENT_LOCAL")
-d._fetch_twstock_daily_free, d._CACHE_DIR = real_free, real_cache
+d._fetch_twstock_daily_free, d._CACHE_DIR, d._fetch_twstock_daily_cdn = real_free, real_cache, real_cdn
 d.fetch_twstock_price = lambda sid, s, e, h: free_tw
 os.environ["BLAVE_DATA_ACCESS_WHY"] = "signed_out"
 p = T.crypto_market_brief("2026-09-02", H)
@@ -531,13 +537,31 @@ txt = [i for i in doc["blocks"][-1]["items"] if i["id"] == "blave"][0]["text"]
 check("綁卡" not in txt and "登入" not in txt and "讀不到資料狀態" in txt, "unknown:不叫人綁卡也不叫人登入,講讀不到資料狀態")
 os.environ["BLAVE_DATA_ACCESS_WHY"] = "no_card"
 doc = json.load(open(tpub(T.crypto_market_brief("2026-09-02", H), NAR)))
-check("綁卡送 14 天" in [i for i in doc["blocks"][-1]["items"] if i["id"] == "blave"][0]["text"], "no_card:才講綁卡")
+txt = [i for i in doc["blocks"][-1]["items"] if i["id"] == "blave"][0]["text"]
+check("綁卡開始免費試用" in txt and "14" not in txt, "no_card:才講綁卡;不寫試用天數(KOL 推薦碼帳號是 30 天,spec kol-referral-trial §7)")
+check(all("14" not in v for lang in T._MISSING_FOOT.values() for v in lang[1].values()), "尾註每一句都不寫死試用天數(中英)")
+for why in ("no_plan", "plan_failed"):
+    os.environ["BLAVE_DATA_ACCESS_WHY"] = why
+    doc = json.load(open(tpub(T.crypto_market_brief("2026-09-02", H), NAR)))
+    txt = [i for i in doc["blocks"][-1]["items"] if i["id"] == "blave"][0]["text"]
+    check("帳號與方案" in txt and "讀不到資料狀態" not in txt and "綁卡" not in txt and "儲值" not in txt,
+          f"{why}:方案制兩態有自己那句(指到設定 › 帳號與方案),不落到預設句、不叫人綁卡儲值")
+check("重新付款" in txt, "plan_failed:講重新付款")
+for why in ("no_plan", "plan_failed"):
+    check("Account & plan" in T._MISSING_FOOT["en"][1][why], f"{why}:en 句存在")
 bare = free_tw.copy(); bare.attrs = {}
 d.fetch_twstock_price = lambda sid, s, e, h: bare
 try:
     T.symbol_brief("2330", "2026-09-02", H); check(False, "免費日線沒帶 source:不產一份沒有顯名的報告")
 except ValueError as e:
     check("資料來源" in str(e), "免費日線沒帶 source:不產一份沒有顯名的報告(顯名是授權條件)")
+vendor = free_tw.copy(); vendor.attrs = {"source": "FinMind"}
+d.fetch_twstock_price = lambda sid, s, e, h: vendor
+for lang, want in (("zh", d._TW_PUBLIC_SOURCE_ZH), ("en", d._TW_PUBLIC_SOURCE_EN)):
+    raw = open(tpub(T.symbol_brief("2330", "2026-09-02", H), NAR, lang=lang), encoding="utf-8").read()
+    foot = [i["text"] for i in json.loads(raw)["blocks"][-1]["items"]]
+    check(want in foot and "FinMind" not in raw,
+          f"免費日線走最後備援(attrs source=FinMind,{lang}):頁尾印交易所那行,整份報告不出現供應商名稱")
 d.fetch_twstock_price = lambda sid, s, e, h: free_tw
 os.environ.pop("BLAVE_DATA_ACCESS_WHY"); os.environ.pop("BLAVE_DATA_ACCESS")
 for k, fn in saved.items():
@@ -576,6 +600,10 @@ qt = [x for o, x in zip(p.owners, p.blocks) if o == "quote_table" and x["type"] 
 ind = [x for o, x in zip(p.owners, p.blocks) if o == "blave_indicators" and x["type"] == "line_chart"][0]
 check(ind_start["md"] == "2026-06-02" and "30 日" in [c["label"] for c in qt["columns"]] and "BTC 近 30 日均" in p.context,
       f"加密晨報:指標折線抓 90 日({ind_start['md']}),報價表仍是 30 日報酬、30 日均")
+# QA 0158 P2-4:晨報 KPI 的漲跌是今日未收盤日 K ÷ 昨收(台北 08:00 換日),跟 coin_snapshot 的滾動 24 小時不是同一個窗口,KPI 要標出來
+kq = [i for x in p.blocks if x["type"] == "kpi_row" for i in x["items"] if i["label"] in ("BTC", "ETH")]
+check(kq and all(i["delta"].startswith("08:00 起 ") for i in kq) and all("08:00 起 " in p.context.get(i["label"], "") for i in kq),
+      f"加密晨報 KPI 與 context 的漲跌標「08:00 起」窗口:{[i.get('delta') for i in kq]}")
 T.check_recipe({"id": "my-ind", "title": "t", "lookback_days": 30,
                 "bricks": [["price_chart", {"symbol": "BTC", "bars": 120}], ["blave_indicators", {"days": 90}]]})
 check(True, "自組配方:lookback_days=30 配 bars=120、指標 days=90 存得進去")

@@ -13,14 +13,16 @@ This module IS that mapping, written once, with every harvested fix baked in.
 Scope: venues whose BOTH lib/account_{id}.py AND lib/order_{id}.py ship
 officially (see references/exchange-connect.md rule 2). Venues without
 official libs still need a hand-wired reconciler — the template's stubs say
-how. Taiwan brokers (sinopac signed-diff contract) are NOT routed here.
+how. Taiwan brokers (hand-wired signed-diff blocks) are NOT routed here.
 
 Key contract (lib/portfolio): plain "BTCUSDT" keys = perp/swap,
 "BTCUSDT@spot" = spot inventory (market_key/split_key); spot actuals come
 from spot_scope() so removing a spot strategy sells its inventory down and
 personal coins never enter.
 """
+import ast
 import importlib
+import inspect
 import json
 import logging
 import math
@@ -29,28 +31,47 @@ import re
 import time
 from datetime import datetime
 
-from lib import venue_traits
+from lib import guard, venue_traits
+
+# half-updated workspace: an older lib/guard.py or lib/venue_traits.py (the update keeps one the user
+# edited) has neither name — one exchange account per machine then; an account's process does not run
+def _one_account_path(path, account=None):
+    if account or os.environ.get("BLAVE_ACCOUNT"):
+        raise ImportError("lib/guard.py predates exchange accounts: this account's process cannot run on it")
+    return path
+
+
+p = getattr(guard, "p", None) or _one_account_path
+def _one_account_venue_of():
+    if os.environ.get("BLAVE_ACCOUNT"):
+        raise ImportError("lib/venue_traits.py predates exchange accounts: this account's process cannot run on it")
+    return lambda v: v
+
+
+venue_of = getattr(venue_traits, "venue_of", None) or _one_account_venue_of()
 from lib.portfolio import load_portfolio_config, market_key, split_key, spot_scope
+try:
+    from lib.winreplace import load_json, read_retry
+except ImportError:  # half-updated workspace (lib/winreplace.py without load_json): no read retry
+    def read_retry(read, *args, **kwargs):
+        return read(*args, **kwargs)
+
+    def load_json(path, **open_kw):
+        with open(path, **open_kw) as f:
+            return json.load(f)
+
 
 _ENV_KEY_RE = re.compile(r"^\s*([A-Za-z0-9_]+)_API_KEY\s*=", re.IGNORECASE)
 _RESERVED_PREFIXES = {"BLAVE"}
-_NON_AUTO = venue_traits.venues("auto_wire", False)  # TW brokers: signed-diff contract
+# TW brokers (signed-diff contract) and venues whose libs ship unverified
+_NON_AUTO = venue_traits.venues("auto_wire", False) | venue_traits.unverified()
 
 
 def read_env(path=".env"):
-    """Minimal .env parse — the dict shape every lib takes."""
-    env = {}
-    try:
-        with open(path) as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                env[k.strip()] = v.strip().strip("'\"")
-    except OSError:
-        pass
-    return env
+    """Minimal .env parse — the dict shape every lib takes. An account's process gets only that
+    account's keys (lib.accounts.read)."""
+    from lib import accounts
+    return accounts.read(path)
 
 
 # Deployment redline L2 (spec §3.2): manager/credentials.ui.json is written by
@@ -76,8 +97,7 @@ def _ui_bound_ids():
     """Lowercased venue ids from the UI bind manifest, or None when
     absent/invalid (fail-open — see comment above)."""
     try:
-        with open(_CRED_MANIFEST_PATH) as f:
-            ids = json.load(f).get("ids")
+        ids = load_json(_CRED_MANIFEST_PATH).get("ids")
         if not isinstance(ids, list):
             return None
         return {str(i).lower() for i in ids}
@@ -123,6 +143,10 @@ def official_venues(env):
     """Venue ids with keys in .env AND both official libs on disk — and, when
     the UI bind manifest exists, listed in it (see _ui_bound_ids)."""
     allowed = _ui_bound_ids()
+    account = os.environ.get("BLAVE_ACCOUNT")
+    if allowed is not None and account:
+        # an account's process: its own id must be listed — the legacy account's entry does not bind it
+        allowed = {venue_of(account)} if account in allowed else set()
     out = []
     for k in env:
         m = _ENV_KEY_RE.match(k + "=")
@@ -135,7 +159,7 @@ def official_venues(env):
         # (command_listener._DATA_CRED_PREFIX) — even with matching libs on disk
         if m.group(1).upper().startswith("DATA_"):
             continue
-        if os.path.isfile(f"lib/account_{vid}.py") and os.path.isfile(f"lib/order_{vid}.py"):
+        if os.path.isfile(f"lib/account_{venue_of(vid)}.py") and os.path.isfile(f"lib/order_{venue_of(vid)}.py"):
             if allowed is not None and vid not in allowed:
                 _manifest_filtered_alert(vid)
                 continue
@@ -150,6 +174,12 @@ def detect_venue(env):
     vids = official_venues(env)
     if not vids:
         return None
+    account = os.environ.get("BLAVE_ACCOUNT")
+    if account:
+        # a process for one exchange account trades that account's venue, nothing picked
+        # (its env is the account's view: spec multi-account-per-host v3 §5.2)
+        v = venue_of(account)
+        return v if v in vids else None
     if len(vids) == 1:
         return vids[0]
     routed = [v for v in (load_portfolio_config().get("exchanges") or {}).values()
@@ -171,10 +201,31 @@ def hand_wired_venue():
     `exchanges`): get_positions fell through to the crypto auto-wire, which
     skips _NON_AUTO, and every round raised "no venue bound" — and the empty
     amounts are exactly what closes the broker's positions, so the read must
-    keep going to that broker's snapshot while the manifest still binds it."""
+    keep going to that broker's snapshot while the manifest still binds it.
+
+    A dormant venue (venue_traits.dormant: 永豐's odd-lot-era keys, no futures bind here) is
+    neither: its old manifest id or routing would pull the reconciler off the crypto venue.
+
+    Always a bare venue id (coexist spec §2.2): a process for one exchange account gets its own
+    account's venue when that is a TW broker (the manifest, when there is one, lists it by its id or
+    its bare venue), else None —
+    a Binance account's process never reads or sends to the 永豐 account beside it."""
+    # getattr: a half-updated workspace's venue_traits has no dormant()
+    dormant = getattr(venue_traits, "dormant", None)
+    asleep = dormant(os.getcwd()) if dormant else frozenset()
+    account = os.environ.get("BLAVE_ACCOUNT")
+    if account:
+        v, listed = venue_of(account), _ui_bound_ids()
+        # the manifest names a TW broker by its bare id (its rows keep the fixed names): one per machine
+        if (not venue_traits.has(venue_of(account), "hand_wired") or v in asleep
+                or (listed is not None and account not in listed and v not in listed)):
+            return None
+        return v
     routed = venue_traits.hand_wired_routed(
-        (load_portfolio_config().get("exchanges") or {}).values())
-    bound = sorted(v for v in (_ui_bound_ids() or ()) if venue_traits.has(v, "hand_wired"))
+        venue_of(v) for v in (load_portfolio_config().get("exchanges") or {}).values()
+        if venue_of(v) not in asleep)
+    bound = sorted({venue_of(v) for v in (_ui_bound_ids() or ())
+                    if venue_traits.has(venue_of(v), "hand_wired") and venue_of(v) not in asleep})
     if not bound or routed in bound:
         return routed
     if len(bound) > 1 and tuple(bound) not in _hand_wired_multi_warned:
@@ -184,6 +235,11 @@ def hand_wired_venue():
 
 
 _SPOT_QUOTES = ("USDT", "USDC")
+try:
+    from lib.paper_data import is_tw_stock as _is_tw_stock
+except ImportError:  # half-updated workspace (lib/paper_data.py without TW stocks)
+    def _is_tw_stock(sym):
+        return False
 
 
 def _spot_base(sym):
@@ -192,6 +248,8 @@ def _spot_base(sym):
     reconcile then re-buys the full target every round until the wallet is
     empty. A loud failure lands in the get_positions error contract and the
     auto-halt wrapper instead."""
+    if _is_tw_stock(sym):
+        return sym  # a TW share is its own inventory (paper; TWD-quoted)
     for q in _SPOT_QUOTES:
         if sym.endswith(q) and len(sym) > len(q):
             return sym[: -len(q)]
@@ -214,6 +272,469 @@ def _cid():
     return "rc" + datetime.now(timezone.utc).strftime("%y%m%d%H%M%S%f")
 
 
+def _takes_kw(fn, name):
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _placing(vid, sym, cid, fn, *args, **kw):
+    """fn(*args, **kw), an order call. A lib whose OrderNotConfirmed does not derive from
+    lib/unconfirmed.OrderOutcomeUnknown yet would read as a rejection and be sent again
+    next round; it is raised as a parkable one with this wiring's ids (spec 4.5)."""
+    try:
+        return fn(*args, **kw)
+    except Exception as e:
+        try:
+            from lib.unconfirmed import as_outcome_unknown
+        except ImportError:
+            raise e
+        wrapped = as_outcome_unknown(e, vid, sym, cid)
+        if wrapped is None:
+            raise
+        raise wrapped from e
+
+
+# fetch_kline's candles are Binance USDⓈ-M (lib/data.py _BINANCE_KLINES), so for a strategy on
+# them Binance's class of a symbol is what it was backtested on. The same ticker can be a
+# coin there and a stock swap elsewhere (OKX BB/QNT/ON-USDT-SWAP, Bybit ONUSDT). Which venues
+# are compared, on which classes, and whose own bars exempt a strategy: lib/venue_traits
+# (instrument_class, binance_name_gate, native_kline).
+_BARS_DEFAULT = "binance"
+_CLASS_WORDS = {"COIN": "加密幣", "EQUITY": "股票合約", "COMMODITY": "商品合約"}
+_CLASS_SETS = {"stock": ("EQUITY",), "coin_stock_commodity": ("COIN", "EQUITY", "COMMODITY")}
+# a strategy reading data past lib.data: nothing proves whose bars it is on
+_NET_MODULES = frozenset({"requests", "urllib", "urllib3", "http", "httpx", "aiohttp", "ccxt",
+                          "websocket", "websockets", "socket"})
+_DYNAMIC = frozenset({"__import__", "import_module", "exec", "eval"})
+# lib modules a strategy imports that hand it no prices of their own; lib.data's are read by
+# fetcher name. Any other lib module (paper_data's prices, report_bricks) proves nothing.
+_LIB_OK = frozenset({"data", "runner", "strategy", "exits", "costs", "param_scan", "validation",
+                     "notify", "walk_forward", "analysis"})
+# lib modules that also read files or place orders: only these names of theirs
+_LIB_SOME = {"guard": frozenset({"halted", "halted_for", "halt_info", "halt_info_for", "halt_path_for",
+                                 "Halted"}),
+             "execute": frozenset({"load_state", "save_state", "update_state"})}
+_LIB_MODS = _LIB_OK | frozenset(_LIB_SOME)
+_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+# strategy-code.md metadata: a URL assigned to one is a credit line, unless anything could read it
+_META = frozenset({"DISPLAY_NAME", "DESCRIPTION", "LOGIC", "VERSION_NOTE"})
+_INTROSPECT = frozenset({"globals", "vars", "locals", "getattr", "dir", "__dict__", "attrgetter",
+                         "getmembers", "getsource", "getsourcelines", "__getattribute__"})
+_lib_public_cache = {}
+_bars_logged = set()
+
+
+def _label(vid):
+    return venue_traits.get(venue_of(vid), "label") or vid
+
+
+def _lib_public(mod):
+    """Public names lib/<mod>.py itself defines at module level (def, class, assignment) — not
+    what it imports (lib.notify's requests, lib.runner's pd), which would read bars unseen.
+    Unreadable → empty, so every use of the module proves nothing; that is not cached."""
+    if mod in _lib_public_cache:
+        return _lib_public_cache[mod]
+    names = set()
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), f"{mod}.py"),
+                  encoding="utf-8") as fh:
+            todo = list(ast.parse(fh.read()).body)
+    except (OSError, SyntaxError, ValueError):
+        return frozenset()
+    while todo:
+        st = todo.pop()
+        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(st.name)
+        elif isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            for t in (st.targets if isinstance(st, ast.Assign) else [st.target]):
+                names |= {x.id for x in ast.walk(t) if isinstance(x, ast.Name)}
+        elif isinstance(st, (ast.If, ast.Try, ast.With)):
+            todo += st.body + getattr(st, "orelse", []) + getattr(st, "finalbody", [])
+            todo += [s for h in getattr(st, "handlers", []) for s in h.body]
+    _lib_public_cache[mod] = frozenset(x for x in names if not x.startswith("_"))
+    return _lib_public_cache[mod]
+
+
+def _lib_names(mod):
+    """The names of lib/<mod>.py a strategy may use without proving nothing."""
+    return _lib_public(mod) if mod in _LIB_OK else _lib_public(mod) & _LIB_SOME.get(mod, frozenset())
+
+
+def _reads_meta(tree):
+    """The file could read a metadata string's value: the name loaded anywhere, as an attribute
+    or an import, spelled in a string, or any introspection that reaches names unseen — except
+    the template's `run(locals(), …)` with `run` bound only by `from lib.runner import run`."""
+    parent, binds = {}, []
+    for n in ast.walk(tree):
+        for c in ast.iter_child_nodes(n):
+            parent[c] = n
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == "run":
+            binds.append(n)
+        elif isinstance(n, ast.Name) and n.id == "run" and not isinstance(n.ctx, ast.Load):
+            binds.append(n)
+        elif isinstance(n, ast.arg) and n.arg == "run":
+            binds.append(n)
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            binds += [n for a in n.names if (a.asname or a.name) == "run" or a.name == "*"]
+    run_is_lib = bool(binds) and all(isinstance(b, ast.ImportFrom) and b.module == "lib.runner"
+                                     and not b.level and all(a.name != "*" for a in b.names)
+                                     for b in binds)
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and n.id == "locals" and run_is_lib:
+            call, outer = parent.get(n), parent.get(parent.get(n))
+            if (isinstance(call, ast.Call) and call.func is n and not call.args and not call.keywords
+                    and isinstance(outer, ast.Call) and isinstance(outer.func, ast.Name)
+                    and outer.func.id == "run" and call in outer.args):
+                continue
+        if isinstance(n, ast.Name) and (n.id in _INTROSPECT or (
+                n.id in _META and not isinstance(n.ctx, ast.Store))):
+            return True
+        if isinstance(n, ast.Attribute) and (n.attr in _META or n.attr in _INTROSPECT):
+            return True
+        if isinstance(n, (ast.Import, ast.ImportFrom)) and any(
+                a.name.rpartition(".")[2] in _META or a.name == "*" for a in n.names):
+            return True
+        if isinstance(n, ast.Constant) and isinstance(n.value, str) and any(m in n.value for m in _META):
+            return True
+    return False
+
+
+def _meta_credit(n, parent):
+    """`n` is the whole value of a module-level `DESCRIPTION = "…"` (or another _META name)."""
+    st = parent.get(n)
+    if isinstance(st, ast.Assign):
+        targets = st.targets
+    elif isinstance(st, ast.AnnAssign):
+        targets = [st.target]
+    else:
+        return False
+    return (st.value is n and isinstance(parent.get(st), ast.Module) and len(targets) == 1
+            and isinstance(targets[0], ast.Name) and targets[0].id in _META)
+
+
+def _shadowed(top, folder):
+    """`top` is also a package in the strategy's folder or a module at the workspace root: the
+    template puts the workspace first on sys.path, so that is what the strategy imports."""
+    return (os.path.isdir(os.path.join(folder, top)) or os.path.isfile(f"{top}.py")
+            or os.path.isdir(top))
+
+
+def _installed(top):
+    """`top` resolves to the standard library or an installed package — not to code beside the
+    workspace (a shared helper folder, an editable install) that kline_venue never read."""
+    import site, sys, sysconfig
+    if top in getattr(sys, "stdlib_module_names", ()):
+        return True
+    try:
+        import importlib.util
+        spec = importlib.util.find_spec(top)
+    except Exception:
+        return False
+    if spec is None:
+        return False
+    if spec.origin in ("built-in", "frozen"):
+        return True
+    where = spec.origin if spec.has_location else next(iter(spec.submodule_search_locations or ()), None)
+    if not where:
+        return False
+    paths = sysconfig.get_paths()
+    roots = [paths.get(k) for k in ("stdlib", "platstdlib", "purelib", "platlib")]
+    roots += list(getattr(site, "getsitepackages", lambda: [])()) + [site.getusersitepackages()]
+    # wherever this process found pandas is where the engine installs packages
+    roots += [os.path.dirname(os.path.dirname(m.__file__)) for m in (sys.modules.get("pandas"),)
+              if m is not None and getattr(m, "__file__", None)]
+    where = os.path.normcase(os.path.realpath(where))
+    for r in filter(None, roots):
+        r = os.path.normcase(os.path.realpath(r))
+        try:
+            if os.path.commonpath([where, r]) == r:
+                return True
+        except ValueError:   # Windows: another drive
+            continue
+    return False
+
+
+def _proves_nothing(tree, siblings=(), folder=".", meta_ok=False):
+    """Why the file can read bars without naming a lib.data fetcher (a short reason; '' when
+    nothing found): a network or dynamic import / exec, a URL, an import that is not a
+    strategy-side lib module's own public name (_lib_names), a sibling .py (`siblings`, read
+    too), the standard library or an installed package, a name the workspace root or a
+    subfolder shadows (_shadowed), or a lib module used other than as
+    `<module>.<its own public name>` (getattr, a private name, passed along). A URL is no read in
+    a docstring, nor — `meta_ok`: no file of the folder can read them (_reads_meta) — as the
+    whole value of a module-level DESCRIPTION / LOGIC / VERSION_NOTE / DISPLAY_NAME.
+
+    Known limitation (Wei 2026-11-16: a blacklist, not an allowlist): this catches what the
+    templates and references lead to, not every way code can reach data. Measured 2026-11-16,
+    each of these beside fetch_okx_kline still passes as the venue's own bars (pinned
+    KNOWN_LIMITATION in tests/check_instrument_gate.py; references/exchange-connect.md rule 7):
+      1. a local file read: pd.read_csv('tmp/onusdt_binance.csv')
+      2. lib.data's public BASE: pd.read_json(BASE + '/kline?…')
+      3. fetch_okx_kline.__globals__['_fetch_binance_kline_raw']
+      4. sys.modules['lib.data']._fetch_binance_kline_raw
+      5. runpy.run_path on a file outside the folder
+      6. importlib.util.spec_from_file_location on a file outside the folder"""
+    parent, mods, lib_names = {}, {}, set()
+    for n in ast.walk(tree):
+        for c in ast.iter_child_nodes(n):
+            parent[c] = n
+
+    def foreign(top):
+        return _shadowed(top, folder) or (top not in siblings and not _installed(top))
+
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                top, _, rest = a.name.partition(".")
+                if top in _NET_MODULES:
+                    return f"imports {a.name}"
+                if top == "lib":
+                    if rest and rest not in _LIB_MODS:
+                        return f"imports {a.name}"
+                    if not a.asname:
+                        lib_names.add("lib")
+                    elif rest:
+                        mods[a.asname] = rest
+                    else:
+                        lib_names.add(a.asname)
+                elif foreign(top):
+                    return f"imports {a.name} from outside its folder"
+        elif isinstance(n, ast.ImportFrom):
+            top, _, rest = (n.module or "").partition(".")
+            if n.level:
+                return "a relative import"   # reaches files kline_venue did not read
+            if top in _NET_MODULES:
+                return f"imports {n.module}"
+            if top == "lib":
+                if not rest:
+                    bad = [a.name for a in n.names if a.name not in _LIB_MODS]
+                    if bad:
+                        return f"imports lib.{bad[0]}"
+                    mods.update({a.asname or a.name: a.name for a in n.names})
+                else:
+                    bad = [a.name for a in n.names if rest not in _LIB_MODS or a.name not in _lib_names(rest)]
+                    if bad:
+                        return f"imports {bad[0]} from {n.module}"
+            elif foreign(top):
+                return f"imports {n.module} from outside its folder"
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str) and _URL_RE.search(n.value):
+            if not (isinstance(parent.get(n), ast.Expr) or (meta_ok and _meta_credit(n, parent))):
+                return "a URL"
+        # a bare name only: df.eval(...) is pandas, not exec
+        elif (isinstance(n, ast.Name) and n.id in _DYNAMIC) or (
+                isinstance(n, ast.Attribute) and n.attr == "import_module"):
+            return f"uses {getattr(n, 'id', None) or n.attr}"
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Name):
+            continue
+        up = parent.get(n)
+        if n.id in lib_names:
+            if not (isinstance(up, ast.Attribute) and up.attr in _LIB_MODS):
+                return f"uses {n.id} other than lib.<module>"
+            mod, n, up = up.attr, up, parent.get(up)
+        elif n.id in mods:
+            mod = mods[n.id]
+        else:
+            continue
+        if not (isinstance(up, ast.Attribute) and up.value is n and up.attr in _lib_names(mod)):
+            return f"uses lib.{mod} other than by a public name"
+    return ""
+
+
+def _log_bars_default(found, native, per_file, own, why):
+    """One warning per distinct cause: the folder names a venue's own fetcher yet is compared
+    with Binance — the files and names that made it so (a leftover scan.py on fetch_kline)."""
+    try:
+        nat = set(native)
+        blame = [f"{p}: {', '.join(sorted(n - nat))}" for p, n in per_file if n - nat]
+        if not blame and not why and not own:   # only native fetchers, of two venues
+            blame = [f"{p}: {', '.join(sorted(n))}" for p, n in per_file if n]
+        blame += [f"defines its own {x}" for x in sorted(own)] + why
+        line = "; ".join(blame)
+        if line in _bars_logged:
+            return
+        _bars_logged.add(line)
+        logging.warning(f"[venue_wiring] strategy bars taken as {_BARS_DEFAULT}, though "
+                        f"{', '.join(sorted(found & nat))} is used — {line}. Every .py in the "
+                        f"strategy folder must read only the venue's own bars, or be deleted")
+    except Exception:
+        pass
+
+
+def kline_venue(contributors):
+    """The venue whose own bars every strategy behind an order reads ('okx' / 'bingx': its
+    venue_traits native_kline), else 'binance'. Only on proof: every contributor's folder
+    read and parsed, and every fetch_* name in every .py of it (comments aside, strings
+    included) one venue's native fetcher. A function the folder itself defines (the
+    template's fetch_data, a helper) is not a fetcher — its body is read like the rest —
+    unless it reuses a lib.data fetcher's name. No contributors, anything unreadable, a mix,
+    any other fetch_* name (a Blave alpha aligns to fetch_kline bars), or a file that could read
+    bars some other way (_proves_nothing: an import from outside the folder that is not a
+    strategy-side lib module's own public name, the standard library or an installed package,
+    or one the workspace shadows; a lib module reached through getattr or a private name; a
+    URL; a network or dynamic import) → 'binance', the comparison the gate
+    always made. A wrong 'binance' refuses an entry; a wrong native verdict would buy a
+    contract never backtested. A folder naming a native fetcher that still ends on 'binance'
+    logs which file and why (_log_bars_default)."""
+    names = {str(c.get("strategy")) for c in contributors or () if isinstance(c, dict) and c.get("strategy")}
+    if not names:
+        return _BARS_DEFAULT
+    native = {venue_traits.get(venue_of(v), "native_kline"): v for v in venue_traits.TRAITS
+              if venue_traits.get(venue_of(v), "native_kline")}
+    srcs, local, why = [], set(), []
+    try:
+        from lib.portfolio import _named_fetchers
+        for name in sorted(names):
+            folder = os.path.join("strategies", name)
+            files = sorted(f for f in os.listdir(folder) if f.endswith(".py"))
+            if not files:
+                return _BARS_DEFAULT
+            siblings = {f[:-3] for f in files}
+            trees = []
+            for f in files:
+                with open(os.path.join(folder, f), encoding="utf-8") as fh:
+                    srcs.append((f"{name}/{f}", fh.read()))
+                trees.append(ast.parse(srcs[-1][1]))
+            meta_ok = not any(_reads_meta(t) for t in trees)
+            for f, tree in zip(files, trees):
+                reason = _proves_nothing(tree, siblings, folder, meta_ok)
+                if reason:
+                    why.append(f"{name}/{f}: {reason}")
+                local |= {n.name for n in ast.walk(tree)
+                          if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        found = _named_fetchers([s for _, s in srcs])
+        per_file = [(p, _named_fetchers([s]) & found) for p, s in srcs]
+    except Exception:
+        return _BARS_DEFAULT
+    own = local & set(native)   # its own fetch_okx_kline is not OKX's bars
+    venues = {native.get(n) for n in found}
+    if not why and not own and len(venues) == 1 and None not in venues:
+        return venues.pop()
+    if found & set(native):
+        _log_bars_default(found, native, per_file, own, why)
+    return _BARS_DEFAULT
+
+
+_BINANCE_MULTIPLES = ("1000", "10000", "1000000", "1M")
+
+
+def _binance_lists_none_of(sym):
+    """Truthy only when Binance's list was read and `sym` is not in it (unreadable → False):
+    the name Binance lists the coin under at a multiple (1000PEPEUSDT for PEPEUSDT), else True."""
+    try:
+        from lib import stock_perps
+    except ImportError:
+        return False
+    rows = stock_perps.binance_rows()
+    if rows is None or sym in rows:
+        return False
+    return next((p + sym for p in _BINANCE_MULTIPLES if p + sym in rows), True)
+
+
+def _class_family(t):
+    """Binance underlyingType → COIN / EQUITY (any *_EQUITY) / COMMODITY; None when unknown or
+    another class (INDEX, FX, PREMARKET): those are not compared."""
+    t = str(t or "").upper()
+    if t in ("COIN", "COMMODITY"):
+        return t
+    return "EQUITY" if t.endswith("EQUITY") else None
+
+
+def _binance_class(sym):
+    try:
+        from lib import stock_perps
+    except ImportError:
+        return None
+    return stock_perps.binance_class(sym)
+
+
+def _class_clash(sym, vid, venue_cls, binance_cls):
+    return RuntimeError(f"交易所上的 {sym}（{_label(vid)}）是{_CLASS_WORDS[venue_cls]}，"
+                        f"策略的 K 線（Binance {sym}）是{_CLASS_WORDS[binance_cls]}，不是同一種合約，已擋下")
+
+
+def instrument_gate(symbol, reduce_only=False, contributors=None):
+    """Refuse an ENTRY when the venue's contract is not the kind of instrument the strategy's
+    Binance bars were. The venue's venue_traits row decides: instrument_class names the
+    classes its rules' "category" reports (OKX coin / stock / commodity; Gate.io, Bybit,
+    Bitget a stock), each compared with Binance's and any two that differ refused; a
+    contract with no such category falls back to its "equity" flag (a coin where Binance has
+    a US stock is refused). binance_name_gate also refuses a ticker Binance does not list
+    (OKX PEPEUSDT is per coin, Binance's bars are 1000PEPEUSDT). A venue whose row
+    has no instrument_class is not compared, nor is a strategy on the venue's own bars
+    (kline_venue). Closes always pass (a position bought before this gate must still be able
+    to leave). Either side unreadable → allowed and logged: a public endpoint blinking must
+    not stop every entry."""
+    sym, market = split_key(symbol)
+    if reduce_only or market == "spot":
+        return
+    env = read_env()
+    vid = detect_venue(env)
+    klass = venue_traits.get(venue_of(vid), "instrument_class")
+    if klass not in _CLASS_SETS:
+        return  # why this venue is not compared is in its venue_traits row
+    if kline_venue(contributors) == vid:
+        return
+    try:
+        rules = importlib.import_module(f"lib.order_{venue_of(vid)}").get_contract_rules(env, sym)
+    except Exception as e:
+        logging.warning(f"[venue_wiring] {symbol}: instrument class unchecked on {vid} ({e})")
+        return
+    equity, venue_cls = rules.get("equity"), rules.get("category")
+    binance = _binance_class(sym)
+    unlisted = binance is None and venue_traits.get(venue_of(vid), "binance_name_gate") and _binance_lists_none_of(sym)
+    if unlisted:
+        # the Binance bars are under another name: a multiple (1000PEPEUSDT for PEPE) or
+        # another instrument
+        only = f"只有 {unlisted}，" if isinstance(unlisted, str) else ""
+        raise RuntimeError(f"交易所上的 {sym}（{_label(vid)}）在 Binance 沒有同名合約，{only}"
+                           f"已擋下。請 agent 改用 {_label(vid)} 的 K 線重跑回測")
+    if venue_cls in _CLASS_SETS[klass]:
+        fam = _class_family(binance)
+        if fam is None:
+            logging.warning(f"[venue_wiring] {symbol}: Binance class {binance!r} not compared — allowed")
+        elif fam != venue_cls:
+            raise _class_clash(sym, vid, venue_cls, fam)
+        return
+    if not equity:
+        if equity is None:
+            logging.warning(f"[venue_wiring] {symbol}: {vid} gave no instrument class — allowed")
+        elif binance == "EQUITY":
+            raise _class_clash(sym, vid, "COIN", "EQUITY")
+        return
+    if binance is None:
+        logging.warning(f"[venue_wiring] {symbol}: stock swap on {vid}, Binance class "
+                        f"unknown — allowed")
+        return
+    if binance == "COIN":
+        raise _class_clash(sym, vid, "EQUITY", "COIN")
+
+
+def paused_symbols(keys):
+    """Keys the auto-wired venue forbids opening right now (order_<vid>.session_open → False;
+    only BingX has one: status 25, FORBIDDEN_TO_OPEN — reduces and closes still go out).
+    Measured 2026-10-19/20: Binance, Bybit, OKX, Gate.io and BingX
+    stock perps all trade 24/7 — Binance's /fapi/v1/tradingSchedule NO_TRADING is the
+    underlying market's calendar (NVDAUSDT printed 4h bars all weekend inside it), so no venue
+    gets a weekend hold: the strategy's own candles have those bars. Unreadable → not held."""
+    env = read_env()
+    vid = detect_venue(env)
+    fn = getattr(importlib.import_module(f"lib.order_{venue_of(vid)}"), "session_open", None) if vid else None
+    out = set()
+    for k in keys if fn else ():
+        sym, market = split_key(k)
+        if market == "spot":
+            continue
+        try:
+            if not fn(env, sym):
+                out.add(k)
+        except Exception as e:
+            logging.warning(f"[venue_wiring] {k}: {vid} session unreadable ({e}) — not held")
+    return out
+
+
 def auto_get_positions():
     """Reconciler get_positions: swap positions (plain keys, USD value) +
     spot inventory for spot-scoped symbols ("SYMBOL@spot" keys) when the
@@ -224,8 +745,8 @@ def auto_get_positions():
     vid = detect_venue(env)
     if vid is None:
         _no_venue()
-    acct = importlib.import_module(f"lib.account_{vid}")
-    order = importlib.import_module(f"lib.order_{vid}")
+    acct = importlib.import_module(f"lib.account_{venue_of(vid)}")
+    order = importlib.import_module(f"lib.order_{venue_of(vid)}")
 
     # net same-symbol rows (audit M3): hedge-mode accounts can report a long
     # AND a short row for one symbol — clobbering keeps only the last and the
@@ -233,6 +754,13 @@ def auto_get_positions():
     # orders never create dual-side positions, but user-opened ones exist.
     net, contracts = {}, set()
     positions = acct.get_positions(env)
+    if hasattr(order, "sweep_orphan_stops"):
+        # a venue that keeps a leg's stops after the position is gone (StockCoin):
+        # cancel them every round, before they close the next position on that leg
+        try:
+            order.sweep_orphan_stops(env, positions)
+        except Exception as e:
+            logging.warning(f"[venue_wiring] {vid}: orphan stop sweep failed ({e})")
     rows = (positions.items() if isinstance(positions, dict)
             else ((p["symbol"], p) for p in positions))
     for sym, p in rows:
@@ -307,7 +835,7 @@ def _reduce_qty(env, vid, order, sym, direction, qty):
     (measured 2026-09-21 on paper: bought 0.01, sold 0.012 out of a 0.03
     account). A legacy row keeps that exposure until it is first flat."""
     try:
-        acct = importlib.import_module(f"lib.account_{vid}")
+        acct = importlib.import_module(f"lib.account_{venue_of(vid)}")
         positions = acct.get_positions(env)
         held = 0.0
         if isinstance(positions, list):  # list contract: size is BASE units.
@@ -330,7 +858,7 @@ def _held_base(env, vid, sym, direction):
     """Base units the ACCOUNT holds on that side of `sym`, or None when that
     cannot be known (failed read, or the dict contract, which carries USD)."""
     try:
-        acct = importlib.import_module(f"lib.account_{vid}")
+        acct = importlib.import_module(f"lib.account_{venue_of(vid)}")
         positions = acct.get_positions(env)
         if not isinstance(positions, list):
             return None
@@ -412,8 +940,14 @@ def _netted_exit(env, vid, order, sym, direction, signed_diff, row, sold=0.0, ke
                     f"position is restored")
     from lib import guard
     with guard.netted_restore(sym, other, want, source):
-        result = order.place_market_order(env, sym, other, want, client_order_id=_cid(),
-                                          reduce_only=False)
+        try:
+            cid = _cid()
+            result = _placing(vid, sym, cid, order.place_market_order, env, sym, other, want,
+                              client_order_id=cid, reduce_only=False)
+        except Exception as e:
+            if hasattr(e, "parkable"):  # lib/unconfirmed.OrderOutcomeUnknown: booked as a netted exit
+                e.netted_exit = True
+            raise
     if result is False:
         return False
     _account_short(key or sym, False)
@@ -579,7 +1113,7 @@ def auto_position_qty():
     vid = detect_venue(env)
     if vid is None:
         _no_venue()
-    positions = importlib.import_module(f"lib.account_{vid}").get_positions(env)
+    positions = importlib.import_module(f"lib.account_{venue_of(vid)}").get_positions(env)
     if not isinstance(positions, list):
         return None
     out = {}
@@ -663,7 +1197,7 @@ def auto_limit_toolkit(symbol, reduce_only=False):
     vid = detect_venue(env)
     if vid is None:
         _no_venue()
-    order = importlib.import_module(f"lib.order_{vid}")
+    order = importlib.import_module(f"lib.order_{venue_of(vid)}")
     sym, market = split_key(symbol)
 
     if market == "spot":
@@ -737,6 +1271,8 @@ def auto_limit_toolkit(symbol, reduce_only=False):
             "place": _place,
             "status": _spot_status,
             "cancel": lambda oid: order.cancel_spot_order(env, sym, oid),
+            **({"cancel_cid": lambda c: order.cancel_spot_order(env, sym, client_order_id=c)}
+               if _takes_kw(order.cancel_spot_order, "client_order_id") else {}),
         }
 
     need = ("place_limit_order", "cancel_order", "get_order", "get_bbo")
@@ -758,9 +1294,14 @@ def auto_limit_toolkit(symbol, reduce_only=False):
         else:
             direction = "long" if _buy else "short"
             qty = _entry_qty(order, env, sym, qty)
-        return order.place_limit_order(
-            env, sym, direction, qty, price, client_order_id=cid or _cid(),
-            reduce_only=reduce_only, post_only=True)
+        try:
+            return order.place_limit_order(
+                env, sym, direction, qty, price, client_order_id=cid or _cid(),
+                reduce_only=reduce_only, post_only=True)
+        except Exception as e:
+            if hasattr(e, "parkable") and getattr(e, "venue", None):
+                e.venue_symbol = sym  # the park is queried with the strategy's symbol (spec 4.1)
+            raise
 
     def _swap_bbo():
         b = order.get_bbo(env, sym)
@@ -786,6 +1327,8 @@ def auto_limit_toolkit(symbol, reduce_only=False):
         "place": _place,
         "status": lambda oid: _norm_order(order.get_order(env, sym, oid)),
         "cancel": lambda oid: order.cancel_order(env, sym, order_id=oid),
+        **({"cancel_cid": lambda c: order.cancel_order(env, sym, client_order_id=c)}
+           if _takes_kw(order.cancel_order, "client_order_id") else {}),
     }
 
 
@@ -856,22 +1399,20 @@ def _norm_order(row):
     }
 
 
-# Our resting-order fingerprint: _cid() mints "rc" + a UTC microsecond
-# timestamp. A user's own manual order will not carry it, so the sweep can
-# cancel on match without touching anything the user placed themselves.
-_RC_CID_RE = re.compile(r"rc\d{12,}")
 
 
-def sweep_orphan_orders():
+def sweep_orphan_orders(on_each=None):
     """Cancel resting limit orders a dead reconciler left behind (chase posts
     them; a crash mid-chase strands one on the venue). Called once at
     reconciler startup — best-effort, never blocks the loop. Returns the count
-    cancelled."""
+    cancelled. on_each() runs before every venue call (the reconciler's
+    progress stamp: one slow cancel at a time stays under the hang watch)."""
+    tick = on_each if callable(on_each) else (lambda: None)
     env = read_env()
     vid = detect_venue(env)
     if vid is None:
         return 0
-    order = importlib.import_module(f"lib.order_{vid}")
+    order = importlib.import_module(f"lib.order_{venue_of(vid)}")
     lanes = []
     if hasattr(order, "get_open_orders") and hasattr(order, "cancel_order"):
         lanes.append((order.get_open_orders,
@@ -881,17 +1422,20 @@ def sweep_orphan_orders():
                       lambda s, oid: order.cancel_spot_order(env, s, oid)))
     n = 0
     for fetch, cancel in lanes:
+        tick()
         try:
             rows = fetch(env) or []
         except Exception as e:
             logging.warning(f"[venue_wiring] orphan sweep read failed: {e}")
             continue
         for row in rows:
-            if not _RC_CID_RE.search(str(row.get("client_order_id") or "")):
+            # ours only (guard.OWN_CID_RE): a user's own manual order never carries it
+            if not guard.OWN_CID_RE.search(str(row.get("client_order_id") or "")):
                 continue
             sym, oid = row.get("symbol"), row.get("order_id")
             if not sym or not oid:
                 continue
+            tick()
             try:
                 cancel(sym, oid)
                 n += 1
@@ -899,6 +1443,261 @@ def sweep_orphan_orders():
             except Exception as e:
                 logging.warning(f"[venue_wiring] orphan cancel {oid} failed: {e}")
     return n
+
+
+PROTECT_LEGS_PATH = p("state/protect_legs.json")
+PROTECT_ALERT_EVERY_S = 6 * 3600
+PROTECT_LOCK_TELL_S = 600   # a chase / limit close of ours locks contracts for a moment: not told
+PROTECT_FULL_PASSES = 2     # passes in a row with every contract locked, and
+PROTECT_FULL_TELL_S = 60    # how long, before it is told (P1): passes can be seconds apart
+
+
+def _protect_words(vid, sym, side, reason, change):
+    """The machine's own Telegram line (a runtime without the events channel): the api push copy, zh."""
+    leg = f"{_label(vid)} 上 {sym} {'多單' if side == 'long' else '空單' if side == 'short' else ''}"
+    if reason == "partial":
+        return (f"{leg}部位大小變了。有一張停損停利單本來就只蓋部分部位，Blave 不改它的數量。"
+                f"要它跟著新部位，請 agent 調整。")
+    if reason == "rejected":
+        head = f"🚨 {leg}的停損停利單觸發了，但交易所拒絕執行。部位還在，"
+        if change == "replaced":
+            return head + "Blave 已照目前可平的數量補掛。原因還不確定，補掛的單可能再被拒。要確認請 agent 查。"
+        return (head + "可能已經沒有停損。"
+                + ("價格已越過觸發價，Blave 現在不會補掛。" if change == "past"
+                   else "Blave 還沒補掛，能掛時會自動補，價格越過觸發價就不掛。")
+                + f"要平倉請直接到 {_label(vid)} 平，要留著請 agent 換價位重掛。")
+    if reason == "rejected_gave_up":
+        return (f"🚨 {leg}的停損停利單多次觸發，都被交易所拒絕。Blave 不再自動補掛，部位可能沒有停損。"
+                f"要平倉請直接到 {_label(vid)} 平，要留著請 agent 查。")
+    if reason == "restored":
+        return f"{leg}的停損停利已補掛上。"
+    if reason == "locked_full":
+        return (f"🚨 {leg}整個部位都被掛著的平倉單鎖住。停損停利觸發時可能被交易所拒絕，要當成沒有停損。"
+                f"平倉單撤掉後，停損停利就恢復。要馬上處理，請 agent 看那張平倉單。")
+    if reason == "locked":
+        return (f"⚠️ {leg}有一部分被掛著的平倉單鎖住。鎖住的部分，Blave 的停損停利蓋不到。"
+                f"平倉單成交或撤掉後，Blave 會自動補齊。")
+    if change not in ("up", "down"):
+        return (f"⚠️ {leg}的停損停利單數量沒能對齊，觸發時可能被交易所拒絕。"
+                f"Blave 每輪會自動重試，下單照常。要馬上處理，請 agent 查原因。")
+    gap = ("多出來的部分沒有交易所停損。" if change == "up"
+           else "停損單數量比部位多，觸發時可能被交易所拒絕。")
+    return (f"⚠️ {leg}部位大小變了，停損停利單還是舊數量。{gap}"
+            f"Blave 每輪會自動重試，下單照常。要馬上處理，請 agent 查原因。")
+
+
+def _protect_alert(vid, sym, side, reason, change, err=None, replaced=None, past=None):
+    """protect_not_resized: reason 'failed' (retried every round), 'partial' (a stop covering part
+    of the leg, left as it is), 'locked' (contracts locked by a resting close: the stops cover the
+    rest), 'restored' (a refused stop is back after the user was told none stands) — P2;
+    'locked_full' (every contract locked: no stop can execute), 'rejected' (a stop triggered and
+    the venue refused it; replaced = a new one stands, else past = the price is past its trigger), 'rejected_gave_up' (refused too often:
+    no longer put back) — P1. change 'up' | 'down', None when the size did not change. The event, else (a runtime without
+    the events channel) the machine's own Telegram. Never raises."""
+    landed = None
+    try:
+        from lib.events import emit
+        landed = emit("protect_not_resized", venue=vid, symbol=str(sym)[:40], side=side,
+                      reason=reason, change=change, error=str(err)[:200] if err else None,
+                      replaced=replaced, past=past)
+    except Exception:
+        pass
+    if landed:
+        return
+    try:
+        from lib.notify import send_text
+        send_text(_protect_words(vid, sym, side, reason, "replaced" if replaced else "past" if past else change))
+    except Exception as e:
+        logging.warning(f"[venue_wiring] protect_not_resized notice dropped ({e})")
+
+
+def _save_protect_legs(state):
+    try:
+        from lib.winreplace import atomic_replace
+    except ImportError:  # half-updated workspace
+        atomic_replace = os.replace
+    os.makedirs(os.path.dirname(PROTECT_LEGS_PATH), exist_ok=True)
+    tmp = f"{PROTECT_LEGS_PATH}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    atomic_replace(tmp, PROTECT_LEGS_PATH)
+
+
+def _rejected_stops(vid, env, order, on_hold, tick):
+    """Stops the venue refused at their trigger: told (P1), put back when that still protects, else
+    tried again every pass until it is back or the position is gone. The user is told once that
+    none stands, once instead that Blave stops trying (rejected_gave_up), and once that it is back (restored)."""
+    find, put_back = getattr(order, "rejected_stops", None), getattr(order, "replace_rejected_stop", None)
+    if find is None or put_back is None:
+        return
+    try:
+        entries = find(env, on_each=tick)
+    except Exception as e:
+        logging.warning(f"[venue_wiring] {vid}: ended stops not checked ({e})")
+        return
+    for oid, rec in entries:
+        try:
+            sym, side, told = order.canonical_symbol(rec["symbol"]), rec["direction"], rec.get("told") or []
+            if on_hold:   # refused too often: that, not the pause, is what stops it
+                outcome, why = ("gave_up", None) if rec["tries"] >= order.REJECT_TRIES else ("pending", "paused")
+            else:
+                outcome, why = put_back(env, oid, rec, on_each=tick)
+            if outcome == "wait":
+                continue
+            if outcome == "gave_up":
+                logging.error(f"[venue_wiring] {vid} {sym} {side}: stop {oid} refused again ({rec.get('error')}), "
+                              f"no longer put back")
+                _protect_alert(vid, sym, side, "rejected_gave_up", None, rec.get("error"))
+            if outcome == "pending":
+                if "missing" not in told:
+                    logging.error(f"[venue_wiring] {vid} {sym} {side}: stop {oid} was refused at its trigger "
+                                  f"({rec.get('error')}), not put back: {why}")
+                    _protect_alert(vid, sym, side, "rejected", None, rec.get("error"), replaced=False,
+                                   past=why == "crossed")
+                    order.settle_rejected(oid, told="missing")
+                continue
+            if outcome == "replaced":
+                if "missing" in told:
+                    _protect_alert(vid, sym, side, "restored", None)
+                elif "replaced" not in told:
+                    _protect_alert(vid, sym, side, "rejected", None, rec.get("error"), replaced=True)
+            logging.info(f"[venue_wiring] {vid} {sym} {side}: refused stop {oid}: {outcome}")
+            order.settle_rejected(oid)
+        except Exception as e:
+            logging.error(f"[venue_wiring] {vid}: refused stop {oid} not settled ({e})")
+
+
+def resize_protection(on_each=None):
+    """The reconciler, after each completed round: on a venue whose stops close a fixed
+    quantity (venue_traits fixed_qty_stops), a leg whose size changed since the last pass
+    gets its whole-leg stops re-placed by its order lib for the new size
+    (resize_protective_orders). Whole-leg = at the size the stops were last aligned to
+    ('aligned': what the re-placed ones got — available, so less than the position while a LIMIT
+    close locks some — else the position when first seen). A leg with no stop is left alone; a
+    stop covering part of the leg is left as it is and told once per order id. A leg seen for the
+    first time, or one gone flat, is only recorded. The same re-placing runs with the size unchanged
+    when the order lib's stop_alignment says a stop is over what the leg can close now (the venue
+    takes it and refuses it at its trigger) or can have its count back; contracts locked for
+    PROTECT_LOCK_TELL_S are told once per lock (all of them, PROTECT_FULL_PASSES in a row and PROTECT_FULL_TELL_S: P1). A stop refused at its trigger
+    (_rejected_stops) is told at once (P1), held or not, and put back when that still protects. Nothing is placed while
+    orders are held (HALT, the restart stop, an account hold): the old size stays recorded, so the
+    change is taken up after 啟動下單. A failure keeps the old size too (retried next pass), told at most once per leg per
+    PROTECT_ALERT_EVERY_S. Then the replaced-stop record is pruned (only here). Returns the legs
+    re-placed; a position read that fails raises."""
+    tick = on_each if callable(on_each) else (lambda: None)
+    env = read_env()
+    vid = detect_venue(env)
+    if vid is None or not venue_traits.has(venue_of(vid), "fixed_qty_stops"):
+        return []
+    order = importlib.import_module(f"lib.order_{venue_of(vid)}")
+    resize = getattr(order, "resize_protective_orders", None)
+    if resize is None:
+        logging.warning(f"[venue_wiring] {vid} declares fixed_qty_stops but lib.order_{vid} "
+                        f"has no resize_protective_orders — stops not re-sized")
+        return []
+    on_hold = bool(guard.halted() or guard.restart_stopped() or guard.account_held(vid))
+    _rejected_stops(vid, env, order, on_hold, tick)
+    if on_hold:
+        return []
+    tick()
+    acct = importlib.import_module(f"lib.account_{venue_of(vid)}")
+    now = {f"{p['symbol']}|{p['side']}": float(p.get("size") or 0)
+           for p in acct.get_positions(env) if float(p.get("size") or 0) > 0}
+    try:
+        state = load_json(PROTECT_LEGS_PATH)
+    except FileNotFoundError:
+        state = {}
+    except (OSError, ValueError) as e:
+        logging.warning(f"[venue_wiring] {PROTECT_LEGS_PATH} unreadable ({e}) — sizes recorded afresh")
+        state = {}
+    if not isinstance(state, dict) or state.get("venue") != vid:
+        state = {}
+    prev, alerted = state.get("legs") or {}, state.get("alerted") or {}
+    was_aligned, told = state.get("aligned") or {}, state.get("partial_told") or {}
+    since = state.get("locked_since") or {}
+    legs, done = dict(now), []
+    fit = {}
+    if getattr(order, "stop_alignment", None):
+        tick()
+        try:
+            fit = {f"{s}|{d}": v for (s, d), v in order.stop_alignment(env).items()}
+        except Exception as e:
+            logging.warning(f"[venue_wiring] {vid}: stops not checked against available ({e})")
+            fit = None
+    # since = when part of what a leg's stops cover got locked, full = passes in a row with all of it
+    # locked, and since when. A leg one read did not list (an empty answer) keeps both, and what it was told
+    full, gone = state.get("full_locked") or {}, state.get("gone") or {}
+    gone = {k: int(gone.get(k) or 0) + 1 for k in {*since, *full, *gone, *(a.rsplit("|", 1)[0] for a in alerted)} - set(now)}
+    kept = {k for k, n in gone.items() if n < 2}
+    short = {k: v["short"] and v["available"] >= 1 for k, v in (fit or {}).items()}
+    since = {k: float(since.get(k) or time.time()) for k in {*since, *short}
+             if (k in now or k in kept) and short.get(k, k in since)}
+    for k, v in (fit or {}).items():   # [passes, since when]
+        n, t0 = full.get(k) or (0, time.time())
+        full[k] = [n + 1, t0] if v["available"] < 1 else None
+    full = {k: v for k, v in full.items() if v and (k in now or k in kept)}
+    aligned = {k: was_aligned.get(k, prev[k] if k in prev else v) for k, v in now.items()}
+
+    def tell(key, sym, side, reason, change, err=None):
+        stamp = f"{key}|{reason}"
+        if time.time() - float(alerted.get(stamp) or 0) >= PROTECT_ALERT_EVERY_S:
+            alerted[stamp] = time.time()
+            _protect_alert(vid, sym, side, reason, change, err)
+
+    for key, size in sorted(now.items()):
+        was = prev.get(key)
+        changed = bool(was) and not math.isclose(was, size, rel_tol=1e-9, abs_tol=1e-12)
+        leg = (fit or {}).get(key) or {}
+        sym, side = key.rsplit("|", 1)
+        for reason, on, due in (("locked", key in since, time.time() - since.get(key, time.time()) >= PROTECT_LOCK_TELL_S),
+                                ("locked_full", key in full, key in full and full[key][0] >= PROTECT_FULL_PASSES
+                                 and time.time() - full[key][1] >= PROTECT_FULL_TELL_S)):
+            if not on:
+                alerted.pop(f"{key}|{reason}", None)
+            elif due and f"{key}|{reason}" not in alerted:
+                alerted[f"{key}|{reason}"] = time.time()
+                _protect_alert(vid, sym, side, reason, None)
+        if leg.get("held") and leg["available"] < 1:
+            if changed:
+                legs[key] = was   # no stop can execute: taken up when the lock goes
+            continue
+        if not changed and not leg.get("off"):
+            continue
+        change = None if not changed else "up" if size > was else "down"
+        tick()
+        try:
+            res = resize(env, sym, side, was_qty=aligned[key], on_each=tick)
+        except Exception as e:
+            legs[key] = was if was else size
+            logging.error(f"[venue_wiring] {vid} {key}: stops not re-sized for {size} ({e})")
+            tell(key, sym, side, "failed", change, e)
+            continue
+        alerted.pop(f"{key}|failed", None)
+        aligned[key] = res["aligned"] if res and res.get("aligned") else size
+        if res and res.get("replaced"):
+            done.append(key)
+            logging.info(f"[venue_wiring] {vid} {key}: stops re-placed for {size} ({res})")
+        partial = [str(x) for x in (res or {}).get("partial") or []]
+        moved = {a: b for a, b in (res or {}).get("replaced") or []}   # re-placed: told before stays told
+        told[key] = [moved.get(x, x) for x in told.get(key) or []]
+        if partial and changed:
+            logging.info(f"[venue_wiring] {vid} {key}: stop(s) {partial} cover part of the leg — left")
+            if set(partial) - set(told.get(key) or []):
+                _protect_alert(vid, sym, side, "partial", change)
+            told[key] = sorted({*partial, *(x for x in told[key] if x in moved.values())})
+    prune = getattr(order, "prune_successors", None)
+    if prune is not None:
+        tick()
+        try:
+            prune(env)
+        except Exception as e:
+            logging.warning(f"[venue_wiring] {vid}: replaced-stop record not pruned ({e})")
+    _save_protect_legs({"venue": vid, "legs": legs, "aligned": {k: v for k, v in aligned.items() if k in legs},
+                        "locked_since": since, "full_locked": full, "gone": {k: gone[k] for k in kept},
+                        "partial_told": {k: v for k, v in told.items() if k in legs and v},
+                        "alerted": {k: v for k, v in alerted.items()
+                                    if k.rsplit("|", 1)[0] in legs or k.rsplit("|", 1)[0] in kept}})
+    return done
 
 
 def _paper_contract_row(env, sym):
@@ -965,9 +1764,15 @@ def _paper_contract_order(env, symbol, signed_diff, asset_spec, reduce_only):
             raise RuntimeError(f"{symbol}: asset_spec has no usable margin (initial margin "
                                f"per lot) — a paper contract entry cannot be leverage-checked; "
                                f"fix portfolio_config asset_specs")
+    kw = {}
+    try:
+        if "currency" in inspect.signature(order_paper.place_contract_market_order).parameters:
+            kw["currency"] = (asset_spec or {}).get("currency")
+    except (TypeError, ValueError):
+        pass  # half-updated workspace (an order_paper without FX): no currency, as before
     result = order_paper.place_contract_market_order(
         env, sym, direction, lots, cv, client_order_id=_cid(), reduce_only=reduce_only,
-        margin=margin if not reduce_only else None)
+        margin=margin if not reduce_only else None, **kw)
     if result is False:
         return False
     placed = dict(result)
@@ -975,8 +1780,54 @@ def _paper_contract_order(env, symbol, signed_diff, asset_spec, reduce_only):
     return placed
 
 
+def query_parked_order(entry):
+    """A parked order's outcome (lib/unconfirmed): (executed_qty, avg_price) once known,
+    None while unknown — including any query failure. Read-only. The venue lib's
+    resolve_unknown_order when it has one (Binance: by order id or client id, with a
+    userTrades cross-check), else get_order + its TERMINAL_STATUSES."""
+    from lib.unconfirmed import outcome
+    venue, sym, oid = entry.get("venue"), entry.get("venue_symbol"), entry.get("order_id")
+    try:
+        order = importlib.import_module(f"lib.order_{venue_of(venue)}")
+        if hasattr(order, "resolve_unknown_order"):
+            return order.resolve_unknown_order(read_env(), sym, order_id=oid,
+                                               client_order_id=entry.get("client_order_id"),
+                                               parked_at=entry.get("parked_at"))
+        terminal = getattr(order, "TERMINAL_STATUSES", None)
+        if not terminal or not hasattr(order, "get_order") or not oid:
+            return None
+        return outcome(order.get_order(read_env(), sym, oid), terminal)
+    except Exception as e:
+        logging.info(f"[venue_wiring] parked {venue} order {oid or entry.get('client_order_id')} "
+                     f"not answered yet ({type(e).__name__}: {str(e)[:120]})")
+        return None
+
+
+def cancel_parked_order(entry):
+    """Cancel a parked limit order that may still rest (lib/unconfirmed limit=True), by its
+    order id or our client id. True = the venue took the cancel (or said it is gone): its end
+    is then read by query_parked_order. False on any failure — retried next round."""
+    venue, sym = entry.get("venue"), entry.get("venue_symbol")
+    oid, cid = entry.get("order_id"), entry.get("client_order_id")
+    if str(entry.get("key") or "").endswith("@spot"):
+        return False  # no spot limit is parked with a venue yet; its cancel is cancel_spot_order
+    try:
+        order = importlib.import_module(f"lib.order_{venue_of(venue)}")
+        if oid:
+            order.cancel_order(read_env(), sym, order_id=oid)
+        elif cid and _takes_kw(order.cancel_order, "client_order_id"):
+            order.cancel_order(read_env(), sym, client_order_id=cid)
+        else:
+            return False
+        return True
+    except Exception as e:
+        logging.info(f"[venue_wiring] parked {venue} limit {oid or cid} not cancelled yet "
+                     f"({type(e).__name__}: {str(e)[:120]})")
+        return False
+
+
 def auto_place_order(symbol, signed_diff, asset_spec=None, reduce_only=False,
-                     exchange=None, sold=0.0):
+                     exchange=None, sold=0.0, contributors=None):
     """Reconciler place_order: routes on the key's market. Spot buys are sized
     in QUOTE currency directly; spot sells in base qty capped at the wallet's
     inventory; swap converts USD at the live mark (get_mark_price contract).
@@ -996,7 +1847,9 @@ def auto_place_order(symbol, signed_diff, asset_spec=None, reduce_only=False,
     'unit_cost' (so a slicing caller counts progress in the book's USD, the
     unit signed_diff is in) and, when what is left of a full close can never
     be sold, 'writeoff': reason — with 'executed_qty': 0.0 and no order sent
-    when there was nothing to send at all. Off, nothing here changes."""
+    when there was nothing to send at all. Off, nothing here changes.
+
+    contributors: the target row's strategies, read only by instrument_gate (whose bars)."""
     env = read_env()
     vid = detect_venue(env)
     if vid is None:
@@ -1037,7 +1890,7 @@ def auto_place_order(symbol, signed_diff, asset_spec=None, reduce_only=False,
         logging.warning(f"[venue_wiring] {symbol}: routing label {exchange!r} is "
                         f"not a bound official venue — using {vid} (label goes "
                         f"stale after a rebind; the next amounts save fixes it)")
-    order = importlib.import_module(f"lib.order_{vid}")
+    order = importlib.import_module(f"lib.order_{venue_of(vid)}")
     sym, market = split_key(symbol)
     cid = _cid()
 
@@ -1047,8 +1900,8 @@ def auto_place_order(symbol, signed_diff, asset_spec=None, reduce_only=False,
                                f"spot strategy cannot trade on it")
         base = _spot_base(sym)  # unknown quote raises — never trade blind (H1)
         if signed_diff > 0:
-            result = order.place_spot_market_order(
-                env, sym, "buy", quote_qty=abs(signed_diff), client_order_id=cid)
+            result = _placing(vid, sym, cid, order.place_spot_market_order,
+                              env, sym, "buy", quote_qty=abs(signed_diff), client_order_id=cid)
             if result is not False:
                 placed = _book_spot_fill(vid, symbol, sym, "buy", result)
                 placed["exchange"] = vid
@@ -1071,9 +1924,9 @@ def auto_place_order(symbol, signed_diff, asset_spec=None, reduce_only=False,
                 # (_account_short). Spot has no reduce-only order to let the
                 # venue decide, so the first read sells what is there and waits.
                 confirmed = owned > 0 and _account_short(symbol, held < owned * (1 - 1e-9))
-                result = (order.place_spot_market_order(
-                    env, sym, "sell", base_qty=qty, client_order_id=cid)
-                    if qty > 0 else False)
+                result = (_placing(vid, sym, cid, order.place_spot_market_order,
+                                   env, sym, "sell", base_qty=qty, client_order_id=cid)
+                          if qty > 0 else False)
                 if result is False:
                     if not (row["full"] and owned > 0) or (held <= 0 and not confirmed):
                         return False
@@ -1088,8 +1941,8 @@ def auto_place_order(symbol, signed_diff, asset_spec=None, reduce_only=False,
                 if why:
                     placed["writeoff"] = why
                 return placed
-            result = order.place_spot_market_order(
-                env, sym, "sell", base_qty=qty, client_order_id=cid)
+            result = _placing(vid, sym, cid, order.place_spot_market_order,
+                              env, sym, "sell", base_qty=qty, client_order_id=cid)
     else:
         row = _book_row(symbol, signed_diff) if reduce_only else None
         # a close sized from the book needs no price (it sells the book's own
@@ -1124,6 +1977,7 @@ def auto_place_order(symbol, signed_diff, asset_spec=None, reduce_only=False,
             direction = "long" if signed_diff < 0 else "short"
             qty = _reduce_qty(env, vid, order, sym, direction, qty)
         else:
+            instrument_gate(symbol, contributors=contributors)   # the strategies' bars decide (kline_venue)
             direction = "long" if signed_diff > 0 else "short"
             qty = _entry_qty(order, env, sym, qty)
             # how much of this entry will net into an opposite position already
@@ -1131,10 +1985,15 @@ def auto_place_order(symbol, signed_diff, asset_spec=None, reduce_only=False,
             # thing a later netted exit may undo (_netted_exit)
             netted_room = _netted_room(env, vid, order, sym, direction) if _own_only() else 0.0
         try:
-            result = order.place_market_order(env, sym, direction, qty,
-                                              client_order_id=cid,
-                                              reduce_only=reduce_only)
-        except ValueError as e:
+            result = _placing(vid, sym, cid, order.place_market_order, env, sym, direction,
+                              qty, client_order_id=cid, reduce_only=reduce_only)
+        except Exception as e:
+            if hasattr(e, "parkable") and not reduce_only:
+                # lib/unconfirmed.OrderOutcomeUnknown: what of it nets into the user's opposite
+                # position, for the book once it resolves (same as netted_qty on a fill)
+                e.netted_room = netted_room if _own_only() else 0.0
+            if not isinstance(e, ValueError):
+                raise
             # the older bingx lib RAISES below-min (predates the False-skip
             # contract). WHITELIST the min-size wording (audit M2): the same
             # type also carries real faults (missing keys, underivable

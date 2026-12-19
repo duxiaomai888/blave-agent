@@ -21,10 +21,11 @@ function xpIsCrypto(d) {
   return /USD[TC]$/.test(sym) || !!(d && d.cryptoKline === true);
 }
 /* 組合策略(Type C):一份腳本只跑一個標的,三個平台都轉不了(references 三份都寫 Type A only)。
-   認法:回測的 stats 帶隨機投組基準 benchmark_n(只有 Type C 那一支寫),或檔頭 `# Type: C`。判不出來就當不是(照常給選,agent 讀過碼再拒) */
+   認法:回測的 stats 帶隨機投組基準 benchmark_n,或買進持有基準的 benchmark_bh 鍵(值可能是 null;只有 Type C 寫這兩個),或檔頭 `# Type: C`。判不出來就當不是(照常給選,agent 讀過碼再拒) */
 function xpIsPortfolio(d) {
   if (!d) return false;
   if (d.stats && typeof d.stats.benchmark_n === "number") return true;
+  if (d.stats && typeof d.stats === "object" && "benchmark_bh" in d.stats) return true;
   return typeof d.code === "string" && /^#\s*Type:\s*C\b/m.test(d.code.slice(0, 2000));
 }
 /* Type B(警示、選股、網格…):沒有 compute_signals 那一層的進出場訊號,三個平台都沒有東西可轉(e2e 0.1.8 #68)。
@@ -32,14 +33,16 @@ function xpIsPortfolio(d) {
 function xpIsTypeB(d) { return !!d && typeof d.code === "string" && /^#\s*Type:\s*B\b/m.test(d.code.slice(0, 2000)); }
 // 不能選的原因;null = 可以選。外殼只擋這三種,其餘轉不轉得了由 agent 讀過程式碼再講
 function xpOff(target, d) { return xpIsPortfolio(d) ? "portfolio" : xpIsTypeB(d) ? "nosignal" : target === "xq" && xpIsCrypto(d) ? "crypto" : null; }
-// 三個平台都不能選、而且是同一個原因:原因只在選單頂端講一次(設計稽核 0.1.8 第三批);否則 null,各列自己講
+// 三個平台都不能選、而且是同一個原因:回那個原因(觸發器停用、按了在 #xp-note 講,xpOffNow);否則 null,各列自己講
 function xpOffAll(d) { const r = XP_ORDER.map((k) => xpOff(k, d)); return r[0] && r.every((x) => x === r[0]) ? r[0] : null; }
 function xpAvail(target, d) { return xpOff(target, d) === null; }
 // 送給 agent 的那句。壞 id / 壞 target / 範本不是恰好一個 {id} → null
-function xpMsg(target, id, tpl) {
+/* 送出的句子帶名稱與資料夾代號(同 web workspace_xp_msg_*,agent 靠代號找資料夾);對話裡由 FIXED_PROMPTS 換成不帶代號的一行
+   (xp.msgLabel.*,QA 0159 R5-3)。id 要合規才送;名稱沒有就用代號 */
+function xpMsg(target, id, tpl, label) {
   if (!XP_PLATFORM[target] || typeof id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) return null;
-  const s = tpl && typeof tpl[target] === "string" ? tpl[target] : null;
-  return s && s.split("{id}").length === 2 ? s.split("{id}").join(id) : null;
+  const s = tpl && typeof tpl[target] === "string" ? tpl[target] : null, dn = typeof label === "string" && label.trim() ? label.trim() : id;
+  return s && s.split("{name}").length === 2 && s.split("{display_name}").length === 2 ? s.split("{display_name}").join(dn).split("{name}").join(id) : null;
 }
 // runtime 的 export chunk 是不是我們畫得出來的形狀(內容是 workspace 來的,只當文字用)
 function xpChunkOk(c) {
@@ -88,8 +91,12 @@ const xpLang = (k) => (k === "xq" ? t("xp.lang.xq") : k === "mc" ? t("xp.lang.mc
 const xpTitle = (k) => (k === "xq" ? t("xp.cf.title.xq") : k === "mc" ? t("xp.cf.title.mc") : t("xp.cf.title.pine"));
 const xpTpl = () => ({ xq: t("xp.msg.xq"), mc: t("xp.msg.mc"), pine: t("xp.msg.pine") });
 const xpLocal = () => typeof ENV === "undefined" || ENV.cur !== "cloud";
-const xpDisabled = () => running === true || !!XP.tm;
+const xpDisabled = () => !!XP.tm;   // 回合中不再擋:轉出是從別處送一句話,眼前這條在跑就另開分頁送(csSendAway)
+// 三個平台都轉不了(組合、Type B):選單打開會一個能選的都沒有,觸發器直接停用、按了講原因(設計稽核 S6,同時光機)
+const xpOffNow = () => (typeof RP !== "undefined" && RP ? xpOffAll(RP.data) : null);
 const XP_OFF_KEY = { portfolio: "xp.off.portfolio", nosignal: "xp.off.nosignal", crypto: "xp.off.crypto" };
+// 選單列的 desc 沒有句號(Unavailable info);同一句放進 #xp-note 就是一句話,要跟 xp.why.* 一樣收句號(設計稽核 v030 S7)
+const xpEnd = (s) => s + (LANG === "zh" ? "。" : ".");
 
 /* ── 觸發器 + 選單(分頁列右端;同 web .tab-act)── */
 function xpDom() {
@@ -97,7 +104,7 @@ function xpDom() {
   const dd = xpMk("span", "xp-dd"); dd.id = "xp-dd"; dd.hidden = true;
   const b = xpMk("button", "xp-chip"); b.type = "button"; b.id = "xp-btn";
   b.setAttribute("aria-haspopup", "menu"); b.setAttribute("aria-expanded", "false"); b.setAttribute("aria-controls", "xp-menu");
-  const cv = xpMk("span", "xp-cv"); cv.setAttribute("aria-hidden", "true");
+  const cv = xpMk("span", "mp-chev"); cv.setAttribute("aria-hidden", "true");
   b.append(xpMk("span", "xp-chip-l"), cv);
   const m = xpMk("div", "xp-menu"); m.id = "xp-menu"; m.setAttribute("role", "menu"); m.hidden = true;
   dd.append(b, m); $("rp-tabs").appendChild(dd);
@@ -122,24 +129,25 @@ function xpPaint() {
 function xpSync() {
   if (typeof tvRepaintAll === "function") tvRepaintAll();   // Pine 動作槽(送進 TradingView)跟著同一組條件重畫
   const b = $("xp-btn"); if (!b) return;
-  if (xpDisabled()) { b.setAttribute("aria-disabled", "true"); if (!$("xp-menu").hidden) xpClose(false); }
+  if (xpDisabled() || xpOffNow()) { b.setAttribute("aria-disabled", "true"); if (!$("xp-menu").hidden) xpClose(false); }
   else { b.removeAttribute("aria-disabled"); xpNote(null); }
-  const again = $("xp-again"); if (again) { if (running === true) again.setAttribute("aria-disabled", "true"); else again.removeAttribute("aria-disabled"); }
 }
 /* 策略版本(另案)的時光機進出時呼叫:label = 正在看的那一版(如 "v5"),null = 回到目前版。
    時光機裡觸發器 aria-disabled、程式碼分頁只剩 Python(轉出檔只屬於目前版本) */
-function xpSetTimeMachine(label) { XP.tm = label || null; if (XP.tm) XP.sel = "py"; xpSync(); xpCodePaint(); }
-function xpNote(text) { const n = $("xp-note"); if (!n) return; n.textContent = text || ""; n.hidden = !text; }
+// 進出時光機都收掉原因句:離開時若這支仍三平台都轉不了,鈕照樣停用,舊的時光機那句不能留著
+function xpSetTimeMachine(label) { XP.tm = label || null; if (XP.tm) XP.sel = "py"; xpNote(null); xpSync(); xpCodePaint(); }
+// data-busy 只屬於回合中那句(busyFixLink 掛〔停止〕時才記):換成別的原因(時光機)先拿掉,回合結束 busySync 才不會連它一起收
+function xpNote(text) { const n = $("xp-note"); if (!n) return; delete n.dataset.busy; n.textContent = text || ""; n.hidden = !text; }
 function xpOpen() {
   const b = $("xp-btn"), m = $("xp-menu");
-  if (xpDisabled()) { xpNote(running === true ? t("turn.busy") : t("xp.why.tm", { v: XP.tm })); return; }
-  const d = RP.data, all = xpOffAll(d); m.textContent = "";
-  if (all) m.appendChild(xpMk("p", "xp-why", t(XP_OFF_KEY[all])));
+  if (xpDisabled()) { xpNote(t("xp.why.tm")); return; }
+  const off0 = xpOffNow(); if (off0) { xpNote(xpEnd(t(XP_OFF_KEY[off0]))); return; }
+  const d = RP.data; m.textContent = "";
   for (const k of XP_ORDER) {
     const lang = xpMk("span", "lang", "· " + xpLang(k));
     const off = xpOff(k, d);
     if (off) {   // Unavailable info 列:不是鈕、不進 Tab 序——沒有補救動作
-      const r = xpMk("div", "xp-off"); r.append(XP_PLATFORM[k] + " ", lang); if (!all) r.appendChild(xpMk("span", "d", t(XP_OFF_KEY[off]))); m.appendChild(r); continue;
+      const r = xpMk("div", "xp-off"); r.append(XP_PLATFORM[k] + " ", lang, xpMk("span", "d", t(XP_OFF_KEY[off]))); m.appendChild(r); continue;
     }
     const it = xpMk("button", "xp-it"); it.type = "button"; it.setAttribute("role", "menuitem"); it.tabIndex = -1; it.dataset.xp = k;
     it.append(XP_PLATFORM[k] + " ", lang);
@@ -166,46 +174,44 @@ function xpMenuKey(e) {
 function xpAsk(target, opener) {
   const id = RP.name;
   if (!XP_PLATFORM[target] || xpDisabled() || !xpLocal() || !id || !HO_ID_RE.test(id)) return;
+  const onceKey = "xp:" + target + ":" + id, onceTell = (a) => { xpNote(t("xp.sending")); $("xp-note").dataset.sid = a.sid; busyFixLink($("xp-note"), "view"); };   // 同一支同平台還在轉:不開第二條,講一句＋〔查看〕
+  const once = csOnceLive(onceKey); if (once) { onceTell(once); return; }
   const platform = XP_PLATFORM[target], title = xpTitle(target);
   confirmBox({ title, lines: [t("xp.cf.body", { platform })], ok: t("xp.cf.ok"), opener,
     onOk: () => {
-      const msg = xpMsg(target, id, xpTpl()); if (!msg) return;
+      const msg = xpMsg(target, id, xpTpl(), typeof fixedName === "function" ? fixedName(id) : id); if (!msg) return;
+      const again = csOnceLive(onceKey); if (again) { onceTell(again); return; }   // 框開著的期間另一條已經送了
       if (paneSt.chat.off) paneToggle("chat", false);                     // 聊天欄收著就先展開:轉的過程在那裡
-      submitMessage(msg).then((ok) => { if (ok) trackFeature(XP_FEATURE[target]); });   // 跑起來才算用過(同 rpRobAsk)
+      const sending = csSendAway(msg, { src: "button" }); csOnceMark(onceKey);
+      sending.then((ok) => { if (ok) trackFeature(XP_FEATURE[target]); });   // 跑起來才算用過(同 rpRobAsk)
     } });
   $("del-title").title = title;
 }
 
 /* ── 對話裡的轉出卡(同 web buildExportNode:檔名 + 平台·語言·大小 + 一顆下載,下面一行誠實句)──
-   runtime 在 done 之前送 export chunk;回覆泡泡在 done 才定稿、回合結束還會重畫一次,所以先收著,回合結束才掛上去 */
+   runtime 在 done 之前送 export chunk;回覆泡泡在 done 才定稿、回合結束還會重畫一次,所以先收著,回合結束才掛進回覆上方的卡槽 */
 function xpChunk(c) {
   if (c && c.session_id && c.session_id !== sessionId) return;
   if (xpChunkOk(c)) XP.pending.push({ id: typeof c.id === "string" ? c.id : null, session: sessionId, target: c.target, strategy: c.strategy,
     filename: c.filename, size: new Blob([c.content]).size });   // 內容不留在畫面:下載由主行程讀那一輪的快照
 }
 /* 重開 app / 切回舊對話(app.js csOpen):主行程存的那幾張卡照時間插回去——index 的 ts 是回合結束時間,排在那一輪回覆之後,
-   所以掛到目前最後一則 agent 回覆下面(同即時那一輪的位置) */
+   所以掛進那一輪回覆的卡槽(同即時那一輪的位置) */
 async function xpHistoryItems(sid) {
   let rows = []; try { rows = await window.blave.loadSessionExports(sid); } catch (_) { return []; }
   return (rows || []).filter((r) => r && XP_PLATFORM[r.target]).map((r) => ({ ts: Number(r.ts) || 0, xp: { ...r, session: sid } }));
 }
-function xpRestore(rec) { xpPut(xpHost(null), xpCard(rec, true)); }
-// 卡掛在哪:這一輪的回覆泡泡;沒有(回覆後面接了圖、或這一輪沒有字)就往回找到上一句用戶的話為止的最後一則回覆(results.js resHostNow,兩種卡同一則),再沒有才另起一則
-function xpHost(bubble) {
-  if (bubble && bubble.isConnected) return bubble;
-  return resHostNow() || addMsg("ai", "");
-}
-// 同一則回覆裡結果卡永遠最後:兩份存檔的 ts 各自記,重開時誰先畫不保證
-function xpPut(host, card) { const g = host.querySelector(":scope > .res-group"); if (g) g.before(card); else host.appendChild(card); }
-function xpTurnEnd(bubble) {
+function xpRestore(rec) { resSlotPut(xpHost(), xpCard(rec, true)); }
+// 卡掛在哪:這一輪思考過程下的那則回覆(results.js resHostNow,兩種卡同一則同一個槽);這一輪沒有字才另起一則
+function xpHost() { return resHostNow() || addMsg("ai", ""); }
+function xpTurnEnd() {
   const list = XP.pending; XP.pending = [];
   // 正開著的那支每一輪結束都重掃轉出檔(只換 exports,不動其他分頁):檔案是 agent 寫進資料夾的,
   // 這一輪有沒有送卡跟檔案在不在是兩件事——只在有卡時重掃,漏卡那一輪程式碼分頁要切走再切回來才看得到
   if (RP.name) xpReload(RP.name);
   if (!list.length) return;
-  const host = xpHost(bubble);
-  list.forEach((c) => xpPut(host, xpCard(c)));
-  scrollChat();
+  const host = xpHost();
+  list.forEach((c) => resSlotPut(host, xpCard(c)));
 }
 async function xpReload(name) {
   let d = null; try { d = await window.blave.loadStrategy(name); } catch (_) { return; }
@@ -298,7 +304,7 @@ function xpView(host, ex, d) {
   cp.addEventListener("click", () => xpCopy(cp, ex.content));
   if (ex.stale) {
     const again = xpMk("button", "btn-fill", t("xp.again")); again.type = "button"; again.id = "xp-again";
-    again.addEventListener("click", () => { if (running === true) { xpNote(t("turn.busy")); return; } xpAsk(k, again); });
+    again.addEventListener("click", () => xpAsk(k, again));
     grp.append(again, cp);
   } else {
     const dl = xpMk("button", "btn-out", t("xp.dl")); dl.type = "button";

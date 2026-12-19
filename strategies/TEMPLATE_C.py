@@ -15,21 +15,36 @@ DESCRIPTION   = "[one plain sentence]"
 VERSION_NOTE  = ""                # one line on what changed since the last backtest;
                                   # every backtest freezes a version and reads this. Leave it
                                   # "" rather than stale — an unchanged note is stored as empty
+# The rules in plain words, shown under the name on the strategy page (strategy-code.md ›
+# Naming & description). One rule per line, prefixed entry: / exit: / stop: (English,
+# lowercase); the rule itself in the user's language, with the real numbers. Fill it in.
+LOGIC = """
+"""
 MARKET        = "spot"          # "spot" | "swap" — ask the user at creation; fixed once deployed
 INTERVAL      = "1d"            # '1d' for equities, '1h'/'4h' for crypto; the platform's signal-refresh schedule follows this
 START         = "2015-01-01"
 END           = None
-FEE           = 0.003           # PER SIDE (one-way) — VERIFIED, never 0; TW stocks ≈ 0.29% per side at list commission (strategy-code.md › Key Rules)
+FEE           = 0.005           # PER SIDE (one-way) — never 0; Blave default for this market incl. slippage (TW stocks 0.5%, TW ETFs 0.3%), adjust to the user's broker (references/trading-costs.md)
 
 PARAM1         = ...             # primary signal parameter (e.g. lookback window)
 PARAM2         = ...             # secondary parameter (e.g. top-N, threshold)
 REBALANCE_FREQ = 'W'             # 'D' = every bar, 'W' = weekly, 'M' = monthly
 WARMUP         = PARAM1          # bars to trim from backtest start (= longest rolling window)
 
+# Taiwan stocks: draw the pool by industry once, then paste the printed ids here
+# (never call it at import — the universe stays a fixed list):
+#   from lib.data import fetch_twstock_list
+#   from lib.strategy import twstock_universe_by_sector
+#   print(twstock_universe_by_sector(fetch_twstock_list(hdrs), total=200))  # industries=['24', '25'] narrows
 UNIVERSE = [
     # list all stock/asset IDs here — must be fixed at backtest start, NO lookahead bias
     # '2330', '2317', ...
 ]
+
+# hdrs outside run() (a probe script; the runner builds it for fetch_data):
+#   from dotenv import load_dotenv; load_dotenv()
+#   import os
+#   hdrs = {'api-key': os.environ['blave_api_key'], 'secret-key': os.environ['blave_secret_key']}
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -83,19 +98,30 @@ def _rebalance_mask(idx, freq='W'):
 
 # ── fetch_data ────────────────────────────────────────────────────────────────
 # Returns a TUPLE — runner passes this directly to compute_signals as `data`.
+# One batch call for the whole universe, never one fetch per id. Do not catch BatchIncomplete
+# or go on with its .partial: a backtest fails, and a live tick alerts fetch_error and retries
+# — never weights on a partial universe. An id no source has is simply absent: .get skips it.
 def fetch_data(hdrs):
     import pandas as pd
-    # from lib.data import fetch_twstock_price_adj, fetch_twstock_institutional
+    # Taiwan stocks: one date × stock table per field, no per-stock frames (the whole market fits a
+    # 4 GB machine) — replace the loop below with
+    #   from lib.data import fetch_twstock_wide
+    #   w = fetch_twstock_wide(UNIVERSE, START, END, hdrs)                       # {'Open': df, 'Close': df}
+    #   close_df = w['Close'].dropna(how='all')
+    #   open_df  = w['Open'].reindex(close_df.index)
+    # (fetch_twstock_price_adj_batch gives the same prices as {sid: frame}; fine for a small pool)
+    # Crypto (UNIVERSE as 'BTCUSDT' — the dict's keys are the normalized symbols):
+    #   from lib.data import fetch_kline_batch
+    #   price_all = fetch_kline_batch(UNIVERSE, INTERVAL, START, END, hdrs)     # {symbol: OHLCV}
+    price_all = {}
 
     closes, opens = {}, {}
     for sid in UNIVERSE:
-        try:
-            # price = fetch_twstock_price_adj(sid, START, END, hdrs)
-            # closes[sid] = price['Close']
-            # opens[sid]  = price['Open']
-            pass
-        except Exception as e:
-            print(f"  skip {sid}: {e}")
+        price = price_all.get(sid)
+        if price is None or price.empty:
+            continue
+        closes[sid] = price['Close']
+        opens[sid]  = price['Open']
 
     close_df = pd.DataFrame(closes).sort_index().dropna(how='all')
     if close_df.empty:

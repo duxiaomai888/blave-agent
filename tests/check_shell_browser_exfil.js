@@ -7,6 +7,7 @@
 //   3. 畫面:確認卡的標題 / 說明 / 「仍要開啟」;列訊息槽「要你確認」
 // 跑法:node tests/check_shell_browser_exfil.js(找不到 Electron 只跑 1、3)
 const path = require("path"), fs = require("fs"), os = require("os");
+const BT = require("./_browser_turn");
 const SHELL = path.join(__dirname, "..", "shell");
 const GATE = require("./_electron_gate");
 const policy = require(path.join(SHELL, "browser", "policy.js"));
@@ -30,7 +31,7 @@ if (!process.versions.electron) {
     /x\.need\.kind === "confirm" \? "br\.need\.confirm"/.test(brSrc) && /confirm: "br\.ask\.confirm\.h"/.test(brSrc) && /confirm: t\("br\.ask\.p\.confirm"\)/.test(brSrc)
     && /if \(k === "confirm"\) me\.addEventListener\("click", \(\) => window\.blave\.browserUserDone\(x\.id, "open"\)\);/.test(brSrc)
     && /"br\.need\.confirm": "要確認網址"/.test(strings) && /"br\.need\.confirm": "Address check needed"/.test(strings) && /"br\.ask\.openAnyway": "仍要開啟"/.test(strings)
-    && /"br\.ask\.p\.confirm": "agent 這一輪還沒去過這個網站，網址卻帶著一大段資料，可能是被網頁誘導把讀到的內容送出去。先看網址列，確定沒問題再開。"/.test(strings));
+    && /"br\.ask\.p\.confirm": "網址帶著大段資料，但 agent 這一輪沒來過這個網站。可能是被網頁誘導外送內容，先看網址列。"/.test(strings));
   // 確認態的網址列:顯示被擋下的那個網址(含 # 之後)、換警示三角(canon 第 3 條),而且不能編輯(不是這一頁的網址)
   {
     const cutF = (n) => { const i = brSrc.indexOf("function " + n + "("); return brSrc.slice(i, brSrc.indexOf("\n}\n", i) + 2); };
@@ -47,7 +48,7 @@ if (!process.versions.electron) {
   const bin = GATE.bin(SHELL);
   if (!bin) { process.exit(red ? 1 : 0); }
   const r = require("child_process").spawnSync(bin, [__filename], { stdio: "inherit", env: { ...process.env, ELECTRON_ENABLE_LOGGING: "" } });
-  process.exit(red || r.status ? 1 : 0);
+  process.exit(red || r.status !== 0 ? 1 : 0);   // 被訊號結束時 status 是 null,也算紅
 }
 
 const electron = require("electron");
@@ -73,7 +74,7 @@ app.whenReady().then(async () => {
   const realSend = win.webContents.send.bind(win.webContents);
   win.webContents.send = (ch, ev) => { if (ch === "browser-event") sent.push(ev); return realSend(ch, ev); };
   const B = require(path.join(SHELL, "browser")).createBrowser({ electron, stateDir: path.join(tmp, "snaps"), getWin: () => win, uiLang: () => "en", track: () => {}, version: "test" });
-  await B.beginTurn(win, "desktop-exfil");
+  await BT.begin(B, win, "desktop-exfil");
   const ctx = { live: () => true };
   const call = async (n, a) => JSON.parse((await B._call(n, a || {}, ctx)).content[0].text);
 

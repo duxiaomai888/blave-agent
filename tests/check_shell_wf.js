@@ -101,9 +101,12 @@ if (!process.versions.electron) {
   // ── ① 雲端「已送出」留到新結果到(稽核 P2-4,Wei 選 B):純函式 sentNow / holdLeft ──
   {
     const H = W.WF_CLOUD_HOLD_MS, sig = "S1", e = (x) => ({ sig, turn: 7, ...(x || {}) });
-    const o = (x) => ({ busy: false, turn: 7, scope: "cloud", ...(x || {}) });
-    ok("① 回合還在跑(就是送出那一輪):本機 / 雲端都是已送出;pending 只在回合進行中算", W.sentNow(e(), sig, o({ busy: true }), 0) && W.sentNow(e(), sig, o({ busy: true, scope: "local" }), 0)
-      && W.sentNow(e({ pending: true, turn: null }), sig, o({ busy: true }), 0) && !W.sentNow(e({ pending: true, turn: null }), sig, o(), 0));
+    const LIVE = (m) => ({ ...m, live: (s) => !!m.busy && s.turn === m.turn });   // 替 app.js 的 csTurnLive:那條在跑(busy)、而且是送出那一輪
+    const o = (x) => LIVE({ busy: false, turn: 7, scope: "cloud", ...(x || {}) });
+    ok("① 回合還在跑(就是送出那一輪):本機 / 雲端都是已送出;pending(確認框按下、還沒回來)也算,沒送出去由呼叫端收掉", W.sentNow(e(), sig, o({ busy: true }), 0) && W.sentNow(e(), sig, o({ busy: true, scope: "local" }), 0)
+      && W.sentNow(e({ pending: true, turn: null }), sig, o({ busy: true }), 0) && W.sentNow(e({ pending: true, turn: null }), sig, o(), 0));
+    ok("① 本機:別條開跑(全 app 流水號往前走)、送出那一輪還在跑:照樣已送出,不解鎖", W.sentNow(e(), sig, { scope: "local", turn: 9, live: (s) => s.turn === 7 }, 0));
+    ok("① 本機:同一條接著聊的下一輪不算這一次(那一輪結束就回來)", !W.sentNow(e(), sig, { scope: "local", live: (s) => s.turn === 8 }, 0));
     ok("① 本機:回合結束就回來(wf.json 已落地)", !W.sentNow(e(), sig, o({ scope: "local" }), 0) && W.holdLeft(e({ endAt: 0 }), o({ scope: "local" }), 1) === null);
     { const x = e(), t0 = 1000;
       ok("① 雲端:回合結束後留著(第一次看到結束時記 endAt),回合結束後滿 5 分鐘前一刻還留、到了就回來",
@@ -127,7 +130,7 @@ if (!process.versions.electron) {
       setInterval: (fn, ms) => { const id = ++F.seq; F.i.set(id, { fn, ms }); return id; }, clearInterval: (id) => { F.ci.push(id); F.i.delete(id); } });
     const reset = () => { F.t.clear(); F.i.clear(); F.ct.length = 0; F.ci.length = 0; W._sent.clear(); };
     const data = { name: "c1", wf: { x: 1 }, code: "A = 1", stats: null }, sig = W.sentSig(data), T0 = 1e9;
-    const opts = (x) => ({ busy: false, turn: 7, scope: "cloud", now: () => T0 + 1000, resync: () => { F.resynced = (F.resynced || 0) + 1; }, refetch: (n) => { (F.ref = F.ref || []).push(n); return F.refRet !== false; }, ...(x || {}) });
+    const opts = (x) => { const m = { busy: false, turn: 7, ...(x || {}) }; return { live: (s) => !!m.busy && s.turn === m.turn, scope: "cloud", now: () => T0 + 1000, resync: () => { F.resynced = (F.resynced || 0) + 1; }, refetch: (n) => { (F.ref = F.ref || []).push(n); return F.refRet !== false; }, ...m }; };
     const box = {}, st = { data, sent: true, gate: true, knobs: null };
     // wfTurnEnded:只記「那一回合」的紀錄;失敗 → done,雲端那筆 30 秒後補抓一次(本機不抓)
     reset(); W._sent.set("cloud:c1", { sig, turn: 7, name: "c1" }); W._sent.set("cloud:c2", { sig, turn: 6, name: "c2" }); W._sent.set("local:c1", { sig, turn: 7, name: "c1" });
@@ -171,8 +174,8 @@ if (!process.versions.electron) {
 
   // ── ① 0.1.11 B10 wfAwaiting:切回分頁 / 視窗回前景時要不要補抓(只讀不寫) ──
   {
-    const data = { name: "c1", wf: { x: 1 }, code: "A = 1", stats: null }, sig = W.sentSig(data), cloud = { scope: "cloud", busy: false, turn: 7 };
-    const at = (rec, o, d) => { W._sent.clear(); if (rec) W._sent.set((rec.key || "cloud") + ":c1", { sig, turn: 7, name: "c1", ...rec }); return W.wfAwaiting(d || data, { ...cloud, ...(o || {}) }); };
+    const data = { name: "c1", wf: { x: 1 }, code: "A = 1", stats: null }, sig = W.sentSig(data), cloud = { scope: "cloud", busy: false, turn: 7 }, liveOf = (m) => ({ ...m, live: (s) => !!m.busy && s.turn === m.turn });
+    const at = (rec, o, d) => { W._sent.clear(); if (rec) W._sent.set((rec.key || "cloud") + ":c1", { sig, turn: 7, name: "c1", ...rec }); return W.wfAwaiting(d || data, liveOf({ ...cloud, ...(o || {}) })); };
     ok("① B10 wfAwaiting:結果傳回中(回合結束、等雲端;之後別的回合在跑也算)/ 滿上限退回(timedOut)→ 要補抓",
       at({ endAt: 0 }) && at({ endAt: 0 }, { busy: true, turn: 9 }) && at({ endAt: 0, done: true, timedOut: true }));
     ok("① P2-1 送出的那一回合還在跑 → 不抓(wf.json 回合結束才寫;回合裡重跑回測會讓簽章對不上、「已送出」提早退掉)", !at({}, { busy: true }) && !at({ endAt: 0 }, { busy: true }));
@@ -189,8 +192,8 @@ if (!process.versions.electron) {
     const flat = (n) => [n].concat(...(n.childNodes || []).map(flat));
     function node(tag) {
       const n = { tagName: tag.toUpperCase(), nodeType: 1, childNodes: [], parentNode: null, attrs: {}, style: { setProperty() {} }, dataset: {}, className: "",
-        get classList() { const c = () => n.className.split(/\s+/).filter(Boolean); return { add: (x) => { if (!c().includes(x)) n.className = c().concat(x).join(" "); }, remove: (x) => { n.className = c().filter((y) => y !== x).join(" "); }, contains: (x) => c().includes(x) }; },
-        setAttribute(k, v) { n.attrs[k] = String(v); }, getAttribute(k) { return k in n.attrs ? n.attrs[k] : null; }, addEventListener() {},
+        get classList() { const c = () => n.className.split(/\s+/).filter(Boolean); return { toggle: (x, on) => { n.className = c().filter((k) => k !== x).concat(on ? [x] : []).join(" "); }, add: (x) => { if (!c().includes(x)) n.className = c().concat(x).join(" "); }, remove: (x) => { n.className = c().filter((y) => y !== x).join(" "); }, contains: (x) => c().includes(x) }; },
+        setAttribute(k, v) { n.attrs[k] = String(v); }, getAttribute(k) { return k in n.attrs ? n.attrs[k] : null; }, removeAttribute(k) { delete n.attrs[k]; }, addEventListener() {},
         appendChild(ch) { if (ch.nodeType === 11) { ch.childNodes.splice(0).forEach((x) => n.appendChild(x)); return ch; } ch.parentNode = n; n.childNodes.push(ch); return ch; },
         append(...xs) { xs.forEach((x) => n.appendChild(typeof x === "string" ? DOC.createTextNode(x) : x)); }, remove() {}, contains(x) { return flat(n).includes(x); },
         get textContent() { return n.childNodes.map((x) => x.textContent).join(""); }, set textContent(v) { n.childNodes = []; if (v !== "" && v != null) n.appendChild(DOC.createTextNode(String(v))); } };
@@ -208,7 +211,7 @@ if (!process.versions.electron) {
     const page = (lang, wf, code, rec) => {
       const t = (k) => S[lang][k], box = node("div"), data = { stats: STATS, wf, code: code == null ? CODE : code, name: "s1" };
       DW._sent.clear(); if (rec) DW._sent.set("local:s1", { sig: DW.sentSig(data), turn: 1, name: "s1", ...rec });
-      R.renderWf(box, data, { t, busy: false, turn: 1, scope: "local", gate: true });
+      R.renderWf(box, data, { t, scope: "local", gate: true });
       const card = one(box, "wf-card"), legs = cls(box, "wf-legend"), mv = one(one(box, "wf-facts"), "bt-mv");
       return { card, first: card.childNodes[0].className, verdict: (one(card, "wf-verdict") || {}).textContent, mv: mv.textContent, band: one(mv, "wf-band"),
         tags: cls(box, "wf-tag").length + cls(box, "wf-status").length, chartLabel: cls(box, "bt-label")[0].textContent, legs: legs.map((l) => l.childNodes.map((x) => x.textContent)), all: box.textContent };
@@ -251,9 +254,9 @@ if (!process.versions.electron) {
     // 0.1.11 追加(Wei 核准):en 全部的 re-run 都統一成 rerun,連送給 agent 的搬移句(ho.msg.*)也是;固定觸發句 wf.msgRun / rob.msgScan 本來就沒有這個字,也不能動
     const reRun = Object.entries(S.en).filter(([, v]) => /re-run/i.test(v)).map(([k]) => k);
     ok("① en 全部字串沒有 re-run / Re-run(rob.verdict.stale、res.notRerun、ho.msg.* / ho.note.* 都是 rerun)", reRun.length === 0
-      && S.en["rob.verdict.stale"] === "The backtest was rerun — the current position updates after a rescan." && S.en["res.notRerun"] === "Not rerun yet", reRun.join(", "));
+      && S.en["rob.verdict.stale"] === "The backtest was rerun — the current position updates after a rescan." && S.en["res.notRerun"] === "not rerun yet", reRun.join(", "));
     ok("① 讀屏的曲線描述(wf.chartAria)也拿掉「（測試窗接起來）」,跟 chartLabel 一致",
-      S.zh["wf.chartAria"] === "樣本外累積報酬：累積報酬 {r}，區間 {a} 至 {b}；每 {d} 天重新選一次參數" && S.en["wf.chartAria"] === "Out-of-sample cumulative return: cumulative return {r}, {a} to {b}; parameters re-picked every {d} days");
+      S.zh["wf.chartAria"] === "樣本外累積報酬：累積報酬 {r}，區間 {a} 至 {b}，每 {d} 天重新選一次參數" && S.en["wf.chartAria"] === "Out-of-sample cumulative return: cumulative return {r}, {a} to {b}; parameters re-picked every {d} days");
   }
 
   // ── ① 跟雲端工作頁那一份逐項比 ──
@@ -311,6 +314,8 @@ if (!process.versions.electron) {
   }
 
   // ── ③ 接線 ──
+  ok("③ 結果頁 meta 的期間讀 wf.json 自己的第一輪起點 → 最後一輪終點(實跑在 ②,run_all 不起 Electron,這裡釘接線)",
+    /const own = w\.runs \? \{ start: w\.runs\[0\]\.tr0, end: w\.runs\[w\.runs\.length - 1\]\.te1 \} : null;/.test(fs.readFileSync(path.join(SHELL, "renderer", "report-wf.js"), "utf8")) && /opts\.buildMeta\(Object\.assign\(\{\}, stats, own\)\)/.test(fs.readFileSync(path.join(SHELL, "renderer", "report-wf.js"), "utf8")));
   const read = (f) => fs.readFileSync(path.join(SHELL, f), "utf8");
   const main = read("main.js"), app = read("renderer/app.js"), ver = read("renderer/versions.js"), html = read("renderer/index.html"), res = read("renderer/results.js"), tr = read("renderer/trade.js");
   const fn = (n) => main.slice(main.indexOf("function " + n + "("), main.indexOf("\n}\n", main.indexOf("function " + n + "(")));
@@ -340,27 +345,26 @@ if (!process.versions.electron) {
   ok("③ stratRefresh:只跑了驗證的那一輪(wfMtime 變了)開著的那支也原地重讀", /if \(was && now && \(resStratSub\(was, now\) \|\| \(now\.wfMtime \|\| 0\) !== \(was\.wfMtime \|\| 0\)\)\) \{ await stratReload\(RP\.name\); return; \}/.test(app));
   const { interpretStrategy } = require(path.join(SHELL, "cloud.js"));
   ok("③ cloud.js interpretStrategy 留 wf(物件才給,否則 null)", interpretStrategy({ status: 200, body: { strategy: { name: "m", wf: SAMPLE } } }, "m").strategy.wf.n_runs === 11 && interpretStrategy({ status: 200, body: { strategy: { name: "m", wf: [1] } } }, "m").strategy.wf === null);
-  ok("③ 分頁列:參數掃描之後、程式碼之前;面板、css、js 都在;js 在 report-robust.js 之後(借它的 _rob)",
-    /data-tab="rob" data-i18n="rp\.tab\.rob"><\/button>\s*<button class="rp-tab" type="button" role="tab" data-tab="wf" data-i18n="rp\.tab\.wf"><\/button>\s*<button[^>]*data-tab="code"/.test(html)
+  ok("③ 分頁列:參數掃描之後、成交測試之前(成交測試之後才是程式碼);面板、css、js 都在;js 在 report-robust.js 之後(借它的 _rob)",
+    /data-tab="rob" data-i18n="rp\.tab\.rob"><\/button>\s*<button class="rp-tab" type="button" role="tab" data-tab="wf" data-i18n="rp\.tab\.wf"><\/button>\s*<button[^>]*data-tab="xt"[^>]*><\/button>\s*<button[^>]*data-tab="code"/.test(html)
     && /id="rp-wf" role="tabpanel" hidden/.test(html) && /report-wf\.css/.test(html) && /<script src="report-robust\.js"><\/script>\s*<script src="report-wf\.js"><\/script>/.test(html));
   ok("③ rpShowTab 把 wf 交給 renderWf(t / busy / turn / scope / gate / onRun / onUpdate / buildMeta 從外面交進去);三處回合開始 / 結束都叫 rpWfSync;雲端狀態輪詢也叫(閘門翻面)",
     /R\.renderWf\(\$\("rp-wf"\), rpWfData\(B\.data, B\.name\), rpWfOpts\(\)\)/.test(app) && /function rpWfData\(data, name\) \{ return \{ stats: data\.stats, wf: data\.wf \|\| null, code: data\.code, name \}; \}/.test(app)
-    && /return \{ t, busy: running, turn: turnSeq, scope: cloud \? "cloud" : "local", gate, onRun: rpWfAsk, onUpdate: rpWfUpdate, buildMeta: R\.buildMeta,\s*resync: rpWfSync, refocus: rpWfRefocus, refetch: rpWfRefetch \};/.test(app)
-    && /window\.BlaveReport\.wfTurnEnded\(turnSeq, faulted \|\| stopped, \{ refetch: rpWfRefetch \}\);\n  upTurnEnded\(faulted\);\n  running = false;[^\n]*rpWfSync\(\);/.test(app)
+    && /return \{ t, live: \(s\) => csTurnLive\(s\.sid, s\.turn\), scope: cloud \? "cloud" : "local", gate, onRun: rpWfAsk, onUpdate: rpWfUpdate, buildMeta: R\.buildMeta,\s*resync: rpWfSync, refocus: rpWfRefocus, refetch: rpWfRefetch \};/.test(app)
+    && /window\.BlaveReport\.wfTurnEnded\(turnSeqMine, faulted \|\| stopped, \{ refetch: rpWfRefetch \}\);\n  upTurnEnded\(faulted\);\n  running = false;[^\n]*turnUiSync\(\);/.test(app)
     && /const gate = !cloud \? true : typeof c\.config_supports_wf === "boolean" \? c\.config_supports_wf : null;/.test(app)
-    && (app.match(/rpRobSync\(\); rpWfSync\(\);/g) || []).length === 3 && /if \(typeof rpWfSync === "function"\) rpWfSync\(\);/.test(tr));
+    && /rpRobSync\(\); rpWfSync\(\);/.test(require("fs").readFileSync(require("path").join(__dirname, "..", "shell", "renderer", "chattabs.js"), "utf8")) && /if \(typeof rpWfSync === "function"\) rpWfSync\(\);/.test(tr));
   ok("③ 送出:確認框 → 先 begin()(暖機那段也算已送出,稽核 P2-1)→ 固定訊息(msgRun,name 傳資料夾名)→ 成功才記 wf_requested、回合序號;不覆寫 viewing",
-    /onOk: \(\) => \{ if \(typeof begin === "function"\) begin\(\); rpWfAuto\.delete\(name\); submitMessage\(t\("wf\.msgRun", \{ name, lookback: String\(lookback\), step: String\(step\) \}\)\)\.then\(\(ok\) => \{ if \(ok\) trackFeature\("wf_requested"\); resolve\(ok \? turnSeq : false\); \}\); \}/.test(app)
+    /onOk: \(\) => \{ if \(typeof begin === "function"\) begin\(\); rpWfAuto\.delete\(name\); const p = csSendAway\(t\("wf\.msgRun", \{ name, lookback: String\(lookback\), step: String\(step\) \}\), \{ src: "button" \}\), at = CS\.away; p\.then\(\(ok\) => \{ if \(ok\) trackFeature\("wf_requested"\); resolve\(ok \? at : false\); \}, \(\) => resolve\(false\)\); \}/.test(app)
     && !/viewing/.test(app.slice(app.indexOf("function rpWfAsk"), app.indexOf("function rpWfUpdate"))) && /lines: \(behindMaybe \? \[t\("wf\.needUpdate"\)\] : \[\]\)\.concat\(\[t\("wf\.emptyBoundary"\), t\("wf\.confirmBody"\)\]\)/.test(app));
-  ok("③ 還原凍結:時光機 / 重跑中 wf 分頁跟進出場、參數掃描一起 disabled、面板一起收", /b\.disabled = b\.dataset\.tab === "tr" \|\| b\.dataset\.tab === "rob" \|\| b\.dataset\.tab === "wf";/.test(ver) && /for \(const k of \["bt", "tr", "rob", "wf", "code"\]\) \$\("rp-" \+ k\)\.hidden = true;/.test(ver));
+  ok("③ 還原凍結:時光機 / 重跑中 wf 分頁跟進出場、參數掃描一起 disabled、面板一起收", /b\.disabled = b\.dataset\.tab === "tr" \|\| b\.dataset\.tab === "rob" \|\| b\.dataset\.tab === "wf" \|\|/.test(ver) && /for \(const k of \["bt", "tr", "rob", "wf", "xt", "code"\]\) \$\("rp-" \+ k\)\.hidden = true;/.test(ver));
 
   { const css = read("renderer/report-wf.css"), wfjs = read("renderer/report-wf.js"), robjs = read("renderer/report-robust.js");
     ok("③ R1 每輪明細:表頭固定 58(折不折行看資料不看語言),捲動框上限 = 表頭 + 12.5 列 × 50(12 輪不捲、13 輪起固定露出半列)",
       /\.wf-run-tbl thead th \{ vertical-align: bottom; height: 58px; \}/.test(css) && /\.wf-scroll \{\s*max-height: calc\(58px \+ 12\.5 \* 50px\);/.test(css) && !/en 58/.test(css));
-    ok("③ R2 拿著焦點的鈕被停用前先交給分頁鈕(樣本外驗證 setDis、參數掃描 syncEmpty);送不出去時焦點落在 body 也交回;app.js 兩支 refocus",
-      /const setDis = \(v\) => \{ if \(v && !btn\.disabled && document\.activeElement === btn && typeof opts\.refocus === "function"\) opts\.refocus\(\); btn\.disabled = v; \};/.test(wfjs)
-      && !/[^.]btn\.disabled = (locked|true)/.test(wfjs.slice(wfjs.indexOf("function recalc"), wfjs.indexOf("function setBusy")))
-      && /if \(opts\.busy && !st\.btn\.disabled && document\.activeElement === st\.btn && typeof opts\.refocus === "function"\) opts\.refocus\(\);\s*st\.btn\.disabled = !!opts\.busy;/.test(robjs)
+    ok("③ R2 原生停用前先把焦點交給分頁鈕(樣本外驗證 setDis);回合中不鎖、沒有 aria-disabled 那條路;送不出去時焦點落在 body 也交回;app.js 兩支 refocus",
+      !/aria-disabled/.test(wfjs) && !/aria-disabled/.test(robjs) && /const setDis = \(v\) => \{\n\s*if \(v && !btn\.disabled && document\.activeElement === btn && typeof opts\.refocus === "function"\) opts\.refocus\(\);\n\s*btn\.disabled = v;/.test(wfjs)
+      && !/[^.]btn\.disabled = (locked|true)/.test(wfjs.slice(wfjs.indexOf("function recalc"), wfjs.indexOf("box.appendChild(btn);")))
       && (wfjs.match(/if \(document\.activeElement === document\.body && typeof opts\.refocus === "function"\) opts\.refocus\(\);/g) || []).length === 1
       && (robjs.match(/if \(document\.activeElement === document\.body && typeof opts\.refocus === "function"\) opts\.refocus\(\);/g) || []).length === 1
       && /function rpRobRefocus\(\) \{ const b = \$\("rp-tabs-scroll"\)\.querySelector\('\.rp-tab\[data-tab="rob"\]'\); if \(b && !b\.disabled\) b\.focus\(\); \}/.test(app)); }
@@ -415,7 +419,7 @@ if (!process.versions.electron) {
     { // 複驗 R-P2-1:第一段抓滿 8 次 → 重新送出 → 回合中一次都沒切視窗、沒點分頁(兩段之間沒有任何 awaiting=false 的呼叫)→ 第二段照樣抓
       const ask = app.slice(app.indexOf("function rpWfAsk("), app.indexOf("\n}\n", app.indexOf("function rpWfAsk(")) + 2);
       c = mk(); Object.assign(c, { confirmBox: (o) => o.onOk(), rpBag: () => c.RPC, rpWfCloud: () => ({ config_supports_wf: true }), upNow: () => ({}), UPD: {}, turnSeq: 5, t: (k) => k, trackFeature: () => {},
-        submitMessage: () => ({ then: (f) => f(true) }), Promise: function (fn) { fn(() => {}); } });
+        submitMessage: () => ({ then: (f) => f(true) }), csSendAway: () => { c.CS.away = { sid: "desktop-wf1", seq: c.turnSeq }; return { then: (f) => f(true) }; }, CS: { away: { sid: null, seq: 0 } }, Promise: function (fn) { fn(() => {}); } });
       vm.runInContext(ask + "\nthis.ask = rpWfAsk;", c);
       for (let k = 0; k < 40; k++) c.f(k * 700 * 1000);
       const first = c.fetched.length; c.f(60 * 60 * 1000); const capped = c.fetched.length === first;
@@ -437,6 +441,12 @@ if (!process.versions.electron) {
     const T = (l, k, v) => { ctx.LANG = l; return vm.runInContext("t(" + JSON.stringify(k) + ", " + JSON.stringify(v) + ")", ctx); };
     const at = (l, text, which) => { ctx.LANG = l; return ctx.fl(text, which); };
     const V = { name: "btc_sma", lookback: "1095", step: "30" };
+    // 策略庫安裝句(設計全流程稽核 P2-6):分頁名與泡泡是「{名稱} · 安裝並回測」,不是一整句機器話;原文不動,zh／en 互認
+    for (const k of ["lib.msgLocal", "lib.msg", "lib.msgPaid"]) { const raw = T("en", k, { title: "BTC Band", id: 101 }), rawZ = T("zh", k, { title: "BTC Band", id: 101 });
+      ok("③ B5 " + k + ":對話名、泡泡都寫名稱 · 安裝並回測;換語言跟著換", at("zh", raw, "title") === "BTC Band · 安裝並回測" && at("en", rawZ, "title") === "BTC Band · Install and Backtest" && at("zh", rawZ) === "BTC Band · 安裝並回測"); }
+    ok("策略庫〔開啟策略〕:開完焦點落到策略標題,不掉到 BODY(設計全流程稽核 P2-4)", /t\("lib\.open"\), async \(\) => \{ await \(libEnv\(\) === "cloud" \? rpCloudSelect\(c\.name\) : stratSelect\(c\.name\)\); \$\("rp-name"\)\.focus\(\); \}/.test(read("renderer/library.js")) && /id="rp-name" tabindex="-1"/.test(read("renderer/index.html")));
+    { const E = vm.runInContext("STRINGS.en", ctx); ok("自動下單 en 寫法統一:導覽 Auto Trading、鈕 Auto-Trade、標記 Auto-trading;策略庫表頭 Title Case(P2-5)", E["tr.nav"] === "Auto Trading" && E["sp.btn"] === "Auto-Trade" && /^Auto-trading/.test(E["po.live"]) && E["lib.kv.total"] === "Total Return" && E["lib.kv.days"] === "Days Listed" && !/Auto trading ›/.test(JSON.stringify(E))); }
+    ok("③ B5 安裝句的編號不是數字:不算固定句(用戶自己打的)", at("zh", T("zh", "lib.msg", { title: "A", id: "x" }), "title") === null);
     const wzh = T("zh", "wf.msgRun", V), wen = T("en", "wf.msgRun", V), szh = T("zh", "rob.msgScan", { name: "tw_2330" }), sen = T("en", "rob.msgScan", { name: "tw_2330" });
     ok("③ B5 命中(zh):樣本外驗證的整句 → 泡泡「對 BTC 均線交叉 做樣本外驗證(訓練窗 1095 天、測試窗 30 天)」、標題「BTC 均線交叉 · 樣本外驗證」(名稱從策略清單查)",
       at("zh", wzh) === "對 BTC 均線交叉 做樣本外驗證（訓練窗 1095 天、測試窗 30 天）" && at("zh", wzh, "title") === "BTC 均線交叉 · 樣本外驗證");
@@ -449,7 +459,24 @@ if (!process.versions.electron) {
     // 0.1.9 就出貨的參數掃描觸發句(0.1.3 起沒改過):session.db 裡的舊對話原文要認得。改了 rob.msgScan 的字,這條會紅——提醒舊泡泡會變回全文
     const OLD = { zh: "請掃描策略 btc_sma 的參數（lib.param_scan：scan_grid → find_plateau → write_scan → plot_heatmap），範圍由你依指標分佈決定，掃完回報尖峰與穩健點。",
       en: "Please scan the parameters of strategy btc_sma (lib.param_scan: scan_grid → find_plateau → write_scan → plot_heatmap). Choose the ranges from the indicator distribution, then report the peak and the robust point." };
+    // 0.1.45 起掃描句寫「顯示名」(代號)(同 ver.msgFork):摘要認得、代號抓對;拿掉 legacy 比對,上面那條舊句會紅
+    const NEW = T("zh", "rob.msgScan", { display_name: "台積電 動能", name: "tw_2330" }), NEWEN = T("en", "rob.msgRescan", { display_name: "BTC 均線交叉", name: "btc_sma", start: "2020-01-01", end: "2025-01-01", fee: "0.05", rp: "A", r0: "1", r1: "9", cp: "B", c0: "2", c1: "8" });
+    ok("③ B5 0.1.45 掃描句帶顯示名:「台積電 動能」(tw_2330) → 摘要「掃描 台積電 動能 的參數」、代號抓對;en 重新掃描同樣",
+      NEW.startsWith("請掃描策略「台積電 動能」(tw_2330) 的參數") && at("zh", NEW) === "掃描 台積電 動能 的參數" && ctx.fm(NEW, ctx.STRINGS).vars.name === "tw_2330"
+      && NEWEN.startsWith("Please rescan the parameters of strategy BTC 均線交叉 (btc_sma) (") && ctx.fm(NEWEN, ctx.STRINGS).vars.name === "btc_sma" && at("en", NEWEN) === "Rescan the parameters of BTC 均線交叉");
     ok("③ B5 舊紀錄:0.1.9 出貨的參數掃描原句(zh / en)照樣換成摘要", at("zh", OLD.zh) === "掃描 BTC 均線交叉 的參數" && at("en", OLD.en) === "Scan the parameters of BTC 均線交叉");
+    // 11-23 重新掃描句改成 scan_until_interior／延伸到不在邊上:之前出貨的原句(zh / en、二維 / 單參數)在舊對話裡照樣換成摘要
+    { const RV = { display_name: "BTC 均線交叉", name: "btc_sma", start: "2020-01-01", end: "2025-01-01", fee: "0.05", rp: "A", r0: "1", r1: "9", cp: "B", c0: "2", c1: "8" };
+      const OLDR = [
+        "請重新掃描策略「BTC 均線交叉」(btc_sma) 的參數（lib.param_scan：scan_grid → find_plateau → write_scan → plot_heatmap）。期間與交易成本照目前回測：2020-01-01 → 2025-01-01、交易成本 0.05%；兩軸沿用上次的 A（1–9）與 B（2–8），穩健點落在邊上時照 lib 規則往外延伸一次。掃完回報尖峰與穩健點。",
+        "請重新掃描策略「BTC 均線交叉」(btc_sma) 的參數（lib.param_scan：scan_grid → find_plateau → write_scan → plot_heatmap，單參數照 lib 文件的一格第二軸寫法）。期間與交易成本照目前回測：2020-01-01 → 2025-01-01、交易成本 0.05%；只有一個參數 A，範圍沿用上次的 1–9，穩健點落在邊上時照 lib 規則往外延伸一次。掃完回報尖峰與穩健點。",
+        "Please rescan the parameters of strategy BTC 均線交叉 (btc_sma) (lib.param_scan: scan_grid → find_plateau → write_scan → plot_heatmap). Use the current backtest's period and trading cost: 2020-01-01 → 2025-01-01, trading cost 0.05%. Keep the previous axes — A 1–9 and B 2–8; if the plateau lands on an edge, extend once per the lib rule. Then report the peak and the robust point.",
+        "Please rescan the parameters of strategy BTC 均線交叉 (btc_sma) (lib.param_scan: scan_grid → find_plateau → write_scan → plot_heatmap; a single parameter uses the one-cell second axis described in the lib docs). Use the current backtest's period and trading cost: 2020-01-01 → 2025-01-01, trading cost 0.05%. There is only one parameter, A; keep the previous range 1–9, and if the plateau lands on an edge, extend once per the lib rule. Then report the peak and the robust point."];
+      const want = at("zh", T("zh", "rob.msgRescan", RV));
+      ok("③ B5 舊紀錄:11-23 以前的重新掃描原句(zh / en、二維 / 單參數)照樣換成摘要,代號抓對;現行句也照樣",
+        typeof want === "string" && want.includes("BTC 均線交叉") && at("zh", T("zh", "rob.msgRescan1", RV)) === want
+          && OLDR.every((x) => at("zh", x) === want && ctx.fm(x, ctx.STRINGS).vars.name === "btc_sma"),
+        OLDR.map((x) => at("zh", x)).join(" | ") + " / want " + want); }
     const odd = ["a.b(c)*+?[x]", "x 做 walk-forward 樣本外驗證：訓練窗 7 天"];
     ok("③ B5 名稱帶 regex 特殊字元、或含模板的分隔字時照樣抓對(錨定 + 最短比對往後擴到整句成立);清單查不到 → 退回代號",
       odd.every((n) => { const m = ctx.fm(T("zh", "wf.msgRun", { name: n, lookback: "365", step: "30" }), ctx.STRINGS); return m && m.vars.name === n && m.vars.lookback === "365" && m.vars.step === "30"; })
@@ -457,8 +484,8 @@ if (!process.versions.electron) {
     ok("③ B5 接線:只換顯示——addMsg 的用戶泡泡、對話標題(含 tooltip)、清單列都走 fixedLabel;送出的仍是原句(msgRun 不動);listSessions 不截 120(摘要之後才截)",
       /const lab = fixedLabel\(text\);\n    b\.className = "bubble"; b\.textContent = lab \|\| text;[^\n]*\n    if \(lab\) b\._fixed = text;/.test(app) && /function youRelang\(\) \{[^\n]*b\.textContent = fixedLabel\(b\._fixed\) \|\| b\._fixed;/.test(app) && /const shown = csTitle \? fixedLabel\(csTitle, "title"\) \|\| csTitle : "";[^\n]*\n  \$\("cs-title"\)\.textContent = shown \|\| t\("cs\.new"\);\n  \$\("cs-title"\)\.title = shown;/.test(app)
       && /const fixedTitle = m\.title \? fixedLabel\(m\.title, "title"\) : null;\n  name\.textContent = fixedTitle \|\| \(m\.title \|\| ""\)\.slice\(0, 120\) \|\| t\("cs\.new"\);/.test(app)
-      && /title: String\(r\.title \|\| ""\)\.slice\(0, 4000\)/.test(fn("listSessions")) && /submitMessage\(t\("wf\.msgRun", \{ name, lookback: String\(lookback\), step: String\(step\) \}\)\)/.test(app)
-      && (app.match(/fixedLabel\(/g) || []).length === 5);   // 第五處是 youRelang(切語言時重組泡泡的摘要)
+      && /title: String\(r\.title \|\| ""\)\.slice\(0, 4000\)/.test(fn("listSessions")) && /csSendAway\(t\("wf\.msgRun", \{ name, lookback: String\(lookback\), step: String\(step\) \}\), \{ src: "button" \}\)/.test(app)
+      && (app.match(/fixedLabel\(/g) || []).length === 7);   // 第五處是 youRelang(切語言時重組泡泡的摘要);第六處是歷史搜尋 csFilter(比對的是畫面上的標題);第七處是回合結束通知的標題(replyCueSend,0.1.69 設計稽核 M8)
     const B5 = { zh: { "wf.msgRunLabel": "對 {name} 做樣本外驗證（訓練窗 {lookback} 天、測試窗 {step} 天）", "wf.msgRunTitle": "{name} · 樣本外驗證", "rob.msgScanLabel": "掃描 {name} 的參數", "rob.msgScanTitle": "{name} · 參數掃描" },
       en: { "wf.msgRunLabel": "Run out-of-sample validation on {name} (train {lookback} days, test {step} days)", "wf.msgRunTitle": "{name} · Out-of-Sample", "rob.msgScanLabel": "Scan the parameters of {name}", "rob.msgScanTitle": "{name} · Parameter Scan" } };
     { const long = "超長策略名稱".repeat(20) + "尾", tt = at("zh", T("zh", "wf.msgRun", { name: "long_x", lookback: "365", step: "30" }).replace("long_x", "long_x"), "title");
@@ -472,10 +499,10 @@ if (!process.versions.electron) {
   const vals = (b) => Object.fromEntries([...b.matchAll(/^\s*("(?:[^"\\]|\\.)*"): ("(?:[^"\\]|\\.)*"),?$/gm)].map((m) => [JSON.parse(m[1]), JSON.parse(m[2])]));
   const DT = { en: vals(block("en")), zh: vals(block("zh")) };
   // 設計精簡稽核 A7 / A8 的定稿(逐字照抄 audit-0.1.10-uiux-simplicity.md §2)
-  const FR = { zh: ["回測重跑完就有進出場紀錄；參數掃描與樣本外驗證要再跑一次。", "灰掉的分頁沒有資料，回測重跑完才有。"],
-    en: ["The Trades tab fills in once the backtest reruns; run the parameter scan and out-of-sample validation again.", "The greyed-out tabs have no data until the backtest reruns."] };
-  ok("③ A7 / A8 重跑中 / 沒完成那兩句 = 精簡稽核定稿(zh / en;en 帶 0.1.11 B6 rerun、D1 Trades 分頁)", ["zh", "en"].every((l) => DT[l]["ver.frozenRerun"] === FR[l][0] && DT[l]["ver.frozenRerunFailed"] === FR[l][1]));
-  ok("③ A10 en 大小寫:Param Scan / Start Scan / Sent — See Chat", DT.en["rp.tab.rob"] === "Param Scan" && DT.en["rob.btnScan"] === "Start Scan" && DT.en["rob.btnSent"] === "Sent — See Chat");
+  const FR = { zh: ["回測重跑完就有進出場紀錄。參數掃描、樣本外驗證、成交測試要再跑一次。", "灰掉的分頁沒有資料，回測重跑完才有。"],
+    en: ["The Trades tab fills in once the backtest reruns. Run the parameter scan, out-of-sample validation and fill test again.", "The greyed-out tabs have no data until the backtest reruns."] };
+  ok("③ A7 / A8 重跑中 / 沒完成那兩句 = 精簡稽核定稿(zh / en;en 帶 0.1.11 B6 rerun、D1 Trades 分頁;重跑中那句補成交測試、斷成兩句,lag-test-tab §3.6)", ["zh", "en"].every((l) => DT[l]["ver.frozenRerun"] === FR[l][0] && DT[l]["ver.frozenRerunFailed"] === FR[l][1]));
+  ok("③ A10 en 大小寫:Param Scan / Start Scan / Scanning", DT.en["rp.tab.rob"] === "Param Scan" && DT.en["rob.btnScan"] === "Start Scan" && DT.en["rob.btnBusy"] === "Scanning");
   if (!fs.existsSync(WS)) console.log("SKIP  ③ 字串逐字比對(需要 web 樹)");
   else {
     const src = fs.readFileSync(WS, "utf8");
@@ -533,8 +560,8 @@ app.whenReady().then(async () => {
   const r0 = await js(`(() => { const b = document.querySelector('#rp-tabs [data-tab="wf"]'); return b && b.textContent; })()`);
   ok("② 真的 index.html:分頁列有「" + (await tf("rp.tab.wf")) + "」那一顆(data-i18n 翻出來)", r0 === (await tf("rp.tab.wf")));
   await js(`window.__calls = []; window.__turn = 1; window.__upd = 0; window.__box = document.createElement("div"); window.__box.style.width = "760px"; document.body.appendChild(window.__box);
-    window.__opts = (busy, turn, scope, gate) => ({ t, busy, turn: turn == null ? window.__turn : turn, scope: scope || "local", gate: gate === undefined ? true : gate, buildMeta: window.BlaveReport.buildMeta,
-      onUpdate: () => { window.__upd++; }, onRun: (name, lb, st, rerun, opener) => { window.__calls.push([name, lb, st, rerun, opener && opener.tagName]); return new Promise((r) => setTimeout(() => r(window.__turn), 10)); } });
+    window.__opts = (busy, turn, scope, gate) => ({ t, live: (s) => !!busy && s.turn === (turn == null ? window.__turn : turn), scope: scope || "local", gate: gate === undefined ? true : gate, buildMeta: window.BlaveReport.buildMeta,
+      onUpdate: () => { window.__upd++; }, onRun: (name, lb, st, rerun, opener) => { window.__calls.push([name, lb, st, rerun, opener && opener.tagName]); return new Promise((r) => setTimeout(() => r({ sid: "desktop-wf", seq: window.__turn }), 10)); } });
     window.__render = (data, busy, turn, scope, gate) => window.BlaveReport.renderWf(window.__box, data, window.__opts(busy, turn, scope, gate));
     window.__sync = (busy, turn, scope, gate) => window.BlaveReport.wfSync(window.__box, window.__opts(busy, turn, scope, gate)); 0;`);
   const D = (wf, code) => JSON.stringify({ stats: { symbol: "BTCUSDT", interval: "1d", start: "2023-01-01", end: "2024-11-30", "Generated At": 50 }, wf, code: code == null ? "ENTRY_TH = 0.002\nEXIT_TH = -0.002\n" : code, name: "s1" });
@@ -549,6 +576,7 @@ app.whenReady().then(async () => {
 
   let r = await js(`(() => { window.__render(${D(SAMPLE)}, false); return ${PAGE}; })()`);
   ok("② 結果頁:meta → 重跑列(旋鈕預填這次的 365 / 30、共 11 輪、重新驗證可按)→ 結論卡", r.meta && r.meta.includes("BTCUSDT") && r.bar && r.knobs.join() === "365,30" && r.est === (await tf("wf.estRuns", { n: "11" })) && r.btn === (await tf("wf.btnRerun")) && !r.btnDis && r.card);
+  ok("② meta 的期間是這次驗證實際跑的(第一輪訓練起點 → 最後一輪測試終點),不是回測的 2023-01-01 → 2024-11-30:更新績效把回測往後推時才對得上", r.meta.includes("2023-01-21 \u2192 2024-11-25") && !r.meta.includes("2024-11-30"), r.meta);
   ok("② 結論卡:頂上沒有警示也沒有 tag;比較表兩列 × 三欄;樣本外效率那一列「0.99 · 高於門檻」(中性)", !r.status && !r.verdict && r.band === (await tf("wf.tagHigh")) && !/is-risk/.test(r.bandCls) && r.cmp.length === 2 && r.cmp.every((x) => x.length === 3) && r.wfe === "0.99 · " + (await tf("wf.tagHigh")));
   ok("② 曲線畫得出來(畫布有寬)、legend:樣本外 / 重選虛線(11 輪 ≤12)/ 末尾不足一輪(B3 刪掉「樣本內沒有曲線」)", r.canvas > 0 && r.dash === 1 && r.legend === 3, JSON.stringify(r));
   ok("② 落點網格 4×3 = 12 格、格內次數加總 = 11 輪、目前參數一格虛線;每輪明細 11 列;事實行「11 輪選出…」", r.grid === 12 && r.hits === 11 && r.cur === 1 && r.focus >= 1 && r.runs === 11 && r.facts && r.facts.startsWith("11"));
@@ -560,7 +588,7 @@ app.whenReady().then(async () => {
   // 空狀態
   const EMPTY = `(() => { const q = (s) => [...window.__box.querySelectorAll(s)]; const b = window.__box.querySelector(".wf-empty .wf-go");
     return { knobs: q(".wf-empty input").map((i) => i.value + (i.disabled ? "x" : "")), tl: q(".wf-tl-row").length, est: (window.__box.querySelector(".wf-empty .wf-est") || {}).textContent, estBad: !!window.__box.querySelector(".wf-est.is-bad"),
-      btn: b && b.textContent, dis: b && b.disabled, spin: !!(b && b.querySelector(".spin16")), cap: (window.__box.querySelector(".wf-cap") || {}).textContent, lead: (window.__box.querySelector(".wf-empty p.lead") || {}).textContent, card: !!window.__box.querySelector(".wf-card") }; })()`;
+      btn: b && b.textContent, dis: b && (b.disabled || b.getAttribute("aria-disabled") === "true"), aria: b && b.getAttribute("aria-disabled"), capFix: !!window.__box.querySelector(".wf-cap button.busy-fix"), spin: !!(b && b.querySelector(".spin16")), cap: (window.__box.querySelector(".wf-cap") || {}).textContent, lead: (window.__box.querySelector(".wf-empty p.lead") || {}).textContent, card: !!window.__box.querySelector(".wf-card") }; })()`;
   r = await js(`(() => { window.__render(${D(null)}, false); return ${EMPTY}; })()`);
   ok("② 空狀態(699 天):預填 365 / 30、迷你時間軸 5 列(1、2、3、⋮、N)、共 11 輪、開始驗證可按", r.knobs.join() === "365,30" && r.tl === 5 && r.est === (await tf("wf.estRuns", { n: "11" })) && r.btn === (await tf("wf.btnRun")) && !r.dis && !r.card);
   r = await js(`(() => { const i = window.__box.querySelector(".wf-empty input"); i.value = "690"; i.dispatchEvent(new Event("input")); return ${EMPTY}; })()`);
@@ -568,7 +596,7 @@ app.whenReady().then(async () => {
   r = await js(`(() => { const i = [...window.__box.querySelectorAll(".wf-empty input")]; i[0].value = "30"; i[1].value = "0"; i[1].value = ""; i[0].dispatchEvent(new Event("input")); return ${EMPTY}; })()`);
   ok("② 測試窗清空:鈕停用", r.dis);
   r = await js(`(() => { window.__render(${D(null)}, false, null, "cloud", false); return ${EMPTY}; })()`);
-  ok("② 雲端主機落後(gate false):一句「先更新主機程式」+ 去更新,不建旋鈕", r.knobs.length === 0 && r.lead === (await tf("wf.behind")) && r.btn === (await tf("minv.btn")) && !r.dis);
+  ok("② 雲端主機落後(gate false):一句「先更新主機程式」+ 立即更新,不建旋鈕", r.knobs.length === 0 && r.lead === (await tf("wf.behind")) && r.btn === (await tf("rp.btnUpdate")) && !r.dis);
   r = await js(`(() => { window.__box.querySelector(".wf-empty .wf-go").click(); return window.__upd; })()`);
   ok("② 落後態按鈕 → onUpdate(去設定 › 更新),不送驗證", r === 1 && (await js(`window.__calls.length`)) === 0);
   r = await js(`(() => { window.__render(${D(null)}, false, null, "cloud", null); return ${EMPTY}; })()`);
@@ -577,10 +605,10 @@ app.whenReady().then(async () => {
   // 回合進行中 / 送出 / 回合結束
   r = await js(`(() => { window.__render(${D(null)}, false); const i = window.__box.querySelector(".wf-empty input"); i.value = "400"; i.dispatchEvent(new Event("input"));
     window.__turn = 5; window.__sync(true); const a = ${EMPTY}; window.__sync(false); const b = ${EMPTY}; return { a, b }; })()`);
-  ok("② 別的回合進行中:鈕停用 + 一行「agent 正在回覆」;回合結束解鎖——打到一半的 400 沒被洗掉(就地換,不重畫)",
-    r.a.dis && r.a.cap === (await tf("rob.busy")) && r.a.knobs[0] === "400" && !r.b.dis && !r.b.cap && r.b.knobs[0] === "400");
+  ok("② 別條回合進行中(0.1.44 放寬):鈕不鎖、沒有原因行;打到一半的 400 沒被洗掉",
+    !r.a.dis && !r.a.cap && r.a.knobs[0] === "400" && !r.b.dis && !r.b.cap && r.b.knobs[0] === "400", JSON.stringify(r));
   r = await js(`(async () => { window.__render(${D(SAMPLE)}, false); window.__box.querySelector(".wf-bar .wf-go").click(); window.__turn = 9;
-    await new Promise((r) => setTimeout(r, 40)); return { calls: window.__calls, page: ${PAGE} }; })()`);
+    await new Promise((r) => setTimeout(r, 40)); window.__sync(true, 9); return { calls: window.__calls, page: ${PAGE} }; })()`);
   ok("② 重新驗證 → onRun(資料夾名、365、30、rerun、鈕)→ 已送出:舊結果整塊拿掉、旋鈕鎖住、鈕停用且環在鈕裡「已送出，看對話」",
     JSON.stringify(r.calls) === '[["s1",365,30,true,"BUTTON"]]' && !r.page.card && r.page.runs === 0 && r.page.knobs.join() === "365x,30x" && r.page.btnDis && r.page.spin && r.page.btn === (await tf("wf.btnSent")));
   r = await js(`(() => { window.__render(${D(SAMPLE)}, true, 9); return ${PAGE}; })()`);
@@ -590,10 +618,13 @@ app.whenReady().then(async () => {
   r = await js(`(() => { window.__render(${D(SAMPLE)}, true, 9); window.__sync(false, 9); return ${PAGE}; })()`);
   ok("② 回合結束還沒等到新結果:舊結果回來、鈕解鎖", r.card && !r.spin && !r.btnDis && r.runs === 11);
   r = await js(`(() => { window.__render(${D(SAMPLE)}, false, null, "local", true); window.__sync(false, null, "local", false); return ${PAGE}; })()`);
-  ok("② 閘門翻成 false:整片重畫,重跑列多一行「先更新主機程式」、鈕換成去更新(同 web:「共 N 輪」那行留著)", r.behind === (await tf("wf.behind")) && r.btn === (await tf("minv.btn")) && !r.btnDis);
+  ok("② 閘門翻成 false:整片重畫,重跑列多一行「先更新主機程式」、鈕換成立即更新(同 web:「共 N 輪」那行留著)", r.behind === (await tf("wf.behind")) && r.btn === (await tf("rp.btnUpdate")) && !r.btnDis);
 
-  r = await js(`(() => { window.__render(${D({ ...SAMPLE, row_param: "<img src=x onerror=1>" })}, false); return { img: window.__box.querySelectorAll("img").length, corner: window.__box.querySelector(".wf-grid th.corner").textContent }; })()`);
-  ok("② 參數名是 agent / 雲端來的字串:只進 textContent,不變成元素", r.img === 0 && r.corner.includes("<img src=x onerror=1>"));
+  // 0.1.60 軸名拆出合併格(spec p3-0160 R3-2):直軸名在 .rob-ax-r、橫軸名在網格上方 .rob-ax-c,兩條都要驗
+  r = await js(`(() => { window.__render(${D({ ...SAMPLE, row_param: "<img src=x onerror=1>", col_param: "<svg onload=1>" })}, false); const b = window.__box, ar = b.querySelector(".rob-ax-r"), ac = b.querySelector(".wf-grid .rob-ax-c span");
+    return { bad: b.querySelectorAll("img, [onerror], [onload]").length, ar: ar && ar.textContent, arT: ar && ar.title, ac: ac && ac.textContent, acT: ac && ac.title }; })()`);
+  ok("② 參數名是 agent / 雲端來的字串:只進 textContent,不變成元素(直軸、橫軸名與 title 都是原字)", r.bad === 0 && r.ar === "<img src=x onerror=1> →" && r.arT === "<img src=x onerror=1>"
+    && r.ac === "<svg onload=1> →" && r.acT === "<svg onload=1>", JSON.stringify(r));
   r = await js(`(() => { window.__render(${D(SAMPLE)}, false); const td = window.__box.querySelector(".wf-grid td[tabindex='0']"); td.focus(); td.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
     const tip = document.getElementById("wf-tip"), on = tip && tip.classList.contains("is-on") && tip.textContent; document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     return { on, off: tip && !tip.classList.contains("is-on"), aria: td.getAttribute("aria-label") }; })()`);
@@ -611,7 +642,7 @@ app.whenReady().then(async () => {
   await js(`window.__p = { mode: "ok", begun: 0, refocused: 0, resynced: 0 }; window.__dummy = document.createElement("button"); document.body.appendChild(window.__dummy);
     window.__popts = (busy, turn, gate) => ({ ...window.__opts(busy, turn, "local", gate), resync: () => { window.__p.resynced++; window.__sync(true, 77); }, refocus: () => { window.__p.refocused++; window.__dummy.focus(); },
       onRun: (name, lb, st, rerun, opener, begin) => { begin(); window.__p.begun++; window.__turn = 21; window.__sync(true, 21);   // 同 app:begin → submitMessage 同步把回合開起來(rpWfSync)
-        return new Promise((r) => setTimeout(() => r(window.__p.mode === "ok" ? 21 : false), 10)); } });
+        return new Promise((r) => setTimeout(() => r(window.__p.mode === "ok" ? { sid: "desktop-wf", seq: 21 } : false), 10)); } });
     window.__prender = (data, busy, turn, gate) => window.BlaveReport.renderWf(window.__box, data, window.__popts(busy, turn, gate));
     window.__sync = (busy, turn, scope, gate) => window.BlaveReport.wfSync(window.__box, window.__popts(busy, turn == null ? window.__turn : turn, gate)); 0;`);
   r = await js(`(async () => { window.__prender(${D(null)}, false); const b = window.__box.querySelector(".wf-empty .wf-go"); b.focus(); b.click();
@@ -621,41 +652,65 @@ app.whenReady().then(async () => {
     r.p.begun === 1 && r.mid.spin && !r.mid.cap && r.mid.txt === (await tf("wf.btnSent")) && r.mid.focusDummy && r.p.refocused >= 1, JSON.stringify(r));
   r = await js(`(async () => { window.__p.mode = "fail"; window.__p.resynced = 0; window.__turn = 30; window.__prender(${D({ ...SAMPLE, wfe: 0.42 })}, false, 30); window.__box.querySelector(".wf-bar .wf-go").click();
     await new Promise((r) => setTimeout(r, 40)); return { resynced: window.__p.resynced, card: !!window.__box.querySelector(".wf-card"), cap: (window.__box.querySelector(".wf-cap") || {}).textContent, spin: !!window.__box.querySelector(".wf-go .spin16") }; })()`);
-  ok("② P2-1 沒送出去(submitMessage 回 false,例如別的回合剛好開了):收掉 pending、照現在的回合狀態重畫——舊結果回來、鈕停用 + 那一行說明",
-    r.resynced === 1 && r.card && !r.spin && r.cap === (await tf("rob.busy")), JSON.stringify(r));
+  ok("② P2-1 沒送出去(submitMessage 回 false):收掉 pending、重畫——舊結果回來、鈕可再按",
+    r.resynced === 1 && r.card && !r.spin && !r.cap, JSON.stringify(r));
   r = await js(`(() => { window.__p.mode = "ok"; window.__prender(${D(null)}, false, 40, null); const i = window.__box.querySelector(".wf-empty input"); i.value = "400"; i.dispatchEvent(new Event("input"));
     window.BlaveReport.wfSync(window.__box, window.__popts(false, 40, true)); const a = window.__box.querySelector(".wf-empty input").value;
     window.BlaveReport.wfSync(window.__box, window.__popts(false, 40, false)); const b = !!window.__box.querySelector(".wf-empty p.lead"); return { a, b }; })()`);
   ok("② L4 閘門 null → true 不重建(打到一半的 400 留著);翻成 false 才整片換成落後態", r.a === "400" && r.b, JSON.stringify(r));
 
   // ── 版面:另開視窗量(預設版面 = panesInit 夾出來的側欄 / 聊天欄;不拖拉)──
-  // B1:最小寬 1024、聊天欄開著,五顆分頁 + 轉出鈕;S1:預設 1280 每輪明細七欄放得下;列高上限 = 表頭 + 12 列
-  const measure = async (width, locale, runs) => {
+  // B1:最小寬 1024、聊天欄開著,六顆分頁 + 轉出鈕;S1:預設 1280 每輪明細七欄放得下;列高上限 = 表頭 + 12 列
+  const measure = async (width, locale, runs, first = "wf") => {
     const pre2 = path.join(app.getPath("userData"), "stub-" + locale + ".js"); fs.writeFileSync(pre2, STUB.replace('getLocale: "zh-TW"', "getLocale: " + JSON.stringify(locale)));
     const w2 = new BrowserWindow({ width, height: 800, show: false, webPreferences: { offscreen: true, preload: pre2, contextIsolation: false, sandbox: false } });
     await w2.loadFile(path.join(SHELL, "renderer", "index.html")); await wait(900);
     const wf = { ...SAMPLE, n_runs: runs, runs: Array.from({ length: runs }, (_, i) => ({ ...SAMPLE.runs[i % 11], k: i + 1 })) };
     const m = await w2.webContents.executeJavaScript(`(async () => {
-      RP.name = "s1"; RP.data = { stats: { symbol: "BTCUSDT", start: "2023-01-01", end: "2024-11-30", "Generated At": 5 }, wf: ${JSON.stringify(wf)}, code: "ENTRY_TH = 0.002\\nEXIT_TH = -0.002\\n", name: "s1", displayName: "s1", description: "" }; RP.drawn = {}; RP.tab = "wf";
-      document.getElementById("rp").hidden = false; rpPaintHead(RP); rpShowTab("wf"); await new Promise((r) => setTimeout(r, 400));
-      const R = (el) => el.getBoundingClientRect(), main = document.getElementById("rp"), sc = document.getElementById("rp-tabs-scroll"), more = document.getElementById("rp-tabs-more"), xp = document.getElementById("xp-dd");
+      // 帶一筆 trades:沒有逐筆紀錄時進出場分頁收起(同網頁 has_trades),這裡量的是六顆分頁都在的版面
+      RP.name = "s1"; RP.data = { stats: { symbol: "BTCUSDT", start: "2023-01-01", end: "2024-11-30", "Generated At": 5, trades: [{ t: 1 }] }, wf: ${JSON.stringify(wf)}, code: "ENTRY_TH = 0.002\\nEXIT_TH = -0.002\\n", name: "s1", displayName: "s1", description: "" }; RP.drawn = {}; RP.tab = "wf";
+      const R = (el) => el.getBoundingClientRect(), sc0 = document.getElementById("rp-tabs-scroll");
+      // 開報告就停在 first 那顆:捷徑是在「捲進可視範圍」之後才冒出來的,那一刻分頁段少一顆捷徑寬,要再捲一次(不然靠右的分頁被切一半)
+      const first = ${JSON.stringify(first)}; RP.tab = first; document.getElementById("rp").hidden = false; rpPaintHead(RP); rpShowTab(first); await new Promise((r) => setTimeout(r, 400));
+      const s0 = sc0.querySelector('[aria-selected="true"]'), pad0 = parseFloat(getComputedStyle(sc0).paddingRight) || 0;
+      const firstSel = s0 && s0.dataset.tab, firstMore = !document.getElementById("rp-tabs-more").hidden, firstIn = !!s0 && R(s0).right <= R(sc0).right - pad0 + 1 && R(s0).left >= R(sc0).left - 1;
+      if (first !== "wf") { rpShowTab("wf"); await new Promise((r) => setTimeout(r, 400)); }
+      const main = document.getElementById("rp"), sc = document.getElementById("rp-tabs-scroll"), more = document.getElementById("rp-tabs-more"), xp = document.getElementById("xp-dd");
       const box = document.querySelector(".wf-scroll"), tb = box.querySelector("table"), rows = [...tb.querySelectorAll("tbody tr")].map((r) => R(r).height);
-      const out = { main: Math.round(R(main).width), mainR: Math.round(R(main).right), xpShown: !xp.hidden, xpR: Math.round(R(xp).right), over: sc.scrollWidth > sc.clientWidth + 1, more: !more.hidden,
+      const out = { firstSel, firstMore, firstIn, main: Math.round(R(main).width), mainR: Math.round(R(main).right), xpShown: !xp.hidden, xpR: Math.round(R(xp).right), over: sc.scrollWidth > sc.clientWidth + 1, more: !more.hidden,
         boxW: box.clientWidth, tblW: tb.scrollWidth, head: R(tb.querySelector("thead tr")).height, row: rows[0], rowsSame: rows.slice(0, -1).every((h) => Math.abs(h - rows[0]) < 0.5), boxH: box.clientHeight, boxSH: box.scrollHeight,
         selBottom: Math.round(R(sc.querySelector('[aria-selected="true"]')).bottom), barBottom: Math.round(R(document.getElementById("rp-tabs")).bottom) };
       rpShowTab("code"); await new Promise((r) => setTimeout(r, 100));
       const code = sc.querySelector('[data-tab="code"]'); out.codeIn = R(code).right <= R(sc).right + 1 && R(code).left >= R(sc).left - 1;
       if (!more.hidden) { const cls = more.className; out.back = cls.includes("is-back"); }
       rpShowTab("bt"); await new Promise((r) => setTimeout(r, 100)); const bt = sc.querySelector('[data-tab="bt"]'); out.btIn = R(bt).left >= R(sc).left - 1;
+      // 六顆逐一選:捷徑收起時這一列還剩多少(捷徑在的話把它佔的寬加回去);en 選中加粗會寬 1–2px,取最小
+      const gap = parseFloat(getComputedStyle(sc).columnGap) || 0, fitNow = () => { const tabs = [...sc.querySelectorAll(".rp-tab")].filter((b) => !b.hidden);
+        return sc.clientWidth + (more.hidden ? 0 : more.offsetWidth + gap) - (tabs.reduce((s, b) => s + R(b).width, 0) + (tabs.length - 1) * gap + 8); };
+      out.nTabs = [...sc.querySelectorAll(".rp-tab")].filter((b) => !b.hidden).length; out.fitMin = Infinity; out.overAny = false; out.moreAny = false;
+      for (const k of ["bt", "tr", "rob", "wf", "xt", "code"]) { rpShowTab(k); await new Promise((r) => setTimeout(r, 100));
+        out.fitMin = Math.min(out.fitMin, +fitNow().toFixed(1)); out.overAny = out.overAny || sc.scrollWidth > sc.clientWidth + 1; out.moreAny = out.moreAny || !more.hidden; }
+      // 拖寬聊天欄再拖回(拖曳時 body.resizing 關掉寬度轉場,不然 ResizeObserver 會在轉場中途觸發)
+      const root = document.documentElement, cw = root.style.getPropertyValue("--chat-w"); document.body.classList.add("resizing");
+      root.style.setProperty("--chat-w", "540px"); await new Promise((r) => setTimeout(r, 200)); out.dragMore = !more.hidden;
+      if (cw) root.style.setProperty("--chat-w", cw); else root.style.removeProperty("--chat-w"); await new Promise((r) => setTimeout(r, 200));
+      out.backMore = !more.hidden; out.backOver = sc.scrollWidth > sc.clientWidth + 1; document.body.classList.remove("resizing");
       return out; })()`, true);
     w2.destroy(); return m;
   };
   for (const loc of ["zh-TW", "en-US"]) {
+    const x = await measure(1024, loc, 11, "xt");
+    console.log("      " + loc + " 1024 開在成交測試:" + JSON.stringify({ firstSel: x.firstSel, firstMore: x.firstMore, firstIn: x.firstIn }));
+    ok("② B1 " + loc + " 1024 聊天欄開著、開報告就停在靠右的成交測試:捷徑冒出來之後再捲一次,那顆整顆在可視範圍(不被切一半)",
+      x.firstSel === "xt" && x.firstMore && x.firstIn, JSON.stringify({ firstSel: x.firstSel, firstMore: x.firstMore, firstIn: x.firstIn }));
     const a = await measure(1024, loc, 11), b = await measure(1280, loc, 12), c = await measure(1280, loc, 13);
     console.log("      " + loc + " 1024:" + JSON.stringify(a) + "\n      " + loc + " 1280:" + JSON.stringify(b) + "\n      " + loc + " 1280/13 輪:" + JSON.stringify(c));
     ok("② B1 " + loc + " 1024 聊天欄開著:分頁段溢出 → 捲動捷徑出現;轉出鈕看得到且右緣不出中欄;選程式碼 / 回測都捲得進可視範圍;選中分頁底線壓在列底(窄版 padding 不吃掉 hairline 那 1px)",
       a.over && a.more && a.xpShown && a.xpR <= a.mainR && a.codeIn && a.btIn && a.selBottom === a.barBottom, JSON.stringify(a));
-    ok("② B1 " + loc + " 1280:分頁段放得下,捲動捷徑不出現(版面同 0.1.9)", !b.over && !b.more && b.xpShown && b.xpR <= b.mainR && b.selBottom === b.barBottom, JSON.stringify(b));
+    // 留 8px:Windows Segoe UI 的字寬跟 SF 差幾個百分點
+    ok("② B1 " + loc + " 1280 聊天欄開著:六顆分頁 + 轉出鈕放得下(留 ≥ 8px)、捲動捷徑不出現;選哪一顆都一樣",
+      b.nTabs === 6 && !b.over && !b.more && !b.overAny && !b.moreAny && b.fitMin >= 8 && b.xpShown && b.xpR <= b.mainR && b.selBottom === b.barBottom, JSON.stringify(b));
+    ok("② B1 " + loc + " 1280 聊天欄拖寬到 540 → 捷徑出現;拖回預設 → 捷徑收得回來、不溢出", b.dragMore && !b.backMore && !b.backOver, JSON.stringify(b));
     ok("② S1 " + loc + " 1280:每輪明細日期兩行,七欄放得進捲動框(不橫捲)", b.tblW <= b.boxW + 1, JSON.stringify(b));
     const vis = (c.boxH - c.head) / c.row;   // 13 輪時框裡看得到幾列(R1:表頭固定 58、上限 12.5 列 → 恰好 12.5)
     ok("② S1 " + loc + " .wf-scroll 高度上限:12 輪整張不出直捲;13 輪才捲、框裡看得到 12 列以上不到 13 列(列高一致)", b.boxSH <= b.boxH + 1 && c.rowsSame && c.boxSH > c.boxH + 1 && Math.abs(c.head - 58) < 0.5 && Math.abs(vis - 12.5) < 0.05, JSON.stringify(c) + " 可見 " + vis.toFixed(2) + " 列");

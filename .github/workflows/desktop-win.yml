@@ -46,7 +46,7 @@ jobs:
   # 還會 import 真的 fcntl 來比 POSIX 分支;check_shell_daemon.js 靠 symlink + chmod 000;Electron 測試經 node_modules/.bin/electron
   # 這個 sh shim 起 Electron),搬到 Windows 上跑等於半套 SKIP,不是更嚴。
   test:
-    runs-on: macos-latest
+    runs-on: macos-15-intel  # arm64 runner 容量不足、12-15 連三次派不到機器;Intel 也跑得了這些 POSIX 測試
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -55,13 +55,25 @@ jobs:
           fetch-depth: 0  # 閘門測試會拿歷史 commit 比對(check_shell_browser_auto_handback.js 的 8bb6aaa),淺 clone 必紅
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version-file: shell/.nvmrc
           cache: npm
           cache-dependency-path: shell/package-lock.json
       - uses: actions/setup-python@v5
         id: py
         with:
           python-version: "3.12"
+      # check_shell_userdata.js 經 shell/userdata.js 真的跑 lib/userdata.py(補歷史要 pandas／pyarrow):裝 app 的 venv 同一組版本,
+      # 版本從 main.js 的 WORKSPACE_DEPS／WORKSPACE_LOCK 讀,不在這裡另寫一份;少一個就紅。沒裝時那幾條紅(run 47244244140 之後才跑得到)
+      - name: Python packages lib/userdata needs (same pins as the app venv)
+        run: |
+          pins=$(node -e '
+            const s = require("fs").readFileSync("shell/main.js", "utf8"), lit = (n) => eval(new RegExp("const " + n + " = (\\[[\\s\\S]*?\\]);").exec(s)[1]);
+            const all = lit("WORKSPACE_DEPS").concat(lit("WORKSPACE_LOCK")), want = ["pandas", "numpy", "pyarrow", "python-dateutil", "pytz", "tzdata", "six"];
+            const got = want.map((n) => all.find((p) => p.split("==")[0] === n));
+            if (got.some((p) => !p)) { console.error("pin missing: " + want.filter((n, i) => !got[i]).join(" ")); process.exit(1); }
+            console.log(got.join(" "));')
+          echo "$pins"
+          "${{ steps.py.outputs.python-path }}" -m pip install --disable-pip-version-check $pins
       - name: npm ci
         working-directory: shell
         # npm 11 跳過 electron 的 postinstall,Electron 本體要自己抓(mac 打包機踩過)
@@ -80,10 +92,13 @@ jobs:
         env:
           BLAVE_TEST_PYTHON: ${{ steps.py.outputs.python-path }}
           BLAVE_TEST_WINDOW: "1"
+          ELECTRON_ENABLE_STACK_DUMPING: "1"
         run: |
           red=0
           for t in tests/check_shell_*.js tests/check_version_matrix_shell.js tests/check_tests_window_guard.js; do
             [ "$t" = tests/check_shell_paths.js ] && continue
+            # 要讀 web repo 的 suggest_vectors.json(私有 repo,CI 拿不到);純 JS、跟平台無關,mac 的 release.js 有 web 樹會跑
+            [ "$t" = tests/check_shell_suggest.js ] && { echo "::notice::$t 跳過:CI 沒有 web 樹"; continue; }
             echo "::group::$t"
             if out=$(node "$t" 2>&1); then rc=0; else rc=$?; fi
             printf '%s\n' "$out"
@@ -119,7 +134,7 @@ jobs:
           fetch-depth: 0  # 閘門測試會拿歷史 commit 比對(check_shell_browser_auto_handback.js 的 8bb6aaa),淺 clone 必紅
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version-file: shell/.nvmrc
           cache: npm
           cache-dependency-path: shell/package-lock.json
 
@@ -187,6 +202,25 @@ jobs:
           printf '%s' "$file $sha" > "$out/.blave-pbs"
           [ -x "$out/python.exe" ] || { echo "::error::$out/python.exe 不在(tar 的 layout 變了?)"; exit 1; }
           "$out/python.exe" -I -c "import sys; print(sys.version)"
+          # Codex 的 user 層 config 在 Windows 由 FOLDERID_Profile 決定(codex_engine._windows_profile_dir 照 Codex 用 ctypes 查):
+          # 只有真 Windows 跑得到這條,在這裡用隨包 python 實際驗一次
+          "$out/python.exe" -I -c "import os, sys; sys.path.insert(0, 'runtime'); import codex_engine as c; p = c._windows_profile_dir(); u = os.environ['USERPROFILE']; assert p and os.path.normcase(p) == os.path.normcase(u), (p, u); print('FOLDERID_Profile', p)"
+
+      # 隨包 pip wheel(fetch-python.sh 的 fetch_pip):檔名、網址、SHA256 同樣從那支讀;extraResources 收 vendor/pip-wheel,驗產物那步會查它在不在
+      - name: Fetch bundled pip wheel
+        run: |
+          fp=shell/tools/fetch-python.sh
+          whl="$(sed -n 's/^PIP_WHL="\(.*\)"$/\1/p' "$fp")"
+          url="$(sed -n 's/^PIP_URL="\(.*\)"$/\1/p' "$fp")"
+          sha="$(sed -n 's/^PIP_SHA256="\([0-9a-f]\{64\}\)"$/\1/p' "$fp")"
+          [ -n "$whl" ] && [ -n "$url" ] && [ -n "$sha" ] || { echo "::error::從 $fp 讀不到 PIP_WHL / PIP_URL / PIP_SHA256(格式變了?)"; exit 1; }
+          out=shell/vendor/pip-wheel
+          rm -rf "$out"
+          mkdir -p "$out"
+          curl -fsSL --retry 3 -o "$out/$whl.part" "$url"
+          got="$(sha256sum "$out/$whl.part" | cut -d' ' -f1)"
+          [ "$got" = "$sha" ] || { echo "::error::$whl SHA256 不符(拿到 $got,要 $sha)"; exit 1; }
+          mv "$out/$whl.part" "$out/$whl"
 
       # 未簽章的正式形狀:BLAVE_RELEASE=1 翻 fuses、蓋 blaveRelease,BLAVE_UPDATE_URL 蓋進包裡的更新網址並讓 electron-builder 產 latest.yml;
       # --publish never 保證它不自己上傳。SignPath 接上後:拿掉 BLAVE_WIN_UNSIGNED、改設 BLAVE_WIN_PUBLISHER="SignPath Foundation"。

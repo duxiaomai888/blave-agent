@@ -7,7 +7,7 @@ integration. A key pasted in chat and bound with `lib.venue.bind` (AGENTS.md ›
 API Keys) lands in the same `.env` through the same writer — continue here from rule 2
 just like a web handoff.
 This file is that procedure. The goal: `lib/account_{id}.py` + `lib/order_{id}.py`
-exist and `manager/reconciler.py` is wired through them.
+exist; the reconciler reaches them through `lib/venue_wiring.py` (rule 7).
 
 **Taiwan brokers (`sinopac`/`president`/`capital`) are NOT covered by this file, even
 though their web handoff message matches the trigger above** — see AGENTS.md's Broker
@@ -27,21 +27,28 @@ do not assume casing or invent names.
 
 1. **Never echo a key.** Read credentials with `dotenv_values()` inside code only. Key
    values must never appear in chat, logs, Telegram, error messages, or committed files.
-   The `.env` writer refuses a key that has withdrawal permission (`WITHDRAW_ENABLED`;
-   Binance, OKX, BingX and Bybit in every mode; Gate.io cannot be checked).
-   When a bind fails with that code, tell the user to turn withdrawals off for the key at
-   the exchange or create a key without it — never suggest working around the check.
+   Recommend a key with read + trade permission only: withdrawal permission is not
+   needed for anything Blave does, so suggest the user leaves it off.
 
 2. **Check what already ships before writing anything.** BingX
    (`lib/account_bingx.py` + `lib/order_bingx.py`), Binance
    (`lib/account_binance.py` + `lib/order_binance.py`), OKX
    (`lib/account_okx.py` + `lib/order_okx.py`), Gate.io
    (`lib/account_gateio.py` + `lib/order_gateio.py`), Bybit
-   (`lib/account_bybit.py` + `lib/order_bybit.py` — UTA accounts only), Paper trading
+   (`lib/account_bybit.py` + `lib/order_bybit.py` — UTA accounts only), StockCoin
+   (`lib/account_stockcoin.py` + `lib/order_stockcoin.py` — FUTURES-type key; market,
+   limit / chase / TWAP and SL/TP layers; no spot, no fund-flow history), Bitget
+   (`lib/account_bitget.py` + `lib/order_bitget.py` — classic and unified (UTA) accounts;
+   USDT-M perps incl. US stock perps; market, limit / chase / TWAP
+   and SL/TP layers; no spot), Bitunix
+   (`lib/account_bitunix.py` + `lib/order_bitunix.py` — USDT-M perps, one-way and hedge
+   accounts, cross and isolated margin; market, limit and SL/TP layers; no spot; chase / TWAP not yet run on
+   this venue), Paper trading
    (`lib/account_paper.py` + `lib/order_paper.py` — simulated venue, no keys;
    the web handoff for it needs only rule 5 plus one sentence on how fills
    are priced, see `references/lib.md`) and SinoPac
-   (`lib/order_sinopac.py`) are implemented — extend, never rewrite. For everything else, work from
+   (`lib/order_sinopac.py`) are implemented and read-only for you (the runtime refuses the edit; if one lacks
+   something, tell the user what is missing). For everything else, work from
    `lib/account_TEMPLATE.py` and the patterns in `lib/order_bingx.py`
    (see `references/lib.md`, `references/manager.md` § Account library).
    **If both files already ship for this venue, skip straight to rule 5, and once
@@ -112,7 +119,7 @@ do not assume casing or invent names.
    advice belongs at deployment time, matched to the strategy actually deployed.
 
 6. **`lib/order_{id}.py`** — copy `lib/order_TEMPLATE.py` (perp venues; Taiwan brokers
-   follow `lib/order_sinopac.py` instead) and follow `lib/order_bingx.py`'s contract:
+   follow `lib/order_president.py` instead) and follow `lib/order_bingx.py`'s contract:
    confirmed orders (poll to terminal state; report exchange-reported fills, never the
    intent), unique client-order-id for idempotency, `lib/guard` halt + audit
    integration, and the exchange's broker attribution header/field (in the skill
@@ -137,7 +144,9 @@ do not assume casing or invent names.
      formats `price` to the instrument's tick itself (callers pass a raw float).
    - `cancel_order(env, symbol, order_id)` — cancel by order_id; idempotent-safe:
      "already filled / not found" returns a status instead of raising, the caller
-     always re-reads fills afterwards.
+     always re-reads fills afterwards. Return `'canceled'` only when the response itself
+     is the order's final state; a venue whose cancel is asynchronous (Bybit) returns
+     another status (`'cancel_accepted'`) so the chase confirms it through `get_order`.
    - `get_order(env, symbol, order_id)` — MUST include `orig_qty` alongside
      `executed_qty` / `avg_price` / `status` (partial-fill accounting needs the
      original size, not just the filled part).
@@ -155,14 +164,107 @@ do not assume casing or invent names.
    `_order_intent` logic keys off reduce semantics, not order type, so limit orders
    classify correctly without guard changes.
 
-7. **Reconciler wiring is AUTOMATIC for official venues** — the template's
-   `get_positions`/`place_order` route through `lib/venue_wiring.py`, which
-   detects the bound venue and maps the USD-diff contract (swap + spot) for
-   you; do not touch `manager/reconciler.py` for Binance/BingX/OKX, and a
-   rebind to another official venue needs no reconciler change. For a venue
-   WITHOUT official libs, replace the two function bodies in the same session
-   as the order lib (order library → reconciler is one atomic task —
-   AGENTS.md); their docstrings carry the contract.
+7. **Reconciler wiring is AUTOMATIC, and never yours to change** —
+   `manager/reconciler.py` routes `get_positions`/`place_order` through
+   `lib/venue_wiring.py`, which detects the bound venue and maps the USD-diff
+   contract (swap + spot); a rebind to another supported venue needs no change.
+   The reconciler, flatten, `lib/venue_wiring.py`, `lib/venue_traits.py` and the
+   official `lib/order_*.py` / `lib/account_*.py` run where the user's keys and
+   broker passwords are, so they are read-only for you (the runtime refuses the
+   edit; only a Blave update changes them). For a venue Blave does not support
+   yet, do what you can and say plainly what is missing:
+   - yours: `lib/account_{id}.py` and `lib/order_{id}.py` written from the
+     templates (rules 2–6), checked with read-only calls, and any reusable
+     helper in a new `lib/` file;
+   - needs Blave to ship code: binding the venue on the web / desktop (the bind
+     list and `lib/venue_traits.py`'s row), any reconciler or `lib/venue_wiring.py`
+     change, and live trading on it. Tell the user that live orders on this
+     venue wait for that; never wire it into the reconciler yourself.
+   For a strategy on Binance bars (`fetch_kline`) the wiring refuses an ENTRY
+   into a venue's stock swap when Binance lists the same ticker as a coin —
+   OKX `BB-USDT-SWAP` / `ON-USDT-SWAP` / `QNT-USDT-SWAP` and Bybit `ONUSDT`
+   are stocks. The mirror case is refused too: Binance has the ticker as a US
+   stock, the venue as a coin. On OKX, which names its class (`instCategory`
+   1 crypto / 3 stocks / 4 commodities), any two of coin / stock / commodity
+   that differ are refused (`XAUUSDT` passes: a commodity on both); on
+   Gate.io, Bybit and Bitget, whose lists name only a stock reliably, a stock
+   is also refused where Binance has a commodity. The order
+   error says so in Chinese, naming both sides; tell the user that venue's
+   contract under this ticker is not what the strategy was backtested on,
+   and never place it by hand. A strategy whose every file reads only the
+   bound venue's own bars (`fetch_okx_kline` on OKX) is not compared — it was
+   backtested on that very contract; a mix, a helper on Binance bars or an
+   unreadable file is compared as before (any other `fetch_*`, a Blave alpha
+   included, counts as Binance, and so does anything that could read bars
+   another way: a network or dynamic import, a URL, an import from outside
+   the strategy's folder that is not the standard library, an installed
+   package or a strategy-side `lib` module (`data`, `runner`, `strategy`,
+   `exits`, `costs`, `param_scan`, `validation`, `notify`, `walk_forward`,
+   `analysis`; from `guard` only `halted` / `halted_for` / `halt_info` /
+   `halt_info_for` / `halt_path_for` / `Halted`, from `execute` only
+   `load_state` / `save_state` / `update_state`), `lib.data` through `getattr` or a `_private` name; the
+   template's own `def fetch_data` is not a fetcher; a link in a docstring or
+   as the whole value of `DESCRIPTION` / `LOGIC` / `VERSION_NOTE` /
+   `DISPLAY_NAME` is not a read, unless a file of the folder reads that name,
+   spells it in a string or uses `getattr` / `globals` / `vars` / `dir` /
+   `__dict__` / `locals()` other than the template's `run(locals(), …)`).
+   Keep shared helpers as
+   `.py` files in the strategy's own folder. On OKX a strategy on
+   Binance bars whose `SYMBOL` Binance does not list is refused too
+   (`PEPEUSDT`: Binance has only `1000PEPEUSDT`, a different multiple) — move
+   it to `fetch_okx_kline`. Moving means every `.py` in the strategy's
+   folder: `scan.py`, `wf.py`, `validate.py` switch too (re-scan the
+   parameters on the new bars) or are deleted — one leftover `fetch_kline`
+   keeps the whole folder on Binance bars and the entry refused every round.
+   The `[venue_wiring] strategy bars taken as binance` warning names the
+   file and the fetcher or import that kept it there.
+   The check reads code, it does not run it, so these reads of Binance data
+   are NOT caught and the entry would go through unchecked — never use
+   them in a strategy that orders on OKX or BingX: a local file of saved
+   bars (`pd.read_csv('tmp/…')`), `lib.data.BASE` in a hand-built URL,
+   `fetch_okx_kline.__globals__[…]`, `sys.modules['lib.data']…`,
+   `runpy.run_path` or `importlib.util.spec_from_file_location` on a file
+   outside the folder.
+   A ticker the venue does not list (`1000PEPEUSDT` on OKX) fails at the
+   order lib before anything is sent.
+   Which bars to write in the first place: `references/lib.md` › *Which
+   exchange's bars*. Closes are never refused. On Bitget a stock contract is
+   a v3 instrument row with `symbolType` or `instrumentType` `stock` (or
+   `instrumentType` `etf`), not `isRwa` (which also flags gold and FX): metal
+   (`PAXGUSDT`, `XAUTUSDT`), energy and FX rows enter normally.
+   US stock perps (`fetch_kline("NVDAUSDT")`, Binance `underlyingType`
+   EQUITY) trade under the venue's own name where it differs — BingX
+   `NCSKNVDA2USD-USDT`, Bybit `AMDSTOCKUSDT` — mapped from each venue's public
+   contract list by `lib/stock_perps.py`, positions read back under the
+   strategy's name. Keep using `NVDAUSDT` everywhere; never type the venue
+   name. No listing on the bound venue → `symbol_unavailable` ("BingX 沒有這檔
+   股票永續"). A strategy may also take its signal from the stock's own US
+   daily bars (`fetch_usstock_price('NVDA')`) and trade `NVDAUSDT` — desktop
+   or cloud, one ticker matching `SYMBOL`; saving it on a venue without that
+   perp is refused (`US_VENUE`). Rules: `references/lib.md` › *US stocks / ETFs*. `[order_reject:stock_agreement]` (Binance -4411, Bybit 110126)
+   means the account has not signed the venue's stock-perp agreement. Binance:
+   neither its app nor its website has a place to sign — ask the user whether
+   to sign it; only after they say yes call
+   `order_binance.sign_stock_agreement(env, user_consented=True)` (never on
+   your own, never as an automatic retry; without that argument it raises;
+   strategy code never calls it — the install scan refuses any that does),
+   then let the next round re-send. Bybit: the user signs it
+   on the Bybit website or app with the MAIN account by opening that contract's
+   trade page (sub-accounts cannot sign; the API route needs a transfer or
+   withdrawal permission Blave keys don't have).
+   All five venues trade stock perps 24/7 (weekends included). BingX status 25
+   forbids OPENING only: entries and adds on it wait (shown under
+   `market_closed` in `manager/last_reconcile.json`), reduces and closes still
+   go out, and a flip only closes.
+   The stock names need Binance's public exchangeInfo (the strategy's data
+   source). A machine that never read it falls back to the plain name
+   (`NVDA-USDT`, `AMDUSDT`), which today exists on neither venue, so the order
+   is refused; were a venue ever to list a coin under that plain name, the
+   order would buy the coin — if stock orders on BingX / Bybit say
+   `symbol_unavailable` while Binance is unreachable, fix the network first.
+   A stock position whose name cannot be read back (empty contract list,
+   Binance unreadable, two venue rows on one ticker) makes the position read
+   fail for that round instead of showing it as flat.
 
 8. **Done = the two files exist and rule 5 passed.** The machine's portfolio
    reporter detects the files and the web page flips the venue to ready on its

@@ -7,6 +7,43 @@ import re
 import threading
 import time
 from datetime import datetime, timezone
+from lib import guard, venue_traits
+
+# half-updated workspace: an older lib/guard.py or lib/venue_traits.py (the update keeps one the user
+# edited) has neither name — one exchange account per machine then; an account's process does not run
+def _one_account_path(path, account=None):
+    if account or os.environ.get("BLAVE_ACCOUNT"):
+        raise ImportError("lib/guard.py predates exchange accounts: this account's process cannot run on it")
+    return path
+
+
+p = getattr(guard, "p", None) or _one_account_path
+def _one_account_venue_of():
+    if os.environ.get("BLAVE_ACCOUNT"):
+        raise ImportError("lib/venue_traits.py predates exchange accounts: this account's process cannot run on it")
+    return lambda v: v
+
+
+venue_of = getattr(venue_traits, "venue_of", None) or _one_account_venue_of()
+try:
+    from lib.accounts import scoped_total as _scoped_total  # runtime/exec_style has its own copy
+except ImportError:  # half-updated workspace (lib/accounts.py not landed): no account but the legacy one
+    def _scoped_total(row):
+        return 0.0
+try:
+    from lib.winreplace import atomic_replace
+except ImportError:  # half-updated workspace (lib/winreplace.py not landed): plain replace
+    atomic_replace = os.replace
+try:
+    from lib import winreplace as _winreplace
+except ImportError:  # half-updated workspace: no retry on a marker remove
+    _winreplace = None
+try:
+    from lib.winreplace import load_json
+except ImportError:  # half-updated workspace (lib/winreplace.py without load_json): no read retry
+    def load_json(path, **open_kw):
+        with open(path, **open_kw) as f:
+            return json.load(f)
 
 
 # ---------------------------------------------------------------------------
@@ -15,7 +52,7 @@ from datetime import datetime, timezone
 
 def load_state(strategy_name):
     path = f'strategies/{strategy_name}/state.json'
-    return json.load(open(path)) if os.path.exists(path) else None
+    return load_json(path) if os.path.exists(path) else None
 
 
 def save_state(strategy_name, state):
@@ -24,7 +61,7 @@ def save_state(strategy_name, state):
     path = f'strategies/{strategy_name}/state.json'
     with open(path + '.tmp', 'w') as f:
         json.dump(state, f, indent=2)
-    os.replace(path + '.tmp', path)
+    atomic_replace(path + '.tmp', path)
 
 
 def update_state(candle, signal, state, mode, symbol=None, send_telegram_fn=None):
@@ -141,7 +178,9 @@ def run_twap(
     Impact analysis: use load_twap_log(twap_key) to read slices + summaries,
     then compare slippage_bps across runs with different duration_min / n_slices.
     """
-    log_path = f"manager/twap/{twap_key}.jsonl"
+    from lib import guard
+    guard.hold_turn_money()   # an agent turn's TWAP: wait for another turn's orders before the first slice (no-op elsewhere)
+    log_path = os.path.join(_TWAP_DIR, f"{twap_key}.jsonl")
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
 
     def _notify(text):
@@ -274,7 +313,7 @@ def load_twap_log(twap_key):
     Use for impact analysis — compare vwap vs signal_price across runs,
     or plot slippage_bps vs duration_min to find optimal TWAP parameters.
     """
-    log_path = f"manager/twap/{twap_key}.jsonl"
+    log_path = os.path.join(_TWAP_DIR, f"{twap_key}.jsonl")
     if not os.path.exists(log_path):
         return [], []
 
@@ -297,13 +336,18 @@ def load_twap_log(twap_key):
 # ---------------------------------------------------------------------------
 # Execution dispatch (下單方式) — reconciler-facing
 # ---------------------------------------------------------------------------
-# The web 下單設定 stores a per-strategy execution style in
-# portfolio_config.json["execution"]:
-#     {"<strategy>": {"type": "market"}
-#                  | {"type": "twap",   "duration_min": 30}
-#                  | {"type": "chase"}
-#                  | {"type": "custom", "module": "<manager/executors/*.py>"}}
-# No entry = market. dispatch_order() is the single entry point the reconciler
+# One execution style for the whole portfolio, portfolio_config.json
+# ["execution_default"]:
+#     {"type": "market"}
+#   | {"type": "twap",   "duration_min": 30}
+#   | {"type": "chase"}
+#   | {"type": "custom", "module": "<manager/executors/*.py>"}
+# Orders are netted per symbol across strategies, so a per-strategy style never
+# had a clean meaning (the largest contributor's won). The legacy per-strategy
+# map portfolio_config.json["execution"] is still written by the runtime, fanned
+# out to every member, for workspaces older than this file — see
+# portfolio_execution() for how a config without the key is read.
+# dispatch_order() is the single entry point the reconciler
 # template routes place_order through (official auto-wired venues only — TW
 # brokers keep their hand-wired signed-diff reconcilers and never come here).
 #
@@ -321,12 +365,15 @@ def load_twap_log(twap_key):
 #     the residual gap re-dispatches fresh on the next round — self-healing.
 
 _EXECUTORS_DIR = "manager/executors"
-_KICK_PATH = "state/execution/kick"
+_KICK_PATH = p("state/execution/kick")
+_TWAP_DIR = p("manager/twap/")
 _MIN_SLICE_USD = 20.0        # floor only — the real per-venue minimum (min qty
                              # × mark can be $100+ on BTC perps) is looked up at
                              # dispatch via _venue_min_slice_usd
-_RESIDUAL_USD = 10.0         # tracks manager/reconciler.THRESHOLD — a gap
-                             # smaller than this is not worth an order
+# The reconciler's flat order gate (manager/reconciler.THRESHOLD imports it). Lives here
+# because lib/runner reads it too and manager/reconciler configures logging on import.
+RECONCILE_THRESHOLD = 10
+_RESIDUAL_USD = float(RECONCILE_THRESHOLD)  # a gap smaller than this is not worth an order
 _OVERDUE_GRACE_S = 900
 _REDUCE_ESCAPE_S = 600       # overdue + stopped this long, a REDUCE leg may
                              # abandon the wedged run — closes must never be
@@ -347,12 +394,41 @@ _inflight_lock = threading.Lock()
 #     HALT + loud message instead of a silent duplicate catch-up buy.
 #   - list_inflight() lets seed_ledger refuse to seed over a running execution
 #     and lets flatten wait for executions to drain after tripping HALT.
-_INFLIGHT_DIR = "state/execution/inflight"
+_INFLIGHT_DIR = p("state/execution/inflight")
 
 
 def _marker_path(key):
     safe = re.sub(r"[^A-Za-z0-9_-]", "_", str(key))
     return os.path.join(_INFLIGHT_DIR, safe + ".json")
+
+
+# Markers THIS process wrote and still has on disk. A "<symbol>#market" one is a synchronous leg
+# (lib/portfolio.reconcile marks it before the send and removes it after the orders.jsonl write):
+# the desktop exit path waits for those to clear (sync_leg_active) before it leaves.
+_own_markers = set()
+_own_markers_lock = threading.RLock()  # the desktop SIGTERM handler reads it on the main thread
+_stop_requested = threading.Event()
+
+
+def request_stop():
+    """The process is on its way out: no new synchronous leg starts (manager/reconciler.place_order)."""
+    _stop_requested.set()
+
+
+def stopping():
+    return _stop_requested.is_set()
+
+
+def sync_leg_active():
+    with _own_markers_lock:
+        return any(k.endswith("#market") for k in _own_markers)
+
+
+def disown_inflight_marker(key):
+    """A marker left on disk on purpose (an outcome that could not be parked, a remove that kept
+    failing): the next start's reap owns it now, and the exit path must not wait for it."""
+    with _own_markers_lock:
+        _own_markers.discard(str(key))
 
 
 def _write_inflight_marker(key, style, signed_diff):
@@ -363,18 +439,37 @@ def _write_inflight_marker(key, style, signed_diff):
             json.dump({"key": str(key), "style": style,
                        "signed_diff": round(float(signed_diff), 2),
                        "started_ts": datetime.now(timezone.utc).isoformat()}, f)
-        os.replace(tmp, _marker_path(key))
+        atomic_replace(tmp, _marker_path(key))
+        with _own_markers_lock:
+            _own_markers.add(str(key))
+        return True
     except OSError as e:
         logging.warning(f"[execute] inflight marker write failed for {key}: {e}")
+        return False
 
 
 def _remove_inflight_marker(key):
-    try:
-        os.remove(_marker_path(key))
-    except FileNotFoundError:
-        pass
-    except OSError as e:
-        logging.warning(f"[execute] inflight marker remove failed for {key}: {e}")
+    """Windows: a reader holding the marker open (Defender, list_inflight in another process)
+    fails the remove for milliseconds — retried with lib/winreplace's delays. One that still
+    cannot be removed stays: the next start's reap HALTs on it, the safe side."""
+    delays = tuple(getattr(_winreplace, "REPLACE_RETRY_DELAYS", ()))
+    for i in range(len(delays) + 1):
+        try:
+            os.remove(_marker_path(key))
+        except FileNotFoundError:
+            pass
+        except PermissionError as e:
+            if i < len(delays):
+                time.sleep(delays[i])
+                continue
+            logging.warning(f"[execute] inflight marker remove failed for {key}: {e}")
+            break
+        except OSError as e:
+            logging.warning(f"[execute] inflight marker remove failed for {key}: {e}")
+            break
+        break
+    with _own_markers_lock:
+        _own_markers.discard(str(key))
 
 
 def list_inflight():
@@ -390,8 +485,7 @@ def list_inflight():
         if not name.endswith(".json"):
             continue
         try:
-            with open(os.path.join(_INFLIGHT_DIR, name)) as f:
-                out.append(json.load(f))
+            out.append(load_json(os.path.join(_INFLIGHT_DIR, name)))
         except (OSError, ValueError):
             continue
     return out
@@ -406,7 +500,7 @@ def _own_only():
     own = getattr(portfolio, "own_positions_only", None)
     return own(cfg) if own else bool(cfg.get("self_ledger"))
 
-def reap_dead_inflight():
+def reap_dead_inflight(cause=None):
     """Reconciler STARTUP ONLY (before any dispatch): every marker on disk at
     this point belongs to a previous process whose threads died with it — the
     execution is definitively dead, and any fills it made after its last log
@@ -419,11 +513,20 @@ def reap_dead_inflight():
     self_ledger OFF: the next account read self-corrects (old behaviour) —
     just log and clean up.
 
+    cause="hang": the previous process was killed by the runtime's hang watch
+    (manager/reconciler reads its record) — carried on the event so the copy says so.
+
     Returns the number of dead markers found."""
     dead = list_inflight()
     if not dead:
         return 0
     labels = ", ".join(f"{m.get('key')}({m.get('style')})" for m in dead)
+    try:  # a 全部平倉 row waiting on one of these markers ends as interrupted (that P1 takes over)
+        from lib.portfolio import mark_inflight_released
+        mark_inflight_released({os.path.basename(_marker_path(m.get("key")))[:-5] for m in dead},
+                               interrupted=True)
+    except Exception:
+        pass
     try:
         self_ledger = _own_only()
     except Exception:
@@ -439,7 +542,7 @@ def reap_dead_inflight():
         # (halt 寫成功/寫失敗)是同一件事,事件只發一則。
         try:
             from lib.events import emit
-            emit("execution_interrupted", keys=str(labels)[:200])
+            emit("execution_interrupted", keys=str(labels)[:200], cause=cause)
         except Exception:
             pass
 
@@ -518,7 +621,7 @@ def _venue_mark_price(symbol):
         vid = vw.detect_venue(env)
         if not vid:
             return None
-        order = _il.import_module(f"lib.order_{vid}")
+        order = _il.import_module(f"lib.order_{venue_of(vid)}")
         sym, market = split_key(symbol)
         if market == "spot":
             return float(order.get_spot_price(env, sym))
@@ -528,24 +631,82 @@ def _venue_mark_price(symbol):
         return None
 
 
-def resolve_execution(contributors, config=None):
-    """The execution spec for one netted order. Orders are netted per symbol
-    (multiple contributing strategies, no single name at execution time), so
-    the largest-|contribution| strategy's spec decides; that strategy having
-    no entry means market, even if a smaller contributor configured TWAP."""
-    if not contributors:
+def _exec_spec_clean(spec):
+    """Canonical form of one execution spec, None when it is not one. Same
+    rules as the runtime's write gate (int duration clamped 1..1440, bool
+    refused) so a derived default compares equal to what a save writes."""
+    if not isinstance(spec, dict):
+        return None
+    typ = spec.get("type")
+    if typ in ("market", "chase"):
+        return {"type": typ}
+    if typ == "twap":
+        dur = spec.get("duration_min")
+        if isinstance(dur, bool):
+            return None
+        try:
+            dur = int(dur)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return {"type": "twap", "duration_min": min(max(dur, 1), 1440)}
+    if typ == "custom":
+        module = spec.get("module")
+        if isinstance(module, str) and re.fullmatch(r"[a-z0-9_]{1,64}", module):
+            return {"type": "custom", "module": module}
+    return None
+
+
+def portfolio_execution(config):
+    """The one execution spec every order of this portfolio uses.
+
+    `execution_default` when present — returned as stored, so a malformed
+    hand-written one still reaches dispatch_order's loud market fallback.
+    Without it (config last saved by a runtime before the global setting),
+    derived from the legacy per-strategy map: each member with an amount > 0
+    (summed over every account's `allocations`) weighs in with it behind its
+    own spec (no entry = market); the
+    heaviest spec wins and a tie is market. Amount-weighted because the old
+    rule let the largest contributor decide, so the big strategies' style is
+    the one most of the volume already traded with."""
+    cfg = config if isinstance(config, dict) else {}
+    if isinstance(cfg.get("execution_default"), dict):
+        return cfg["execution_default"]
+    legacy = cfg.get("execution") if isinstance(cfg.get("execution"), dict) else {}
+    amounts = cfg.get("amounts") if isinstance(cfg.get("amounts"), dict) else {}
+    if not amounts and isinstance(cfg.get("weights"), dict):
+        amounts = cfg["weights"]
+    allocations = cfg.get("allocations") if isinstance(cfg.get("allocations"), dict) else {}
+    weight = {}
+    for name, amt in amounts.items():
+        try:
+            amt = float(amt) + _scoped_total(allocations.get(name))
+        except (TypeError, ValueError):
+            continue
+        if not amt > 0 or amt == float("inf"):
+            continue
+        key = json.dumps(_exec_spec_clean(legacy.get(name)) or {"type": "market"},
+                         sort_keys=True)
+        weight[key] = weight.get(key, 0.0) + amt
+    if not weight:
         return {"type": "market"}
+    top = max(weight.values())
+    winners = [k for k, w in weight.items() if w == top]
+    return json.loads(winners[0]) if len(winners) == 1 else {"type": "market"}
+
+
+def resolve_execution(contributors, config=None):
+    """The execution spec for one netted order: the portfolio-wide setting
+    (portfolio_execution), whoever contributed to it. `contributors` is kept
+    for the reconciler template's call signature only."""
     try:
         from lib.portfolio import load_portfolio_config
-        cfg = (config if config is not None else load_portfolio_config()).get("execution") or {}
+        cfg = config if config is not None else load_portfolio_config()
     except Exception as e:
         # mid-write read (the web listener rewrites portfolio_config.json) —
         # defer the leg (None → skip) instead of trading a WRONG style once
         logging.warning(f"[execute] execution config unreadable ({e}) — leg deferred")
         return None
-    top = max(contributors, key=lambda c: abs(float(c.get("contribution", 0) or 0)))
-    spec = cfg.get(top.get("strategy"))
-    return spec if isinstance(spec, dict) else {"type": "market"}
+    return portfolio_execution(cfg)
 
 
 def _venue_min_slice_usd(symbol, floor=_MIN_SLICE_USD):
@@ -563,6 +724,48 @@ def _venue_min_slice_usd(symbol, floor=_MIN_SLICE_USD):
     return _venue_sizes_usd(symbol, floor)[0]
 
 
+def _paper_tw_sizes(vid, order, env, sym, floor):
+    """A TW stock on paper: its diffs are TWD, not USD, and it trades whole
+    shares. (floor in TWD, one share), the entry gate at 1.05 shares like a
+    lot — else a residual under one share is re-sent, floored to 0, every
+    round. No rate: one share alone. None for anything else."""
+    if vid != "paper":
+        return None
+    try:
+        from lib.paper_data import is_tw_stock, usd_rate
+    except ImportError:
+        return None
+    if not is_tw_stock(sym):
+        return None
+    share = float(order.get_spot_price(env, sym))
+    try:
+        floor_twd = floor * usd_rate("TWD", env)
+    except Exception:
+        floor_twd = 0.0
+    return max(floor_twd, share * 1.05), share
+
+
+def _paper_tw_reduce_gate(symbol, floor):
+    """The partial-reduce gate for a paper TW stock: the entry gate (≈ 1.05
+    shares). Shares are floored, so a shrink under one share is sent and
+    floored to 0 every round — the half-lot gate other venues use would let
+    those through. A whole-position close never asks this (it has its own
+    gate). None for anything else, or when it can't be told."""
+    try:
+        from lib import venue_wiring as vw
+        from lib.portfolio import split_key
+        env = vw.read_env()
+        vid = vw.detect_venue(env)
+        if vid != "paper":
+            return None
+        import importlib as _il
+        tw = _paper_tw_sizes(vid, _il.import_module("lib.order_paper"), env, split_key(symbol)[0], floor)
+        return tw[0] if tw else None
+    except Exception as e:
+        logging.warning(f"[execute] TW reduce gate unavailable for {symbol} ({e})")
+        return None
+
+
 def _venue_sizes_usd(symbol, floor):
     """(min slice USD, one LOT USD) off one venue round trip — the reconciler
     gates its two sides off these and must not pay two mark lookups for them.
@@ -578,14 +781,18 @@ def _venue_sizes_usd(symbol, floor):
         vid = vw.detect_venue(env)
         if not vid:
             return floor, 0.0
-        order = _il.import_module(f"lib.order_{vid}")
+        order = _il.import_module(f"lib.order_{venue_of(vid)}")
         sym, market = split_key(symbol)
+        tw = _paper_tw_sizes(vid, order, env, sym, floor)
+        if tw is not None:
+            return tw
         if market == "spot":
             return floor, 0.0  # spot minimums are far below the floor everywhere we ship
         r = order.get_contract_rules(env, sym)
         mark = float(order.get_mark_price(env, sym))
-        min_qty_usd = (float(r.get("min_qty") or 0)
-                       * float(r.get("contract_value") or 1) * mark)
+        # min_qty is BASE units on every lib (OKX min_sz × ct_val, Gate min contracts ×
+        # multiplier): × contract_value again priced OKX DOGE's minimum at $836, not $10
+        min_qty_usd = float(r.get("min_qty") or 0) * mark
         # 1.05 is a STALE-MARK buffer, not a placement-slippage one: this
         # value is cached by the caller (manager/reconciler, up to
         # MIN_ORDER_TTL_S) while the gap compared against it is priced now, so
@@ -612,7 +819,7 @@ def _venue_sizes_usd(symbol, floor):
     return entry, lot_usd
 
 
-def _fallback_market(symbol, reason, signed_diff, asset_spec, reduce_only, exchange):
+def _fallback_market(symbol, reason, signed_diff, asset_spec, reduce_only, exchange, contributors=None):
     """The user picked a style we cannot run. Doing nothing strands the
     position; silently doing market instead is the worse silence — so market
     order + a loud Telegram, every time it happens."""
@@ -629,7 +836,8 @@ def _fallback_market(symbol, reason, signed_diff, asset_spec, reduce_only, excha
     except Exception:
         pass
     from lib.venue_wiring import auto_place_order
-    return auto_place_order(symbol, signed_diff, asset_spec, reduce_only, exchange)
+    return auto_place_order(symbol, signed_diff, asset_spec, reduce_only, exchange,
+                            contributors=contributors)
 
 
 def dispatch_order(symbol, signed_diff, asset_spec=None, reduce_only=False,
@@ -642,7 +850,7 @@ def dispatch_order(symbol, signed_diff, asset_spec=None, reduce_only=False,
     real failure. Async executions report their own fills to Telegram,
     manager/twap/*.jsonl and manager/orders.jsonl on completion.
     """
-    from lib.venue_wiring import auto_place_order
+    from lib.venue_wiring import auto_place_order, instrument_gate
 
     key = str(symbol)
     new_sign = 1 if signed_diff > 0 else -1
@@ -710,26 +918,38 @@ def dispatch_order(symbol, signed_diff, asset_spec=None, reduce_only=False,
     # currency (_venue_min_slice_usd, chase re-posts at a USD unit), so TWAP /
     # chase / custom would slice a lot count as dollars.
     if (asset_spec or {}).get("type") in ("futures_contracts", "shares"):
-        return auto_place_order(symbol, signed_diff, asset_spec, reduce_only, exchange)
+        return auto_place_order(symbol, signed_diff, asset_spec, reduce_only, exchange,
+                                contributors=contributors)
+    # a close under HALT holds a thread-local close pass (lib/guard.halt_close_pass):
+    # an executor thread would not carry it and would stop at its first slice
+    from lib import guard
+    if reduce_only and guard.halted() and guard.halt_closes_allowed():
+        return auto_place_order(symbol, signed_diff, asset_spec, reduce_only, exchange,
+                                contributors=contributors)
 
+    # before any style launches a thread: refused here, the failure reaches reconcile's
+    # order-error notice (one per cooldown), not a per-round executor crash
+    instrument_gate(symbol, reduce_only, contributors)
     spec = resolve_execution(contributors)
     if spec is None:  # config mid-write — skip, the next round re-reads
         return False
     stype = str(spec.get("type", "market"))
 
     if stype == "market":
-        return auto_place_order(symbol, signed_diff, asset_spec, reduce_only, exchange)
+        return auto_place_order(symbol, signed_diff, asset_spec, reduce_only, exchange,
+                                contributors=contributors)
 
     if stype == "twap":
         try:
             duration_min = min(max(int(spec.get("duration_min")), 1), 1440)
         except (TypeError, ValueError):
             return _fallback_market(symbol, f"bad twap duration {spec.get('duration_min')!r}",
-                                    signed_diff, asset_spec, reduce_only, exchange)
+                                    signed_diff, asset_spec, reduce_only, exchange, contributors)
         n_slices = int(min(duration_min, abs(signed_diff) // _venue_min_slice_usd(symbol)))
         if n_slices <= 1:
             # too small to slice — a straight market order IS its TWAP
-            return auto_place_order(symbol, signed_diff, asset_spec, reduce_only, exchange)
+            return auto_place_order(symbol, signed_diff, asset_spec, reduce_only, exchange,
+                                    contributors=contributors)
         return _launch(key, f"twap:{duration_min}m", _twap_thread,
                        (symbol, signed_diff, asset_spec, reduce_only, exchange,
                         contributors, duration_min, n_slices),
@@ -741,10 +961,10 @@ def dispatch_order(symbol, signed_diff, asset_spec=None, reduce_only=False,
             tools = auto_limit_toolkit(symbol, reduce_only=reduce_only)
         except Exception as e:
             return _fallback_market(symbol, f"limit toolkit failed: {e}",
-                                    signed_diff, asset_spec, reduce_only, exchange)
+                                    signed_diff, asset_spec, reduce_only, exchange, contributors)
         if tools is None:
             return _fallback_market(symbol, "venue has no limit layer yet",
-                                    signed_diff, asset_spec, reduce_only, exchange)
+                                    signed_diff, asset_spec, reduce_only, exchange, contributors)
         return _launch(key, "chase", _chase_thread,
                        (symbol, signed_diff, asset_spec, reduce_only, exchange,
                         contributors, tools),
@@ -755,11 +975,11 @@ def dispatch_order(symbol, signed_diff, asset_spec=None, reduce_only=False,
         module = str(spec.get("module") or "")
         if not re.fullmatch(r"[a-z0-9_]{1,64}", module):
             return _fallback_market(symbol, f"bad custom module name {module!r}",
-                                    signed_diff, asset_spec, reduce_only, exchange)
+                                    signed_diff, asset_spec, reduce_only, exchange, contributors)
         path = os.path.join(_EXECUTORS_DIR, module + ".py")
         if not os.path.isfile(path):
             return _fallback_market(symbol, f"{path} not found",
-                                    signed_diff, asset_spec, reduce_only, exchange)
+                                    signed_diff, asset_spec, reduce_only, exchange, contributors)
         try:
             mspec = importlib.util.spec_from_file_location(f"executors.{module}", path)
             mod = importlib.util.module_from_spec(mspec)
@@ -767,14 +987,14 @@ def dispatch_order(symbol, signed_diff, asset_spec=None, reduce_only=False,
             fn = getattr(mod, "execute")
         except Exception as e:
             return _fallback_market(symbol, f"custom executor {module} failed to load: {e}",
-                                    signed_diff, asset_spec, reduce_only, exchange)
+                                    signed_diff, asset_spec, reduce_only, exchange, contributors)
         return _launch(key, f"custom:{module}", _custom_thread,
                        (symbol, signed_diff, asset_spec, reduce_only, exchange,
                         contributors, module, fn),
                        signed_diff, reduce_only, deadline_s=24 * 3600)
 
     return _fallback_market(symbol, f"unknown execution type {stype!r}",
-                            signed_diff, asset_spec, reduce_only, exchange)
+                            signed_diff, asset_spec, reduce_only, exchange, contributors)
 
 
 def _reap_own(key):
@@ -812,6 +1032,21 @@ def _sold_kw(venue_seen):
     return {"sold": venue_seen.get("base", 0.0)} if venue_seen.get("book") else {}
 
 
+_UNKNOWN_STOP = "order outcome unknown"
+# the reasons a chase stops on without an order error: 暫停, machine-restart stop, account hold,
+# an order parked with an unknown outcome (its P1 is the park's own row)
+_CHASE_STOPS = ("state/HALT set", "machine restarted", "exchange account unconfirmed",
+                _UNKNOWN_STOP)
+
+
+def _is_outcome_unknown(e):
+    try:
+        from lib.unconfirmed import OrderOutcomeUnknown
+    except ImportError:
+        return False
+    return isinstance(e, OrderOutcomeUnknown)
+
+
 def _account_held(exchange):
     """lib.guard.account_held for the venue this order goes to (the auto-wired
     one when the leg names none) — checked before each child order, closes
@@ -827,8 +1062,33 @@ def _account_held(exchange):
     return bool(venue) and guard.account_held(str(venue).lower())
 
 
+def _place_or_park(symbol, signed, asset_spec, reduce_only, exchange, contributors, stop,
+                   why=None, **kw):
+    """auto_place_order for the async styles. An order whose outcome is unknown
+    (lib/unconfirmed.OrderOutcomeUnknown) is parked — or HALTs when it cannot be — and the
+    whole execution stops: treating it as a failed slice would book it as unfilled and the
+    completion re-diff would send it again (audit v034 P1-2)."""
+    from lib.venue_wiring import auto_place_order
+    try:
+        return auto_place_order(symbol, signed, asset_spec, reduce_only, exchange,
+                                contributors=contributors, **kw)
+    except Exception as e:
+        try:
+            from lib.unconfirmed import OrderOutcomeUnknown
+        except ImportError:
+            raise e
+        if not isinstance(e, OrderOutcomeUnknown):
+            raise
+        from lib.portfolio import park_or_halt
+        got = park_or_halt(symbol, exchange, e, signed, reduce_only, asset_spec, contributors)
+        if why is not None:
+            why["stop"] = "unknown"
+        stop.set()
+        raise RuntimeError(f"order outcome unknown — {got}, stopping execution") from e
+
+
 def _make_slice_fn(symbol, asset_spec, reduce_only, exchange, side, stop, venue_seen,
-                   why=None):
+                   why=None, contributors=None):
     """USD-denominated market slice via the venue wiring. fill_qty is returned
     in USD (not base units) so run_twap's target/filled accounting stays in
     one currency. `why` (optional dict) records the stop reason so the caller
@@ -843,7 +1103,6 @@ def _make_slice_fn(symbol, asset_spec, reduce_only, exchange, side, stop, venue_
     ['writeoff'] carries the wiring's verdict on a remainder, applied by _finish."""
     from lib import guard
     from lib.venue_wiring import auto_place_order
-    is_entry = not reduce_only
 
     def _slice(_sym, _side, usd):
         if stop.is_set():
@@ -854,7 +1113,7 @@ def _make_slice_fn(symbol, asset_spec, reduce_only, exchange, side, stop, venue_
                 why["stop"] = "restart"
             stop.set()
             raise RuntimeError("machine restarted — stopping execution until 啟動下單")
-        if is_entry and guard.halted():
+        if guard.halted():  # a full freeze: a reduce stops at its next slice too
             if why is not None:
                 why["stop"] = "halt"
             stop.set()
@@ -867,8 +1126,8 @@ def _make_slice_fn(symbol, asset_spec, reduce_only, exchange, side, stop, venue_
             stop.set()
             raise RuntimeError("exchange account unconfirmed — stopping execution")
         signed = usd if side == "buy" else -usd
-        placed = auto_place_order(symbol, signed, asset_spec, reduce_only, exchange,
-                                  **_sold_kw(venue_seen))
+        placed = _place_or_park(symbol, signed, asset_spec, reduce_only, exchange, contributors,
+                                stop, why, **_sold_kw(venue_seen))
         if isinstance(placed, dict) and placed.get("writeoff"):
             venue_seen["writeoff"] = placed["writeoff"]
             if not float(placed.get("executed_qty") or 0):
@@ -896,7 +1155,8 @@ def _make_slice_fn(symbol, asset_spec, reduce_only, exchange, side, stop, venue_
 
 def _finish(symbol, signed_diff, asset_spec, reduce_only, exchange, contributors,
             style, filled_usd, vwap, aborted, below_min=False,
-            already_reported=False, filled_base=None, writeoff=None, netted_qty=0.0):
+            already_reported=False, filled_base=None, writeoff=None, netted_qty=0.0,
+            halted=False):
     """Async completion: one orders.jsonl entry (the web 交易歷史 source of
     truth) mirroring the synchronous reconcile entry shape.
 
@@ -915,7 +1175,10 @@ def _finish(symbol, signed_diff, asset_spec, reduce_only, exchange, contributors
     leg's notional is rebuilt from base × vwap. `writeoff` is the wiring's
     verdict that what is left of a full close can never be sold: applied
     here, AFTER the fill is logged (the zero row is a cutoff). Off, neither
-    argument is read."""
+    argument is read.
+
+    halted=True (or the stop's reason, _CHASE_STOPS): the user's 暫停, a machine-restart stop or
+    an account hold stopped it; a zero fill then is that stop, not an order error."""
     from lib.portfolio import _append_reconciler_log, _record_order_error
     # files reach a machine one at a time: beside a lib.portfolio from before
     # the quantity book this must still log the fill exactly as it used to
@@ -931,6 +1194,9 @@ def _finish(symbol, signed_diff, asset_spec, reduce_only, exchange, contributors
         if below_min:
             logging.info(f"[execute] {symbol} {style}: nothing the venue would "
                          f"accept at this size — skipped")
+        elif halted:
+            logging.info(f"[execute] {symbol} {style}: stopped "
+                         f"({halted if isinstance(halted, str) else 'state/HALT set'}) before any fill")
         elif already_reported:
             # The caller's crash path already recorded the venue's OWN message,
             # which is the one worth reading. Adding "no slices filled" on top
@@ -994,7 +1260,7 @@ def _twap_thread(symbol, signed_diff, asset_spec, reduce_only, exchange,
         summary = run_twap(
             symbol, side, total, duration_min, n_slices,
             _make_slice_fn(symbol, asset_spec, reduce_only, exchange, side, stop,
-                           venue_seen, why),
+                           venue_seen, why, contributors=contributors),
             twap_key, signal_price=_venue_mark_price(symbol),
             send_telegram_fn=notify, stop_event=stop, notify_slices=False)
         filled = float(summary.get("total_filled") or 0)
@@ -1005,9 +1271,9 @@ def _twap_thread(symbol, signed_diff, asset_spec, reduce_only, exchange,
         # remainder instead of an abort/re-dispatch loop that never converges.
         remaining = total - filled
         if why.get("stop") == "below_min" and remaining > _RESIDUAL_USD:
-            placed = auto_place_order(symbol, remaining if signed_diff > 0 else -remaining,
-                                      asset_spec, reduce_only, exchange,
-                                      **_sold_kw(venue_seen))
+            placed = _place_or_park(symbol, remaining if signed_diff > 0 else -remaining,
+                                    asset_spec, reduce_only, exchange, contributors, stop, why,
+                                    **_sold_kw(venue_seen))
             if isinstance(placed, dict):
                 if placed.get("writeoff"):
                     venue_seen["writeoff"] = placed["writeoff"]
@@ -1029,7 +1295,8 @@ def _twap_thread(symbol, signed_diff, asset_spec, reduce_only, exchange,
                 contributors, style, filled, vwap, aborted,
                 below_min=why.get("stop") == "below_min",
                 filled_base=venue_seen.get("base"), writeoff=venue_seen.get("writeoff"),
-                netted_qty=venue_seen.get("netted", 0.0))
+                netted_qty=venue_seen.get("netted", 0.0),
+                halted="order outcome unknown" if why.get("stop") == "unknown" else False)
     except Exception as e:
         logging.error(f"[execute] {key} {style} crashed: {e}")
         from lib.portfolio import _record_order_error
@@ -1068,8 +1335,23 @@ def _twap_thread(symbol, signed_diff, asset_spec, reduce_only, exchange,
 
 
 _CHASE_POLL_S = 1.0        # status/BBO re-check cadence while a limit rests
+# 暫停 / restart-stop re-check while a limit rests: a stat() per tick, so a paused
+# order is pulled within this, not at the next status poll (OKX demo filled one
+# inside that second, testnet 0.1.27 F6)
+_HALT_POLL_S = 0.05
 _CHASE_TIMEOUT_S = 45.0    # total chase window; the remainder then goes market
 _CHASE_MAX_REPLACES = 20   # cancel-replace budget (thin books re-quote fast)
+
+
+def _rest_wait(stop, seconds):
+    """stop.wait(seconds) that returns as soon as HALT or the restart stop lands."""
+    from lib import guard
+    end = time.monotonic() + seconds
+    while not stop.is_set() and not guard.halted() and not guard.restart_stopped():
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        stop.wait(min(_HALT_POLL_S, left))
 
 
 def _chase_thread(symbol, signed_diff, asset_spec, reduce_only, exchange,
@@ -1136,6 +1418,28 @@ def _chase_thread(symbol, signed_diff, asset_spec, reduce_only, exchange,
     # terminal on a successful cancel (may mean filled-first — _account
     # reads the fills either way)
 
+    def _park_post(e, usd):
+        """A limit post whose answer was lost may be resting on the book: parked first (the
+        record a fill is booked from, and nothing re-posts over it), then cancelled by our
+        client id. The cancel's answer proves nothing (an order not yet visible also reads
+        as gone) — the park's query settles what filled."""
+        from lib.portfolio import park_or_halt
+        if is_entry:
+            e.netted_room = max(0.0, room - sum(f["base"] for f in fills))
+        got = park_or_halt(symbol, tools.get("venue") or exchange, e, usd if buy else -usd,
+                           reduce_only, asset_spec, contributors, limit=True)
+        cid = getattr(e, "client_order_id", None)
+        logging.warning(f"[execute] {key} chase: limit post outcome unknown ({cid}) — {got}")
+        if not cid or "cancel_cid" not in tools:
+            return
+        for _ in range(2):
+            try:
+                tools["cancel_cid"](cid)
+                return
+            except Exception as ce:
+                logging.warning(f"[execute] {key} chase: cancel by client id {cid} failed ({ce})")
+                time.sleep(1.0)
+
     def _retire(oid):
         """Cancel + CONFIRM terminal. True only when the venue says the order
         is dead/filled — re-posting while the old order may still rest is the
@@ -1170,7 +1474,7 @@ def _chase_thread(symbol, signed_diff, asset_spec, reduce_only, exchange,
                 stop.set()
                 reason = "machine restarted"
                 break
-            if is_entry and guard.halted():
+            if guard.halted():
                 stop.set()
                 reason = "state/HALT set"
                 break
@@ -1181,7 +1485,16 @@ def _chase_thread(symbol, signed_diff, asset_spec, reduce_only, exchange,
             bid, ask = tools["bbo"]()
             px = bid if buy else ask
             seen["base"] = sum(f["base"] for f in fills)
-            placed = tools["place"](remaining, px, None, buy, **_sold_kw(seen))
+            try:
+                placed = tools["place"](remaining, px, None, buy, **_sold_kw(seen))
+            except Exception as e:
+                if not _is_outcome_unknown(e):
+                    raise
+                _park_post(e, remaining)
+                # no re-post, no market remainder, no kick: the parked order may still rest
+                reason, aborted, cancel_uncertain = _UNKNOWN_STOP, True, True
+                stop.set()
+                break
             if placed is False:
                 reason = "below venue minimum"
                 below_min = True
@@ -1202,10 +1515,14 @@ def _chase_thread(symbol, signed_diff, asset_spec, reduce_only, exchange,
             active_oid = oid
 
             while not stop.is_set() and time.time() < deadline:
-                stop.wait(_CHASE_POLL_S)
+                _rest_wait(stop, _CHASE_POLL_S)
                 if guard.restart_stopped():
                     stop.set()  # the resting order is cancelled right below
                     reason = "machine restarted"
+                    break
+                if guard.halted():
+                    stop.set()  # cancelled right below; a fill before the cancel lands is booked like any fill
+                    reason = "state/HALT set"
                     break
                 if _account_held(tools.get("venue") or exchange):
                     stop.set()  # cancelled right below; a cancel is not an order
@@ -1252,9 +1569,16 @@ def _chase_thread(symbol, signed_diff, asset_spec, reduce_only, exchange,
         remaining = max(0.0, total - sum(f["fill_qty"] for f in fills))
         if remaining > _RESIDUAL_USD and not stop.is_set() and not cancel_uncertain:
             seen["base"] = sum(f["base"] for f in fills)
-            placed = auto_place_order(symbol, remaining if buy else -remaining,
-                                      asset_spec, reduce_only, exchange,
-                                      **_sold_kw(seen))
+            why = {}
+            try:
+                placed = _place_or_park(symbol, remaining if buy else -remaining,
+                                        asset_spec, reduce_only, exchange, contributors, stop,
+                                        why, **_sold_kw(seen))
+            except RuntimeError:
+                if why.get("stop") != "unknown":
+                    raise
+                placed = None  # parked by _place_or_park: its row is the P1, not a crash
+                reason, aborted, cancel_uncertain = _UNKNOWN_STOP, True, True
             if isinstance(placed, dict):
                 if placed.get("writeoff"):
                     seen["writeoff"] = placed["writeoff"]
@@ -1277,6 +1601,31 @@ def _chase_thread(symbol, signed_diff, asset_spec, reduce_only, exchange,
                    f"${filled:,.2f}/${total:,.2f} {symbol} | VWAP={vwap}{tail}")
         else:
             logging.info(f"[execute] {key} chase ended with no fills ({reason})")
+    except guard.Halted as e:
+        # 暫停 landed between the halted() check and a (re-)post or the market
+        # remainder: the guard refused the order, which is the pause working —
+        # stop like the halted() branches do, no error notice, no order error.
+        stop.set()
+        # which stop it was, read in the loop's own order (lib/guard raises Halted for all three)
+        if guard.restart_stopped():
+            reason = "machine restarted"
+        elif not guard.halted() and _account_held(tools.get("venue") or exchange):
+            reason = "exchange account unconfirmed"
+        else:
+            reason = "state/HALT set"
+        logging.info(f"[execute] {key} chase stopped: {reason} ({e})")
+        if active_oid is not None:
+            if _retire(active_oid):
+                _account(active_oid)
+            else:
+                cancel_uncertain = True
+                notify(f"⚠️ {symbol}: chase could not confirm its resting order "
+                       f"was cancelled — restart the reconciler to sweep it if it lingers")
+        filled = sum(f["fill_qty"] for f in fills)
+        if filled > 0:
+            vwap = round(sum(f["fill_price"] * f["fill_qty"] for f in fills) / filled, 8)
+            notify(f"Chase done: {'BUY' if buy else 'SELL'} "
+                   f"${filled:,.2f}/${total:,.2f} {symbol} | VWAP={vwap} ({reason})")
     except Exception as e:
         crashed = True
         logging.error(f"[execute] {key} chase crashed: {e}")
@@ -1315,6 +1664,7 @@ def _chase_thread(symbol, signed_diff, asset_spec, reduce_only, exchange,
             _finish(symbol, signed_diff, asset_spec, reduce_only, tools.get("venue"),
                     contributors, "chase", filled, vwap, aborted or crashed,
                     below_min=below_min, already_reported=crashed,
+                    halted=reason if reason in _CHASE_STOPS else False,
                     filled_base=sum(f.get("book", f["base"]) for f in fills),
                     writeoff=seen.get("writeoff"),
                     netted_qty=min(room, sum(f["base"] for f in fills)))
@@ -1385,7 +1735,7 @@ def _custom_thread(symbol, signed_diff, asset_spec, reduce_only, exchange,
     why = {}
     total = abs(round(signed_diff, 2))
     raw_slice = _make_slice_fn(symbol, asset_spec, reduce_only, exchange, side, stop,
-                               venue_seen, why)
+                               venue_seen, why, contributors=contributors)
 
     def _tracked(_s, _d, usd):
         # a buggy executor looping "to be safe" must not build N× the order —
@@ -1418,7 +1768,8 @@ def _custom_thread(symbol, signed_diff, asset_spec, reduce_only, exchange,
                     contributors, style, filled, vwap, aborted or stop.is_set(),
                     filled_base=venue_seen.get("base"),
                     netted_qty=venue_seen.get("netted", 0.0),
-                    writeoff=venue_seen.get("writeoff"))
+                    writeoff=venue_seen.get("writeoff"),
+                    halted="order outcome unknown" if why.get("stop") == "unknown" else False)
             notify(f"Executor {module} done: {side.upper()} "
                    f"${filled:,.2f}/${total:,.2f} {symbol} | VWAP={vwap}")
         except Exception as e:

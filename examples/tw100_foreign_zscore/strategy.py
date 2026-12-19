@@ -3,8 +3,8 @@
 # Universe: Taiwan 100 stocks across sectors
 # Signal:   外資買超 time-series z-score → positive z → proportional weight
 # Rebalance: weekly (first trading day of each ISO week)
-# Data wait: prices and flows come from Blave through `*_batch` calls — minutes even when nothing is cached, not
-#           the ~36 s per stock-year of the per-stock free fetchers; tell the user before running.
+# Data wait: prices and flows come through `*_batch` calls (prices Blave CDN first) — minutes even when nothing
+#           is cached, not the ~36 s per stock-year of the exchange-path fallback; tell the user before running.
 
 import sys
 from pathlib import Path
@@ -15,7 +15,7 @@ STRATEGY_NAME = "tw100_foreign_zscore"
 INTERVAL      = "1d"
 START         = "2010-01-01"
 END           = None
-FEE           = 0.003        # 單邊(per side):手續費 0.1425% ×2 + 證交稅 0.3%(賣方)平均 ≈ 0.29%
+FEE           = 0.005        # 單邊(per side):Blave 台股預設 0.5%,已含手續費、證交稅、滑價(偏保守,references/trading-costs.md)
 
 ACCUM_WINDOW   = 40
 ZSCORE_WINDOW  = 252         # 標準化視窗：1 年

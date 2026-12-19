@@ -48,10 +48,14 @@ import tempfile
 import time
 import traceback
 
+import paper_market
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-MATRIX = os.path.join(os.path.dirname(ROOT), ".claude", "output", "specs",
-                      "paper-scenario-matrix-2026-09-23.md")
+# The matrix lives outside this repo (monorepo root, not in git). A worktree elsewhere points at it with
+# BLAVE_SPECS_DIR=<monorepo>/.claude/output/specs; unset = the monorepo layout. Read-only either way.
+SPECS_DIR = os.environ.get("BLAVE_SPECS_DIR") or os.path.join(os.path.dirname(ROOT), ".claude", "output", "specs")
+MATRIX = os.path.join(SPECS_DIR, "paper-scenario-matrix-2026-09-23.md")
 CHILD_TIMEOUT_S = 150
 
 SCEN = {}
@@ -82,6 +86,7 @@ def scenario(sid, both_modes=False):
 
 MARKS = {"BTCUSDT": 50000.0, "ETHUSDT": 2000.0, "SOLUSDT": 100.0, "DOGEUSDT": 0.2,
          "TMF": 20000.0}
+TWD_PER_USD = 32.0
 
 TRADE_SRC = '''STRATEGY_NAME = {name!r}
 SYMBOL = {symbol!r}
@@ -171,6 +176,10 @@ class World:
         _data.fetch_kline = _no_kline
         self.rec = None
         self.marks(**MARKS)
+        # TMF money is TWD on a USD account: the rate rides the same on-disk
+        # channel the fills read (lib/paper_data.usd_rate), never the network
+        json.dump({"rates": {"TWD": TWD_PER_USD}, "ts": int(time.time())},
+                  open("state/paper_fx.json", "w"))
         self._load_reconciler()
 
     # ── checks ──
@@ -268,6 +277,11 @@ class World:
         rec = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(rec)
         rec._raw_send = self.tg.append
+        # the scenarios read self.tg right after an action: deliver inline here (the queue and its
+        # thread are tests/check_reconciler_tg_async.py's)
+        # (an older reconciler — tests/check_version_matrix's "lib old" cells — has no queue: it sends inline already)
+        if hasattr(rec, "_tg_deliver"):
+            rec.send_telegram = rec._tg_deliver
         self.rec = rec
 
     def restart_process(self):
@@ -278,6 +292,7 @@ class World:
         pf._baseline_wait = None
         pf._pending_seen.clear()
         pf._unconfigured_logged = False
+        pf._wait_state_loaded = False
         self.vw._SPOT_LEGACY_SAID.clear()
         self.guard._halt_flag = False
         self._load_reconciler()
@@ -457,7 +472,7 @@ class World:
         stopped = pr.restart_stop(hb, cfg if isinstance(cfg, dict) else {}, pr.venues())
         return {"self_ledger": pr.own_positions_only(cfg, hb, last),
                 "portfolio_configured": pr.portfolio_configured(cfg_path, hb, last),
-                "halt": pr.halt_state(), "stopped": stopped, "account_guard": pr.account_guard(),
+                "halt": pr.halt_state(hb, last), "stopped": stopped, "account_guard": pr.account_guard(),
                 "alive": pr._fresh(hb) and stopped is None,
                 "last": last or {}, "order_errors": self.order_errors(),
                 "states": pr.strategy_states(), "can_wait_start": pr._workspace_has_signal_gate(),
@@ -531,8 +546,12 @@ class World:
                 return err(req, 401, "50113", "Invalid signature.")
             return None
 
+        market = requests.adapters.HTTPAdapter.send  # paper's market answers (tests/paper_market.py)
+
         def send(adapter, req, **kw):
             url = req.url.split("?")[0]
+            if url == "https://fapi.binance.com/fapi/v1/ticker/price" or "/studio/market/twfutures/ohlcv/" in url:
+                return market(adapter, req, **kw)
             hits.append((req.method, url))
             if down or not url.startswith("https://www.okx.com/"):
                 raise requests.exceptions.ConnectionError(f"[canned] {url} cannot be reached")
@@ -953,7 +972,9 @@ def am08(w):
 def am09(w):
     w.fresh(signals={})
     w.eq(w.settle(), [], "funded but no state.json yet: nothing")
-    w.check(B not in w.snap().get("target", {}), "no target row")
+    row = w.snap().get("target", {}).get(B) or {}
+    w.check(not row.get("size") and not row.get("gated") and row.get("frozen") == 0 and "a1" in (row.get("awaiting") or {}),
+            f"its key waits for its first signal: a size-0 window target, nothing frozen, awaiting a1 (lib first_signal_wait) ({row})")
     w.check("needs_baseline" not in w.snap(), "not a baseline wait either")
 
 
@@ -1032,9 +1053,15 @@ def tc06(w):
     w.sig("a1", 2)
     w.eq(w.settle(), [], "HALT: entry legs denied")
     w.check(len(w.audit("order_denied_halt")) >= 1, "…audited as order_denied_halt")
-    w.check((w.report()["halt"].get("blocked") or 0) >= 1, "report halt.blocked counts it")
+    h = w.report()["halt"]
+    w.check((h.get("blocked") or 0) >= 1, "report halt.blocked counts it")
+    w.check(h.get("freeze") is True and h.get("holds_all") is True,
+            f"report: a freezing reconciler, so the page says nothing goes out ({h})")
     w.sig("a1", 0)
-    w.eq(w.settle(), [(B, "sell", 0.02, True)], "HALT: the close still goes out")
+    w.eq(w.settle(), [], "HALT (a full freeze): the close waits too")
+    w.eq(w.paper_pos(), {B: 0.02}, "…the position is untouched")
+    w.start()
+    w.eq(w.settle(), [(B, "sell", 0.02, True)], "啟動下單: the exit goes out")
 
 
 @scenario("TC-07")
@@ -1042,10 +1069,11 @@ def tc07(w):
     _long(w)
     w.cmd("halt", reason="user")
     w.sig("a1", -1)
-    w.eq(w.settle(), [(B, "sell", 0.02, True)], "HALT × flip: close leg fills, opening leg denied")
-    last = w.orders_log()[-1]
-    w.check(last.get("failed") is True and len(last["legs"]) == 1, "logged failed:true with the close leg")
-    w.eq((w.book(), w.paper_pos()), ({}, {}), "flat, not short")
+    w.eq(w.settle(), [], "HALT × flip: not even the close leg goes out")
+    w.eq((w.book(), w.paper_pos()), ({B: (0.02, 1000.0)}, {B: 0.02}), "still long, untouched")
+    w.start()
+    w.eq(w.settle(), [(B, "sell", 0.02, True), (B, "sell", 0.02, False)],
+         "啟動下單: the flip runs close first, then opens")
 
 
 @scenario("TC-08")
@@ -1112,20 +1140,23 @@ def tc11(w):
 def tc12(w):
     _long(w)
     seed0 = w.seed()
-    r = w.cmd("credentials_remove", env=PAPER_KEYS)
+    r = w.cmd("credentials_remove", env=PAPER_KEYS, clear_book=True)
     w.check("credentials_remove" in str(r), f"unbind ({r})")
     h = w.halt_info() or {}
     w.check("unbound" in h.get("reason", ""), f"HALT: {h.get('reason')}")
     w.eq(w.sup["running"], False, "daemon stopped")
     cfg = json.load(open("manager/portfolio_config.json"))
-    w.eq((cfg["amounts"], cfg["exchanges"]), ({}, {}), "membership cleared")
+    w.eq((sorted(cfg["amounts"]), set(cfg["exchanges"].values())), (["a1"], {""}),
+         "members and amounts kept, routing blanked (Wei 10-14)")
     seed = w.seed()
-    w.check(seed.get("seeded_at") == seed0.get("seeded_at") and not seed.get("venue_reset"),
-            "the book is kept: it is per venue (a rebind decides — TC-13)")
-    w.eq(w.book(), {B: (0.02, 1000.0)}, "the bot's 0.02 is still in paper's book")
-    w.check((seed.get("venue_account") or {}).get("paper", {}).get("id"),
-            "…and the account it was built on stays recorded (the exchange's id, not the key)")
-    w.eq(w.paper_pos(B), 0.02, "…and still on the paper ledger file")
+    w.check(seed.get("seeded_at") == seed0.get("seeded_at")
+            and seed.get("own_only_basis") == seed0.get("own_only_basis")
+            and "paper" in (seed.get("venue_reset") or {}),
+            "the book is emptied (venue_reset, Wei 11-06); seeded_at and own_only_basis kept")
+    w.eq(w.book(), {}, "paper's book is empty: the 0.02 left on the account is the user's now")
+    w.check(not (seed.get("venue_account") or {}).get("paper"),
+            "…and the account it was built on is forgotten")
+    w.eq(w.paper_pos(B), 0.02, "…nothing closed: the 0.02 is still on the paper ledger file")
     w.eq(json.load(open("manager/credentials.ui.json"))["ids"], [], "manifest empty")
     w.eq(w.round(), "down", "no reconciler runs")
 
@@ -1163,7 +1194,7 @@ OKX_CONFIG = ("GET", "https://www.okx.com/api/v5/account/config")
 def tc15(w):
     _long(w)
     hits = w.okx_answers()  # a key that may read and trade, not withdraw
-    r = w.cmd("credentials", env=OKX_KEYS)
+    r = w.cmd("credentials", env=OKX_KEYS, clear_book=True)  # ignored on a bind
     w.check(isinstance(r, dict), f"bind okx over paper ({r})")
     w.check(bool(hits) and set(hits) == {OKX_CONFIG},
             f"the bind asked OKX for the key's permissions, and nothing else ({sorted(set(hits))})")
@@ -1175,7 +1206,7 @@ def tc15(w):
             f"eviction halts: {h.get('reason')}")
     w.eq(json.load(open("manager/portfolio_config.json"))["exchanges"], {"a1": ""},
          "routing to the evicted venue cleared")
-    w.eq(w.book(venue="paper"), {B: (0.02, 1000.0)}, "paper's book untouched (books are per venue)")
+    w.eq(w.book(venue="paper"), {B: (0.02, 1000.0)}, "paper's book untouched: a bind never empties the venue it evicts (Wei 11-06)")
     w.eq(w.book(venue="okx"), {}, "okx's book starts empty")
 
 
@@ -1451,7 +1482,6 @@ def _bind_refused(w, answers, code, what, env=None):
     w.check(isinstance(r, ValueError) and str(r).startswith(code + ": ") and "not saved" in str(r),
             f"{what}: refused with {code} ({r})")
     w.check(not any(v in str(r) for v in env.values()), "no key value in the refusal")
-    w.check(OKX_CONFIG in hits, f"OKX was asked for the key's permissions ({sorted(set(hits))})")
     after = _bind_files()
     w.eq([p for p in BIND_WATCHED if after[p] != before[p]], [],
          ".env, routing, manifest, book seed, paper ledger: byte-identical")
@@ -1475,31 +1505,109 @@ def _paper_goes_on(w):
 
 @scenario("TC-38", both_modes=True)
 def tc38(w, local):
+    """A key that may withdraw binds since the withdrawal gate was dropped (Wei 2026-10-15)."""
     _paper_long_on(w, local)
-    _bind_refused(w, {"perm": "read_only,withdraw,trade"}, "WITHDRAW_ENABLED",
-                  "a key that may withdraw")
-    _paper_goes_on(w)
+    w.okx_answers(perm="read_only,withdraw,trade")
+    r = w.cmd("credentials", env=OKX_KEYS)
+    w.check(not isinstance(r, Exception), f"a key that may withdraw: bound ({r})")
+    w.check("OKX_API_KEY" in w.vw.read_env(), "the okx key is in .env")
 
 
 @scenario("TC-39", both_modes=True)
 def tc39(w, local):
     _paper_long_on(w, local)
+    if not local:
+        # a cloud machine makes no venue call before the write any more
+        return
     # the desktop reads the account first (_local_real_key_gate): OKX out of
-    # reach is refused there, before the permission is asked
-    _bind_refused(w, {"down": True}, "REJECTED" if local else "UNKNOWN", "OKX cannot be reached")
-    _bind_refused(w, {"perm": None}, "UNKNOWN", "an answer without `perm`")
-    # OKX refusing the key itself (audit 0.1.8 P2-11): HTTP 401 + 50111, a pair whose secret does not
-    # match (the real signature fails: 50113), and HTTP 200 with a non-zero code. The desktop reads
-    # the account first and fails there (REJECTED); a cloud machine fails on the permission read.
-    _bind_refused(w, {"refuse": (401, "50111", "Invalid OK-ACCESS-KEY.")}, "REJECTED" if local else "UNKNOWN",
+    # reach, or OKX refusing the key itself, is refused there
+    _bind_refused(w, {"down": True}, "REJECTED", "OKX cannot be reached")
+    _bind_refused(w, {"refuse": (401, "50111", "Invalid OK-ACCESS-KEY.")}, "REJECTED",
                   "OKX says the key does not exist (401, 50111)")
-    _bind_refused(w, {}, "REJECTED" if local else "UNKNOWN", "a secret that does not match the key (401, 50113)",
+    _bind_refused(w, {}, "REJECTED", "a secret that does not match the key (401, 50113)",
                   env={**OKX_KEYS, "OKX_SECRET_KEY": "okxsecret-0000"})  # gitleaks:allow
     _bind_refused(w, {"refuse": (200, "50012", "Account status invalid. Check account status")},
-                  "REJECTED" if local else "UNKNOWN", "HTTP 200 with a non-zero code (50012)")
+                  "REJECTED", "HTTP 200 with a non-zero code (50012)")
     if local:  # the cloud bind reads only `perm`, never the account mode
         _bind_refused(w, {"acct_lv": "1"}, "REJECTED", "an account in Spot mode (acctLv 1)")
     _paper_goes_on(w)
+
+
+
+@scenario("TC-40", both_modes=True)
+def tc40(w, local):
+    _long(w)
+    w.cmd("halt", reason="user")
+    w.start(wait=True)
+    w.eq(w.settle(), [], "start-and-wait on a held 0.02: nothing")
+    w.sig("a1", 0.5)
+    w.eq(w.settle(), [(B, "sell", 0.01, True)], "same-direction shrink 1→0.5: the reduce goes out (Wei 12-04)")
+    w.eq(json.load(open("state/signal_gate.json")), {"a1": 1.0}, "the gate stays")
+    w.check(w.snap()["target"][B].get("wait_reduce") is True, "snapshot row flagged wait_reduce")
+    w.sig("a1", 0.8)
+    w.eq(w.settle(), [], "0.5→0.8 is an add: still waits")
+    w.check(w.snap()["target"][B].get("gated") is True, "…gated in the snapshot")
+    w.sig("a1", 0.25)
+    w.eq(w.settle(), [(B, "sell", 0.005, True)], "shrinks again to 0.25: reduces 0.005")
+    w.sig("a1", -1)
+    w.eq(w.settle(), [(B, "sell", 0.005, True), (B, "sell", 0.02, False)], "a flip lifts the gate: closes, then opens")
+    w.eq(json.load(open("state/signal_gate.json")), {}, "lifted for good")
+
+
+@scenario("TC-41")
+def tc41(w):
+    w.fresh(strategies=(("a1", B), ("a2", B)), amounts={"a1": 1000, "a2": 600}, signals={"a1": 1, "a2": 1})
+    w.settle()
+    w.cmd("halt", reason="user")
+    w.sig("a2", 2)
+    w.start(wait=True)
+    w.eq(json.load(open("state/signal_gate.json")), {"a1": 1.0, "a2": 2.0}, "both recorded")
+    w.eq(w.settle(), [], "start-and-wait: a2's 2 is not caught up")
+    w.sig("a2", 1.5)
+    w.eq(w.settle(), [], "a2 shrinks 2→1.5, the target 1900 is still above the book 1600: no add")
+    w.sig("a1", 0.5)
+    w.eq(w.settle(), [(B, "sell", 0.004, True)], "a1 shrinks too: the net 1400 under the book, reduces 200")
+    w.sig("a1", 0.1)
+    w.sig("a2", 2.1)
+    w.eq(w.settle(), [], "a2 grows past its record: the key waits, a1's shrink included")
+    w.sig("a2", 1.5)
+    w.eq(w.settle(), [(B, "sell", 0.008, True)], "a2 back under its record: reduces to 1000")
+
+
+
+@scenario("TC-42", both_modes=True)
+def tc42(w, local):
+    w.fresh(strategies=(("a1", B), ("a2", B)), amounts={"a1": 1000, "a2": 600}, signals={"a1": 1, "a2": 1})
+    w.settle()
+    w.cmd("halt", reason="user")
+    w.start(wait=True)
+    w.eq(w.settle(), [], "both held and waiting: nothing")
+    w.sig("a2", 0)
+    w.eq(w.settle(), [], "a2 exits (its gate lifts): a1 still waits, the whole key holds (Wei 12-04)")
+    w.eq(json.load(open("state/signal_gate.json")), {"a1": 1.0}, "a1's gate kept")
+    w.sig("a2", 1)
+    w.eq(w.settle(), [], "a2 back in: held")
+    w.sig("a2", -3)
+    w.eq(w.settle(), [], "a2 short: held, nothing closed or opened")
+    w.eq(w.paper_pos(B), 0.032, "the position is untouched")
+
+
+
+@scenario("TC-43", both_modes=True)
+def tc43(w, local):
+    _long(w)
+    w.cmd("halt", reason="user")
+    w.start(wait=True)
+    w.eq(w.settle(), [], "start-and-wait on a held 0.02: nothing")
+    w.sig("a1", 0.95)
+    w.eq(w.settle(), [], "5% under the record: under the 10% floor, nothing (Wei 12-04)")
+    w.sig("a1", 0.75)
+    w.eq(w.settle(), [(B, "sell", 0.005, True)], "25% under: reduces to 750")
+    w.amounts(a1=400)
+    w.eq(w.settle(), [(B, "sell", 0.009, True)], "the amount lowered to 400 (signal 0.75): reduces to 300")
+    w.amounts(a1=2000)
+    w.eq(w.settle(), [], "the amount raised to 2000: held, nothing bought")
+    w.eq(json.load(open("state/signal_gate.json")), {"a1": 1.0}, "the gate stays throughout")
 
 
 # ── manual positions ──────────────────────────────────────────────────────────
@@ -2158,8 +2266,8 @@ def ed07(w):
             signals={"a1": 1, "s1": 1})
     w.settle()
     led = w.ledger()
-    w.eq(round(led["cash"], 4), round(100000 - 1000 * 0.0005 - 500 - 500 * 0.001, 4),
-         "fees from cash: swap taker 0.05%, spot 0.1% (plus the spot purchase)")
+    w.eq(round(led["cash"], 4), round(100000 - 1000 * 0.001 - 500 - 500 * 0.0015, 4),
+         "fees from cash: lib.costs defaults, perp 0.1%, spot 0.15% (plus the spot purchase)")
     w.eq(w.book(), {B: (0.02, 1000.0), E + "@spot": (0.25, 500.0)}, "fees never change the book's qty")
     w.marks(BTCUSDT=55000.0)
     w.sig("a1", 0)
@@ -2262,14 +2370,12 @@ def ed18(w):
     _long(w)
     good = open("state/paper_ledger.json").read()
     open("state/paper_ledger.json", "w").write("{")
-    outs = [w.round() for _ in range(3)]
+    outs = [w.round() for _ in range(5)]
     w.check(all(o.startswith("error") for o in outs), f"unreadable account: each round fails ({outs[0][:60]})")
-    h = w.halt_info() or {}
-    w.eq(h.get("source"), "reconciler", "3 unclassified read failures → auto-HALT")
+    w.eq(w.halt_info(), None, "unclassified read failures never HALT (Wei 12-15): the reads go on")
     open("state/paper_ledger.json", "w").write(good)
-    w.start()
     w.sig("a1", 0)
-    w.eq(w.settle(), [(B, "sell", 0.02, True)], "fixed + 啟動下單: trades again")
+    w.eq(w.settle(), [(B, "sell", 0.02, True)], "fixed: the next good read passes the account guard and trades again")
 
 
 @scenario("ED-19")
@@ -2339,6 +2445,14 @@ def c01(w):
          "rebalance: SOL dropped out → only the bot's 3 SOL sold")
     w.eq(w.paper_pos(SOL), 5.0, "the manual 5 SOL stays")
     w.eq(w.book(), {B: (0.01, 500.0), E: (0.25, 500.0)}, "book per asset")
+    # 0.1.27 full freeze, Type C: a rebalance landing while paused waits whole; 啟動下單 sends it
+    w.cmd("halt", reason="user")
+    w.weights("basket", {B: 1.0}, T2 + 604800)
+    w.eq(w.settle(), [], "HALT (full freeze): the rebalance's sell and buy both wait")
+    w.eq((w.book(), w.paper_pos(E)), ({B: (0.01, 500.0), E: (0.25, 500.0)}, 0.25), "…book and position untouched")
+    w.start()
+    w.eq(sorted(w.settle()), sorted([(B, "buy", 0.01, False), (E, "sell", 0.25, True)]),
+         "啟動下單: the paused rebalance goes out as usual")
 
 
 @scenario("C-02")
@@ -2528,6 +2642,15 @@ def ed24(w):
          "a TWAP close 20% above entry sells the bot's whole 0.02 (progress counted at the book's rate)")
 
 
+def _pin_txf_session(open_):
+    """The detached flatten.py reads this workspace's lib/tw_clock: a measured clock, the TAIFEX
+    session open or shut whatever hour the test runs."""
+    until = "None" if open_ else "__import__('time').time() + 3600"
+    with open("lib/tw_clock.py", "a") as f:
+        f.write(f"\n\ndef skew(now=None):\n    return 0.0\n\n\ndef queued_until(now=None):\n    return {until}\n"
+                f"\n\ndef probe():\n    return False\n")
+
+
 @scenario("ED-25")
 def ed25(w):
     w.strategy("f1", "TMF")
@@ -2537,10 +2660,13 @@ def ed25(w):
     w.start()
     w.settle()
     w.eq(w.paper_pos("TMF"), 2.0, "2 TMF lots held")
-    w.eq(w.cmd("close_all"), "close_all=started", "close_all")
+    # 台指期 shut (Wei 11-15): the user's close is not held by the clock — paper fills at the last price
+    _pin_txf_session(False)
+    w.eq(w.cmd("close_all"), "close_all=started", "close_all while 台指期 is shut")
     log = w.wait_flatten()
-    w.eq((w.paper_pos(), w.book()), ({}, {}), "close_all closes the lots")
+    w.eq((w.paper_pos(), w.book()), ({}, {}), f"台指期 shut: close_all closes the paper TMF lots now ({log[-300:]})")
     w.check(not any("TMF" == e.get("symbol") for e in w.order_errors()), f"no close error ({log[-300:]})")
+    w.check(not os.path.exists("state/paper_tw_close.json"), "nothing scheduled for the open")
 
 
 @scenario("ED-26")
@@ -2592,7 +2718,7 @@ def _paper_harness_hook(event, args):
             if p == b or p.startswith(b + os.sep):
                 raise PermissionError("paper harness: %s must never be read" % p)
 sys.addaudithook(_paper_harness_hook)
-'''
+''' + paper_market.SRC
 
 HARNESS_RE = re.compile(r"^- \*\*Harness:\*\*\s*(.+)$")
 HEAD_RE = re.compile(r"^### ([A-Z]{1,2}-\d{2}[a-z]?)\b")
@@ -2622,7 +2748,8 @@ def enumerate_check(src):
     the matrix."""
     bad = []
     if not os.path.exists(MATRIX):
-        return [f"matrix not found: {MATRIX}"], {}
+        return [f"matrix not found: {MATRIX} — set BLAVE_SPECS_DIR to the folder that holds it "
+                "(<monorepo>/.claude/output/specs)"], {}
     rows = read_matrix()
     for sid, h in sorted(rows.items()):
         if h is None:

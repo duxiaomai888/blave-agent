@@ -13,6 +13,15 @@ import json
 import logging
 import os
 import time
+try:
+    if __package__ == "lib":  # never a same-named file elsewhere on sys.path
+        from lib.winreplace import load_json
+    else:  # run as a script: lib/ is sys.path[0]
+        from winreplace import load_json
+except ImportError:  # half-updated workspace (lib/winreplace.py without load_json): no read retry
+    def load_json(path, **open_kw):
+        with open(path, **open_kw) as f:
+            return json.load(f)
 
 try:
     from lib import president_contracts as _contracts
@@ -30,18 +39,31 @@ _manual_logged = set()  # (productid, net) already logged by this process
 ROOTS = ("TXF", "MXF", "TMF")
 
 
+class SnapshotUnavailable(RuntimeError):
+    """No snapshot, or none newer than _STALE_S: the worker is down or backing off (its backoff
+    reaches 5 min). classify() → TRANSIENT."""
+
+
+class WorkerError(RuntimeError):
+    """The worker's snapshot says its read failed. `error_class` is the class it wrote
+    (lib/president_worker.error_class); None from a worker that predates the field."""
+
+    def __init__(self, msg, error_class=None):
+        super().__init__(msg)
+        self.error_class = error_class
+
+
 def _read_snapshot():
     try:
-        with open(_SNAPSHOT, encoding="utf-8") as f:
-            snap = json.load(f)
+        snap = load_json(_SNAPSHOT, encoding="utf-8")
     except FileNotFoundError:
-        raise RuntimeError("president snapshot missing — is the 統一期貨 worker "
-                           "(lib/president_worker.py) running?")
+        raise SnapshotUnavailable("president snapshot missing — is the 統一期貨 worker "
+                                  "(lib/president_worker.py) running?")
     age = time.time() - snap.get("read_at", 0)
     if age > _STALE_S:
-        raise RuntimeError(f"president snapshot stale ({int(age)}s old) — 統一期貨 worker down?")
+        raise SnapshotUnavailable(f"president snapshot stale ({int(age)}s old) — 統一期貨 worker down?")
     if not snap.get("ok"):
-        raise RuntimeError(f"president worker error: {snap.get('error')}")
+        raise WorkerError(f"president worker error: {snap.get('error')}", snap.get("error_class"))
     return snap
 
 
@@ -70,6 +92,13 @@ def position_rows():
     Net = current_buy_open_position − current_sell_open_position (matched the
     broker's app on the live account, 10-02; ot_qty did not)."""
     return list(_read_snapshot().get("positions", []))
+
+
+def positions_from_no_data():
+    """True when the last snapshot's empty position list came from a 查無資料 answer (the worker takes
+    that as flat only with no margin in use; see president_worker.read_account). manager/flatten asks:
+    an empty list like that never wipes a book that still holds rows."""
+    return bool(_read_snapshot().get("positions_no_data"))
 
 
 def bot_position_rows(now=None, book_months=None):
@@ -121,19 +150,34 @@ def listed_months(root):
 
 def classify(exc):
     """lib.venue_errors class of a failed read: an unread contract list past a
-    settlement is TRANSIENT (skip the round, never halt); anything else falls
-    to the reconciler's floor."""
-    if venue_errors is not None and isinstance(exc, _contracts.ListUnknown):
+    settlement, a missing or stale snapshot, and a worker error the worker
+    classed transient are TRANSIENT (skip the round, never halt); anything
+    else falls to the reconciler's floor."""
+    if venue_errors is None:
+        return None
+    if isinstance(exc, (_contracts.ListUnknown, SnapshotUnavailable)):
+        return venue_errors.TRANSIENT
+    if isinstance(exc, WorkerError) and exc.error_class == venue_errors.TRANSIENT:
         return venue_errors.TRANSIENT
     return None
 
 
-def get_positions(env: dict, book_months=None) -> dict:
-    """{canonical: {'side', 'size', 'productid'}} with size in LOTS, canonical
-    = TXF/MXF/TMF, from bot_position_rows(book_months=…). One root open in two
+def get_positions(env: dict, book_months=None, merge_months=False) -> dict:
+    """{canonical: {'side', 'size', 'productid', 'entry_price', 'unrealized_pnl',
+    'margin', 'leverage'}} with size in LOTS, canonical = TXF/MXF/TMF, from
+    bot_position_rows(book_months=…). entry_price is the held side's average
+    cost (avg_cost_buy on a long, avg_cost_sell on a short; the worker writes 0
+    for none → None), None when the other side also carries a cost. unrealized_pnl stays None until floating_pnl is matched
+    against the broker's app; margin is account-level only (get_equity) and TW
+    futures have no leverage setting — both None. One root open in two
     contract months fails the read: summed, a long J6 and a short K6 would read
     as flat and the reconciler would trade on top of both; lib/order_president
-    adds to a held month, so the bot's own orders do not get here."""
+    adds to a held month, so the bot's own orders do not get here.
+    merge_months: every month the account holds (the calendar's manual months too; settled residue
+    still left out) added per root, never raising on two months (president_contracts.merged_positions)."""
+    if merge_months:
+        keep, _residue, manual = split_position_rows()
+        return _contracts.merged_positions(keep + manual)
     months = {}
     for r in bot_position_rows(book_months=book_months):
         months.setdefault(r["root"], []).append(r)
@@ -145,8 +189,14 @@ def get_positions(env: dict, book_months=None) -> dict:
                                f"trading paused rather than add months together. It clears when the "
                                f"expiring month settles; if it does not, contact support")
         n = rows[0]["net"]
+        avg = rows[0].get("avg_cost_buy" if n > 0 else "avg_cost_sell")
+        other = rows[0].get("avg_cost_sell" if n > 0 else "avg_cost_buy")
+        if isinstance(other, (int, float)) and other > 0:
+            avg = None  # both sides open (day trade): neither cost is the net's — unverified live
         out[root] = {"side": "long" if n > 0 else "short", "size": float(abs(n)),
-                     "productid": rows[0]["productid"]}
+                     "productid": rows[0]["productid"],
+                     "entry_price": avg if isinstance(avg, (int, float)) and avg > 0 else None,
+                     "unrealized_pnl": None, "margin": None, "leverage": None}
     return out
 
 
@@ -169,6 +219,21 @@ def get_query_started_at() -> float:
         raise RuntimeError("president snapshot has no query time — the 統一 worker is older "
                            "than this lib; restart it")
     return float(q)
+
+
+def waiting():
+    """The worker's planned gap while its snapshot is fresh — 'closed' (outside a trading window
+    with nothing to carry), a broker window, or 'login_retry' (a TIMEOUT waiting for its one
+    retry) — else None. Not a failed read: the reconciler skips the round."""
+    try:
+        snap = load_json(_SNAPSHOT, encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    if not isinstance(snap, dict) or snap.get("ok") or not snap.get("waiting"):
+        return None
+    if time.time() - float(snap.get("read_at") or 0) > _STALE_S:
+        return None
+    return str(snap["waiting"])
 
 
 def get_snapshot_read_at() -> float:

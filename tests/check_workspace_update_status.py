@@ -190,7 +190,7 @@ try:
     check(execute._INFLIGHT_DIR == uw.INFLIGHT_DIR,
           "the in-flight folder is lib/execute's own string (the script never imports the workspace)")
     rec_src = read(os.path.join(ROOT, "manager", "reconciler.py"))
-    check(f"ROUND_MARKER_PATH = Path('{uw.ROUND_MARKER}')" in rec_src,
+    check(f"ROUND_MARKER_PATH = Path(p('{uw.ROUND_MARKER}'))" in rec_src,
           "the round marker path is manager/reconciler's own string")
 
     # ── 2. the reconciler's round marker
@@ -324,7 +324,7 @@ try:
 
     # ── 8. the update hold: on disk from before the copy until after the restart, gone however the run ends
     check(uw.UPDATE_HOLD == "state/execution/hold"
-          and f"UPDATE_HOLD_PATH = Path('{uw.UPDATE_HOLD}')" in rec_src,
+          and f"UPDATE_HOLD_PATH = Path(p('{uw.UPDATE_HOLD}'))" in rec_src,
           "the hold path is manager/reconciler's own string")
     ws8 = make_workspace(repo, v1)
     uw8 = load_script(repo)
@@ -395,8 +395,9 @@ try:
     check(not os.path.exists(os.path.join(mws, "state", "update_restart_pending.json")),
           "mutation goes red: a deferred restart leaves no record, so the next run would not restart")
 
-    mrepo, mv1, mhead = make_official(mutant('    if a.mode == "apply":\n        write_status(workspace, {"state": "applying"',
-                                             '    if False:\n        write_status(workspace, {"state": "applying"',
+    # (0.1.60: the applying write now sits after take_lock, inside the same `if a.mode == "apply":`)
+    mrepo, mv1, mhead = make_official(mutant('        write_status(workspace, {"state": "applying", "outcome": None, "from": v_from, "to": v_to})\n',
+                                             '        pass\n',
                                              "the applying write dropped"))
     mws = make_workspace(mrepo, mv1)
     muw = load_script(mrepo)

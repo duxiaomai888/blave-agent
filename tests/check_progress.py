@@ -4,7 +4,7 @@ threshold compute_signals go through scan_grid twice: once with the lines forced
 (MIN_SECONDS = 0), once silenced; the grids must be identical and the forced run must
 print the `[scan] done/total cells` lines (10 % steps + the final one) and nothing else.
 mcpt with a seeded rng must be reproducible run to run and match the pre-progress
-list-comprehension formula exactly (same rng draw order).
+list-comprehension formula (same rng draw order, same actual and p-value, dist within 1e-9).
 Run: cd blave-agent && .venv/bin/python tests/check_progress.py
 """
 import contextlib, io, os, re, sys
@@ -65,7 +65,7 @@ check(out_quiet == "", "silenced run prints nothing")
 pos = compute_signals(df).ffill().fillna(0).values
 def run_mcpt(seed):
     with contextlib.redirect_stdout(io.StringIO()):
-        return mcpt(close, pos, n=300, periods_per_year=8760, vol_window=100,
+        return mcpt(close, pos, fee=0.0005, n=300, periods_per_year=8760, vol_window=100,
                     rng=np.random.default_rng(seed))
 a1, p1, d1 = run_mcpt(3)
 a2, p2, d2 = run_mcpt(3)
@@ -82,7 +82,11 @@ def sh(ret):
     s = sized * ret - fc; s = s[~np.isnan(s)]
     return (s.mean() / s.std()) * np.sqrt(8760) if s.std() > 0 else np.nan
 old = np.array([sh(r.permutation(fwd)) for _ in range(300)])
-check(np.array_equal(old, d1, equal_nan=True), "mcpt dist == pre-progress formula (bit-exact)")
+# bit-for-bit equality of the fast path is check_mcpt_auto.py's job; here only the progress wiring
+fin = np.isfinite(old)
+check(np.array_equal(np.isnan(old), np.isnan(d1)) and np.max(np.abs(old[fin] - d1[fin])) < 1e-9
+      and a1 == sh(fwd) and p1 == float((old >= sh(fwd)).mean()),
+      "mcpt == pre-progress formula (same actual + p-value, dist within 1e-9)")
 
 # ── Progress itself: 10 % cadence and duration format ────────────────────────
 P.MIN_SECONDS = 0.0
@@ -110,7 +114,7 @@ try:
     for m in (lib.validation, lib.param_scan, lib.data):
         importlib.reload(m)
     with contextlib.redirect_stdout(io.StringIO()):
-        a3, p3, d3 = lib.validation.mcpt(close, pos, n=300, periods_per_year=8760, vol_window=100,
+        a3, p3, d3 = lib.validation.mcpt(close, pos, fee=0.0005, n=300, periods_per_year=8760, vol_window=100,
                                          rng=np.random.default_rng(3))
         g3 = lib.param_scan.scan_grid(df, compute_signals, rows, cols, fee=0.0005, warmup=50, valid_fn=valid)
     check(np.array_equal(d3, d1, equal_nan=True) and np.array_equal(g3, grid_loud, equal_nan=True),

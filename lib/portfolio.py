@@ -1,10 +1,61 @@
-import glob, hashlib, inspect, json, logging, os, re, time
+import functools, glob, hashlib, inspect, json, logging, math, os, re, threading, time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from lib import guard, venue_traits
 
+# half-updated workspace: an older lib/guard.py or lib/venue_traits.py (the update keeps one the user
+# edited) has neither name — one exchange account per machine then; an account's process does not run
+def _one_account_path(path, account=None):
+    if account or os.environ.get("BLAVE_ACCOUNT"):
+        raise ImportError("lib/guard.py predates exchange accounts: this account's process cannot run on it")
+    return path
 
-def _append_reconciler_log(order):
+
+p = getattr(guard, "p", None) or _one_account_path
+def _one_account_venue_of():
+    if os.environ.get("BLAVE_ACCOUNT"):
+        raise ImportError("lib/venue_traits.py predates exchange accounts: this account's process cannot run on it")
+    return lambda v: v
+
+
+venue_of = getattr(venue_traits, "venue_of", None) or _one_account_venue_of()
+try:
+    from lib.execute import RECONCILE_THRESHOLD
+except ImportError:  # half-updated workspace (lib/execute.py not landed yet): the value it carries
+    RECONCILE_THRESHOLD = 10
+try:
+    from lib.winreplace import atomic_replace
+except ImportError:  # half-updated workspace (lib/winreplace.py not landed): plain replace
+    atomic_replace = os.replace
+try:
+    from lib import unconfirmed as _unconfirmed
+except ImportError:  # half-updated workspace: nothing is parked, failures report as before
+    _unconfirmed = None
+try:
+    from lib.winreplace import read_retry as _read_retry
+except ImportError:  # half-updated workspace (lib/winreplace.py not landed): no retry
+    def _read_retry(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+try:
+    import fcntl as _fcntl
+except ImportError:  # Windows
+    _fcntl = None
+try:
+    import msvcrt as _msvcrt
+except ImportError:  # POSIX
+    _msvcrt = None
+_LAST_RECONCILE_PATH = p('manager/last_reconcile.json')
+_WAIT_HOLD_LEFTOVER = p('state/signal_wait_hold.json')
+try:
+    from lib.winreplace import load_json
+except ImportError:  # half-updated workspace (lib/winreplace.py without load_json): no read retry
+    def load_json(path, **open_kw):
+        with open(path, **open_kw) as f:
+            return json.load(f)
+
+
+def _append_reconciler_log(order, strict=False):
     guard.mark_money_process()  # writes the ledger: Stop in the chat never kills this process (lib/guard)
     # Best-effort in account-read mode: a full disk (measured on the fleet)
     # must not abort the reconcile loop mid-round — the order already
@@ -14,14 +65,17 @@ def _append_reconciler_log(order):
     # self_ledger mode is different (audit P1 #2): this file IS the position
     # book — a dropped line means a real fill the bot will never know about,
     # and the next reconcile re-buys it. Trip HALT so nothing compounds the
-    # gap (closes still pass; only the user resumes) — same fail-loud posture
+    # gap (nothing is sent while halted; only the user resumes) — same fail-loud posture
     # as every other ledger-integrity failure.
     try:
         os.makedirs('manager', exist_ok=True)
         entry = {'ts': datetime.utcnow().isoformat(), **order}
-        with open('manager/orders.jsonl', 'a') as f:
+        account = os.environ.get('BLAVE_ACCOUNT')
+        if account and 'account' not in entry:
+            entry['account'] = account  # one book per exchange account (_ledger_walk); none = the legacy one
+        with _orders_log_lock(), open(_ORDERS_LOG_PATH, 'a') as f:
             f.write(json.dumps(entry) + '\n')
-    except OSError as e:
+    except (OSError, TimeoutError) as e:
         logging.error(f"orders.jsonl append failed: {e}")
         try:
             if own_positions_only(load_portfolio_config()) and not guard.halted():
@@ -38,6 +92,40 @@ def _append_reconciler_log(order):
                         "下單,請先核對「交易所實際部位」再啟動。")
         except Exception as e2:
             logging.error(f"orders.jsonl fail-loud halt itself failed: {e2}")
+        if strict:
+            # a parked order's fill (book_unconfirmed): the park row is its only other record —
+            # the caller keeps it parked instead of releasing it into a book that never got it
+            raise
+
+
+_ORDERS_LOG_LOCK_PATH = 'state/orders_log.lock'
+_ORDERS_LOG_LOCK_WAIT_S = 30
+
+
+@contextmanager
+def _orders_log_lock():
+    """One reconciler per exchange account appends to the one orders.jsonl: each line goes in whole,
+    under this lock across processes (a long row is more than one write)."""
+    os.makedirs(os.path.dirname(_ORDERS_LOG_LOCK_PATH), exist_ok=True)
+    fh = open(_ORDERS_LOG_LOCK_PATH, 'a+')
+    try:
+        deadline = time.time() + _ORDERS_LOG_LOCK_WAIT_S
+        while True:
+            try:
+                if _fcntl is not None:
+                    _fcntl.flock(fh, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                elif _msvcrt is not None:
+                    fh.seek(0)
+                    _msvcrt.locking(fh.fileno(), _msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    raise TimeoutError(f"{_ORDERS_LOG_LOCK_PATH} held by another process past "
+                                       f"{_ORDERS_LOG_LOCK_WAIT_S}s")
+                time.sleep(0.01)
+        yield
+    finally:
+        fh.close()  # closing drops the lock
 
 
 def _notify_best_effort(msg):
@@ -50,8 +138,12 @@ def _notify_best_effort(msg):
         logging.error(f"[notify-unavailable] ({e}) {msg}")
 
 
+RECONCILE_CAPS = ('contract_override', 'rollover_halt_freeze', 'halt_freeze', 'first_signal_wait')
+
+
 def _write_reconcile_snapshot(target, actual, orders, ledger=None, gates=None, read_only=False,
-                              own_only=False, needs_baseline=None, baseline_pending=None):
+                              own_only=False, needs_baseline=None, baseline_pending=None,
+                              rollovers=None, market_closed=None):
     """Record what this reconcile actually saw, for anything that needs to show
     live positions without querying the exchange itself.
 
@@ -84,6 +176,9 @@ def _write_reconcile_snapshot(target, actual, orders, ledger=None, gates=None, r
             'target': target,
             'actual': actual,
             'orders': orders,
+            # what the RUNNING code honours (runtime portfolio_reporter.can_switch_contract):
+            # the lib on disk says nothing about a reconciler that has not restarted yet
+            'caps':   list(RECONCILE_CAPS),
         }
         if ledger is not None:
             doc['ledger'] = ledger
@@ -103,7 +198,11 @@ def _write_reconcile_snapshot(target, actual, orders, ledger=None, gates=None, r
             doc['needs_baseline'] = needs_baseline
         if baseline_pending:
             doc['baseline_pending'] = baseline_pending
-        with open('manager/last_reconcile.json', 'w') as f:
+        if rollovers:
+            doc['rollovers'] = rollovers
+        if market_closed:
+            doc['market_closed'] = market_closed
+        with open(_LAST_RECONCILE_PATH, 'w') as f:
             json.dump(doc, f, indent=2)
     except Exception as e:
         logging.warning(f'failed to write manager/last_reconcile.json: {e}')
@@ -119,6 +218,266 @@ def _reject_front(error):
     return reject_token.to_front(error)
 
 
+# A rejection that will not clear by itself (paper cash short, margin, min size) comes back
+# every round: one notice per symbol, leg (entry / reduce) and reason per cooldown (paper e2e
+# 10-18: five "Order failed" in 2m16s). The numbers in the text move with the mark, so they
+# are not the reason. A repeat inside the cooldown does not add an order_errors.json row: it
+# bumps the row it repeats (last_at, count), leaving ts and the text alone — the platform turns
+# every new row into a P1 (api openclaw/agent_overview._error_events keys on ts + text), and
+# the pages read the newest row per symbol as "failing now".
+ORDER_ERROR_NOTIFY_COOLDOWN_S = 3600
+_order_error_notified = {}  # (symbol, leg) -> (reason, notified_at); process-level, like the reconciler's own
+
+
+def _order_error_reason(error):
+    return re.sub(r'\d[\d.,]*', '#', _reject_plain(error))
+
+
+def _order_error_fresh(symbol, error, leg='entry', now=None):
+    """True = notify this failure; a repeat of the same symbol + leg + reason inside the cooldown
+    is False. An exit failing for the text an entry already failed with is still news."""
+    now = time.time() if now is None else now
+    reason = _order_error_reason(error)
+    hit = _order_error_notified.get((symbol, leg))
+    if hit and hit[0] == reason and now - hit[1] < ORDER_ERROR_NOTIFY_COOLDOWN_S:
+        return False
+    _order_error_notified[(symbol, leg)] = (reason, now)
+    return True
+
+
+# A venue rejection in reconcile()'s send (Wei 11-20, batch 2: 335 rows and 21 mails from one
+# OKX user in 11 hours), per exchange + symbol + leg + reason — the cooldown above stays for the
+# other callers (protective orders, 統一's shut market):
+# - an entry leg is not sent again before 5 min, 15 min, 1 h, then every 6 h; a reduce / close
+#   leg is sent every round (an exit that cannot get out is worse than the noise);
+# - a reason without an [order_reject:<kind>] token gets 3 sends a round apart before that;
+# - the user is told once a key has failed 3 times in a row (not the first time: a one-off refusal
+#   is noise), once more 24 h after that (how long, how many times), then not until the reason
+#   changes or the leg goes through; a key quiet for 24 h is forgotten and counts from zero again.
+#   An entry leg counts per reason. A reduce / close leg counts every failure whatever the reason
+#   (two reasons taking turns must not keep an exit that cannot get out under 3) and is told once
+#   per reason it has not been told yet. Rows written before the notice carry `silent`.
+# - order_errors.json keeps 5 rows: at most 5 notices per 5 minutes, the rest wait for their next
+#   failure, so a told row is never pushed out before the reporter has read it.
+# Saving the order settings, 啟動下單 (a round under HALT), a new key or exchange, a turned or
+# unneeded leg, a new reason and a fill end the wait. Kept in a file so a restarted reconciler
+# goes on where it was; a broken or unreadable file, or an entry with a value that cannot be,
+# holds nothing back — and nothing here may stop the round.
+REJECT_BACKOFF_PATH = p('state/execution/reject_backoff.json')
+REJECT_BACKOFF_STEPS_S = (300, 900, 3600, 21600)
+REJECT_UNTAGGED_FREE = 3
+REJECT_REMIND_AFTER_S = 86400
+REJECT_NOTIFY_AFTER = 3
+REJECT_NOTIFY_ROWS = 5           # the rows order_errors.json keeps
+REJECT_NOTIFY_WINDOW_S = 300
+_REJECT_NO_BACKOFF = ('key_permission', 'market_closed')  # a rejected key HALTs; market_closed is a close-all's
+_reject_mem = {}  # this process's last state: notices keep to it while the file cannot be read
+
+
+def _backoff_clock():
+    return time.time()
+
+
+def _num(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _reject_backoff_fingerprint():
+    """Saving the order settings rewrites the config and its UI mirror; a bind rewrites .env."""
+    out = []
+    for p in ('manager/portfolio_config.json', _UI_MIRROR_PATH, '.env'):
+        try:
+            out.append(os.stat(p).st_mtime_ns)
+        except OSError:
+            out.append(None)
+    return out
+
+
+def _load_reject_backoff():
+    """(readable, doc). Missing → empty; broken → set aside as .corrupt, empty; unreadable →
+    this process's last copy, with nothing held back and nothing written over."""
+    try:
+        doc = load_json(REJECT_BACKOFF_PATH)
+    except FileNotFoundError:
+        return True, {}
+    except ValueError:
+        doc = None
+    except OSError as e:
+        logging.warning(f'{REJECT_BACKOFF_PATH} unreadable ({type(e).__name__}): no leg held back')
+        return False, json.loads(json.dumps(_reject_mem))
+    if isinstance(doc, dict) and isinstance(doc.get('legs'), dict):
+        return True, doc
+    try:
+        atomic_replace(REJECT_BACKOFF_PATH, REJECT_BACKOFF_PATH + '.corrupt')
+    except OSError:
+        pass
+    return True, {}
+
+
+def _reject_entry_sane(e, now):
+    """A hand-edited file, an old backup or a clock that jumped can hold anything."""
+    if not isinstance(e, dict) or not isinstance(e.get('reason'), str):
+        return False
+    first, last, count = _num(e.get('first_at')), _num(e.get('last_at')), _num(e.get('count'))
+    if first is None or last is None or count is None or not 0 <= first <= last <= now + 60 \
+            or not 0 <= count < 1e9:
+        return False
+    for f, top in (('next_retry_at', now + REJECT_BACKOFF_STEPS_S[-1] + 60), ('notified_at', now + 60),
+                   ('streak', 1e9)):
+        if f in e and not (_num(e[f]) is not None and 0 <= _num(e[f]) <= top):
+            return False
+    if 'sign' in e and e['sign'] not in (1, -1):
+        return False
+    told = e.get('told', [])
+    return isinstance(told, list) and all(isinstance(t, str) for t in told)
+
+
+class _RejectBackoff:
+    """One reconcile round's view of REJECT_BACKOFF_PATH. Every method swallows its own errors:
+    whatever is wrong with the file, the round goes on and the leg is sent."""
+
+    def __init__(self, halted):
+        global _reject_mem
+        self.now = _backoff_clock()
+        self.seen = set()
+        self.ok, self.legs, self.told, self.fp, self.dirty = False, {}, [], None, False
+        try:
+            self.ok, doc = _load_reject_backoff()
+            legs = doc.get('legs') if isinstance(doc.get('legs'), dict) else {}
+            self.legs = {k: e for k, e in legs.items() if isinstance(k, str) and _reject_entry_sane(e, self.now)}
+            told = doc.get('told') if isinstance(doc.get('told'), list) else []
+            self.told = [t for t in (_num(x) for x in told) if t is not None and 0 <= self.now - t < REJECT_NOTIFY_WINDOW_S]
+            self.fp = _reject_backoff_fingerprint()
+            self.dirty = doc.get('fp') != self.fp or len(self.legs) != len(legs)
+            if len(self.legs) != len(legs):
+                logging.warning(f'{REJECT_BACKOFF_PATH}: {len(legs) - len(self.legs)} unusable entries dropped')
+            if halted or self.dirty:
+                for e in self.legs.values():
+                    self._release(e)
+        except Exception as e:  # noqa: BLE001 — never stops a round
+            logging.warning(f'{REJECT_BACKOFF_PATH}: {type(e).__name__}: {e} — no leg held back')
+            self.ok, self.legs, self.told = False, {}, []
+        _reject_mem = {'fp': self.fp, 'legs': self.legs, 'told': self.told}
+
+    @staticmethod
+    def _key(exchange, symbol, leg):
+        return f'{exchange or ""}|{symbol}|{leg}'
+
+    def _release(self, e):
+        if isinstance(e, dict):
+            for f in ('streak', 'next_retry_at', 'sign'):
+                if e.pop(f, None) is not None:
+                    self.dirty = True
+
+    def hold(self, exchange, symbol, sign):
+        """Seconds this entry leg still waits, else None."""
+        try:
+            k = self._key(exchange, symbol, 'entry')
+            self.seen.add(k)
+            e = self.legs.get(k)
+            at = _num(e.get('next_retry_at')) if self.ok and isinstance(e, dict) else None
+            if at is None:
+                return None
+            if e.get('sign') != sign:
+                self._release(e)
+                return None
+            return at - self.now if self.now < at else None
+        except Exception as e:  # noqa: BLE001
+            logging.warning(f'reject backoff hold {symbol}: {type(e).__name__}: {e} — sent')
+            return None
+
+    def _may_tell(self):
+        """At most REJECT_NOTIFY_ROWS notices per window: a told row must stay in the 5 kept rows
+        until the reporter has read it. The rest are told at their next failure."""
+        if len(self.told) >= REJECT_NOTIFY_ROWS:
+            return False
+        self.told.append(self.now)
+        return True
+
+    def fail(self, exchange, symbol, leg, error, sign, backoff):
+        """Count a rejection → (notice, entry); notice is 'first', 'reminder' or None."""
+        try:
+            return self._fail(exchange, symbol, leg, error, sign, backoff)
+        except Exception as e:  # noqa: BLE001
+            logging.warning(f'reject backoff fail {symbol}: {type(e).__name__}: {e}')
+            self.legs.pop(self._key(exchange, symbol, leg), None)
+            return None, {'count': 1, 'first_at': self.now, 'last_at': self.now}
+
+    def _fail(self, exchange, symbol, leg, error, sign, backoff):
+        k = self._key(exchange, symbol, leg)
+        self.seen.add(k)
+        reason = _order_error_reason(error)
+        e = self.legs.get(k)
+        stale = not isinstance(e, dict) or self.now - e['last_at'] >= REJECT_REMIND_AFTER_S
+        if stale or (leg == 'entry' and e.get('reason') != reason):
+            e = self.legs[k] = {'reason': reason, 'first_at': self.now, 'count': 0}
+        e['reason'] = reason
+        e['count'] = int(e['count']) + 1
+        e['last_at'] = self.now
+        notice = None
+        told = e.setdefault('told', [])
+        if e['count'] >= REJECT_NOTIFY_AFTER and reason not in told:
+            if self._may_tell():
+                told[:] = (told + [reason])[-10:]
+                e['notified_at'] = self.now
+                e.pop('reminded', None)
+                notice = 'first'
+        elif (e.get('notified_at') is not None and not e.get('reminded')
+                and self.now - e['notified_at'] >= REJECT_REMIND_AFTER_S and self._may_tell()):
+            e['reminded'] = True
+            notice = 'reminder'
+        token = re.match(r'\[order_reject:([a-z_]+)\]', _reject_front(error))
+        if backoff and not (token and token.group(1) in _REJECT_NO_BACKOFF):
+            e['streak'] = int(e.get('streak') or 0) + 1
+            e['sign'] = sign
+            step = e['streak'] - (0 if token else REJECT_UNTAGGED_FREE - 1)
+            if step >= 1:
+                e['next_retry_at'] = int(self.now + REJECT_BACKOFF_STEPS_S[min(step, len(REJECT_BACKOFF_STEPS_S)) - 1])
+        self.dirty = True
+        self.save()
+        return notice, e
+
+    def went_through(self, exchange, symbol, leg):
+        try:
+            k = self._key(exchange, symbol, leg)
+            self.seen.add(k)
+            if self.legs.pop(k, None) is not None:
+                self.dirty = True
+                self.save()
+        except Exception as e:  # noqa: BLE001
+            logging.warning(f'reject backoff went_through {symbol}: {type(e).__name__}: {e}')
+
+    def finish(self):
+        """End of the round: a leg not asked for this round waits no more; a key quiet a day goes."""
+        try:
+            for k, e in list(self.legs.items()):
+                if self.now - e['last_at'] >= REJECT_REMIND_AFTER_S:
+                    del self.legs[k]
+                    self.dirty = True
+                elif k not in self.seen:
+                    self._release(e)
+            self.save()
+        except Exception as e:  # noqa: BLE001
+            logging.warning(f'reject backoff finish: {type(e).__name__}: {e}')
+
+    def save(self):
+        if not (self.ok and self.dirty):
+            return
+        try:
+            os.makedirs(os.path.dirname(REJECT_BACKOFF_PATH), exist_ok=True)
+            tmp = f'{REJECT_BACKOFF_PATH}.{os.getpid()}.tmp'
+            with open(tmp, 'w') as f:
+                json.dump({'fp': self.fp, 'legs': self.legs, 'told': self.told}, f, indent=1)
+            atomic_replace(tmp, REJECT_BACKOFF_PATH)
+            self.dirty = False
+        except (OSError, TypeError, ValueError) as e:
+            logging.warning(f'{REJECT_BACKOFF_PATH} not written: {e}')
+
+
 def _reject_plain(error):
     """The message without its [order_reject:<kind>] token — for notices read by people (TG, desktop)."""
     try:
@@ -128,24 +487,505 @@ def _reject_plain(error):
     return reject_token.plain(error)
 
 
-def _record_order_error(symbol, exchange, error, extra=None):
+def _record_order_error(symbol, exchange, error, extra=None, repeat=False):
     """Last few order failures, for the workspace page — a reconciler that
     fails silently in a tmux log is indistinguishable from one that never
     tried (measured UX complaint). Best-effort; keeps the newest 5.
-    `extra` adds fields (e.g. kind/symbols for the platform to route on)."""
+    `extra` adds fields (e.g. kind/symbols for the platform to route on).
+    repeat=True (a throttled repeat, _order_error_fresh): the newest row of this
+    symbol + exchange + reason gets last_at and count instead of a new row; none (pushed out of
+    the 5) → a new row marked `silent`: the platform sends nothing for it. extra['next_retry_at'] (an entry leg's
+    _RejectBackoff) is set on the row either way; None takes it off."""
     try:
         path = 'manager/order_errors.json'
-        try:
-            with open(path) as f:
-                rows = json.load(f)
-        except (OSError, ValueError):
-            rows = []
-        rows.append({**(extra or {}), 'ts': datetime.utcnow().isoformat(), 'symbol': symbol,
-                     'exchange': exchange, 'error': _reject_front(error)[:200]})
-        with open(path, 'w') as f:
-            json.dump(rows[-5:], f, indent=2)
+        rows = _order_errors_for_update(path)
+        if rows is None:
+            return
+        extra = dict(extra or {})
+        own = extra.pop('_reject_leg', None)   # 'entry' / 'reduce': reconcile's rejection row, stored as `leg`
+        # an exchange account's process (BLAVE_ACCOUNT) stamps its id, as orders.jsonl does: the file is
+        # every account's, and two accounts of one exchange are told apart by it (none = the legacy one)
+        account = os.environ.get('BLAVE_ACCOUNT') or None
+        if isinstance(exchange, str) and account and venue_of(exchange) != exchange:
+            exchange = venue_of(exchange)
+        now = datetime.utcnow().isoformat()
+        text = _reject_front(error)[:200]
+        same = [r for r in rows if isinstance(r, dict) and r.get('symbol') == symbol
+                and r.get('exchange') == exchange and r.get('account') == account
+                and _order_error_reason(r.get('error', '')) == _order_error_reason(text)] if repeat else []
+        if same:
+            row = same[-1]
+            row['last_at'] = now
+            row['count'] = int(row.get('count') or 1) + 1
+        else:
+            row = {**(extra or {}), 'ts': now, 'symbol': symbol, 'exchange': exchange, 'error': text}
+            if account:
+                row['account'] = account
+            if own:
+                row['leg'] = own
+            if repeat:
+                row['silent'] = True
+            rows.append(row)
+        if 'next_retry_at' in (extra or {}):
+            row.pop('next_retry_at', None)
+            if extra['next_retry_at'] is not None:
+                row['next_retry_at'] = int(extra['next_retry_at'])
+        _keep_order_error_rows(rows, row)
+        tmp = f'{path}.{os.getpid()}.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(rows, f, indent=2)
+        atomic_replace(tmp, path)
     except Exception as e:
         logging.warning(f'failed to record order error: {e}')
+
+
+ORDER_ERROR_ROWS = 5   # per budget: reconcile's rejection rows, and every other row
+
+
+def _keep_order_error_rows(rows, row=None):
+    """Two budgets of ORDER_ERROR_ROWS, so a rejection that comes back every round never pushes
+    out a parked, close-all or any other row, nor the other way round. Rejection rows (`leg`, no
+    kind — reconcile's send): a silent one goes first, then the oldest, but not a notice row
+    (`since`) inside REJECT_NOTIFY_WINDOW_S while another can go — _RejectBackoff caps those at
+    ORDER_ERROR_ROWS per window, so the reporter reads each. Every other row: the oldest goes.
+    `row`, just written, goes last in its budget."""
+    fresh = (datetime.utcnow() - timedelta(seconds=REJECT_NOTIFY_WINDOW_S)).isoformat()
+    rej = lambda r: isinstance(r, dict) and r.get('leg') in ('entry', 'reduce') and not r.get('kind')  # noqa: E731
+    # CTPro switched a strategy off and it is not back (lib/ctpro_route.disabled_row, not released): the row is the
+    # desktop's standing alert and there is no other copy of it — the other rows go first
+    held = lambda r: (isinstance(r, dict) and not r.get('released') and (r.get('kind') == 'ctpro_off'  # noqa: E731
+                      or (r.get('kind') == 'ctpro_lag' and r.get('why') == 'ctpro_disabled')))
+    told = lambda r: r.get('since') is not None and not r.get('silent') and str(r.get('ts') or '') >= fresh  # noqa: E731
+    for mine in (True, False):
+        while True:
+            idx = [i for i, r in enumerate(rows) if rej(r) == mine]
+            if len(idx) <= ORDER_ERROR_ROWS:
+                break
+            others = [i for i in idx if rows[i] is not row]
+            if mine:
+                pool = [i for i in others if not told(rows[i])]
+                drop = ([i for i in pool if rows[i].get('silent') is True] or pool
+                        or [i for i in idx if rows[i] is row and not told(row)] or others)
+            else:
+                drop = [i for i in others if not held(rows[i])] or others
+            del rows[drop[0]]
+    return rows
+
+
+def _order_errors_for_update(path):
+    """The rows to append to; None = there but unreadable, write nothing (the platform diffs
+    this file for its P1 notice). Not JSON / not a list: set aside as <path>.corrupt, start
+    over — skipping would silence every later failure."""
+    try:
+        rows = load_json(path)
+    except FileNotFoundError:
+        return []
+    except ValueError:
+        rows = None
+    except OSError as e:
+        logging.warning(f'order error not recorded: {path} unreadable ({type(e).__name__})')
+        return None
+    if isinstance(rows, list):
+        return rows
+    atomic_replace(path, path + '.corrupt')
+    return []
+
+
+def _strategy_names(contributors, cap=10):
+    """The strategies behind a netted order — their file names, for the order notices."""
+    names = [c.get('strategy') for c in contributors or [] if isinstance(c, dict)]
+    return list(dict.fromkeys(n for n in names if isinstance(n, str) and n))[:cap]
+
+
+def _outcome_unknown(error):
+    return _unconfirmed is not None and isinstance(error, _unconfirmed.OrderOutcomeUnknown)
+
+
+def _machine_lang():
+    """The machine's reply language (state/reply_lang, runtime strategy_reporter's file): 'zh'
+    (also unset, custom or unreadable), 'cn' (Simplified), or 'en' for any other set code."""
+    try:
+        with open('state/reply_lang', 'rb') as f:
+            raw = f.read(200)
+        text = raw.decode('utf-16' if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else 'utf-8-sig')
+        code = text.strip().splitlines()[0].strip().lower() if text.strip() else ''
+    except (OSError, UnicodeDecodeError, IndexError):
+        return 'zh'
+    return 'cn' if code == 'cn' else 'en' if code in ('en', 'es', 'pt', 'vi', 'ja') else 'zh'
+
+
+_UNCONFIRMED_TG = {
+    'zh': ('🚨 下單結果不明：{strategy}{symbol}（{exchange}）。這筆單可能已經成交。'
+           '這個標的暫停開倉，平倉照常，查到結果自動接續。請先到交易所核對部位，不要手動補單。'),
+    'cn': ('🚨 下单结果不明：{strategy}{symbol}（{exchange}）。这笔单可能已经成交。'
+           '这个标的暂停开仓，平仓照常，查到结果自动接续。请先到交易所核对部位，不要手动补单。'),
+    'en': ("🚨 Order outcome unknown — {symbol} on {exchange}{strategy_en}. This order may have filled. "
+            "New entries on this symbol are paused (closes still run) and resume once the result is "
+            "found. Check your position on the exchange and don't place it again yourself."),
+}
+
+
+def _strategy_phrase_en(names):
+    if not names:
+        return ''
+    if len(names) == 1:
+        return f", strategy {names[0]}"
+    if len(names) == 2:
+        return f", strategies {names[0]}, {names[1]}"
+    return f", {names[0]} and {len(names) - 1} more strategies"
+
+
+def _strategy_phrase(names):
+    """canon §3 (下單失敗列):策略 A／策略 A、B／A 等 N 支策略, followed by 的; '' without names."""
+    if not names:
+        return ''
+    if len(names) == 1:
+        return f"策略 {names[0]} 的 "
+    if len(names) == 2:
+        return f"策略 {names[0]}、{names[1]} 的 "
+    return f"{names[0]} 等 {len(names)} 支策略的 "
+
+
+# HALT reason prefix for an unknown outcome Blave cannot track: the pages and api notify read
+# it (and the symbol after it) to say it in words — the English rest never reaches the user
+UNPARKED_TAG = '[order_unconfirmed_unparked]'
+# orders whose park entry could not be written (a full disk): retried every round, their
+# symbols held in this process meanwhile — 啟動下單 on the same live process cannot resend
+# them; a restart forgets them (canon notifications §3: what a full disk still risks)
+_park_retry = []
+
+
+def park_or_halt(symbol, exchange, error, signed_diff, reduce_only, asset_spec=None,
+                 contributors=None, sign=None, limit=False, book_cap=None, book_cap_cost=None):
+    """An order whose outcome is unknown (lib/unconfirmed.OrderOutcomeUnknown). Never reported
+    as a rejection — that would let the next round send it again.
+    - It carries the ids to look it up: parked; its symbol takes no entries until it is known.
+    - It does not (no ids, or a venue / order type with no lookup): parked as manual — the
+      symbol is held across 啟動下單 and resolve() can book it — and the whole machine HALTs
+      (Wei 10-27: decision 2 A), since nothing will ever settle it by itself.
+    - The park file cannot be written (a full disk): HALT; kept in memory and re-parked as
+      soon as the file can be written.
+    Returns 'parked' or 'halted'."""
+    names = _strategy_names(contributors)
+    manual = not error.parkable()
+    pid = None
+    args = (symbol, error, signed_diff, reduce_only, asset_spec, contributors)
+    kw = {'netted_room': getattr(error, 'netted_room', 0.0),
+          'netted_exit': getattr(error, 'netted_exit', False), 'manual': manual,
+          'venue': exchange, 'sign': sign}
+    if limit:
+        kw['limit'] = True
+    if book_cap is not None:
+        kw['book_cap'] = book_cap
+    if book_cap_cost is not None:
+        kw['book_cap_cost'] = book_cap_cost
+    try:
+        pid = _unconfirmed.park(*args, **kw)
+    except Exception as e:
+        logging.error(f"[reconcile] {symbol}: could not park the unconfirmed order ({e}) — HALT")
+        _park_retry.append((args, kw, exchange, names))
+    if pid:
+        # a manual park gets its row too (designer v034 UX P2-4): the position line and the
+        # release have something to show after 啟動下單; the platform sends no event for its
+        # first row — the HALT below is the P1 — and the pages do not list it until released
+        _record_order_error(symbol, exchange, error,
+                            extra={'kind': 'order_unconfirmed', 'strategies': names, 'park_id': pid,
+                                   **({'manual': True} if manual else {})})
+    if pid and not manual:
+        return 'parked'
+    reason = (f"{UNPARKED_TAG} {symbol}: an order's outcome is unknown and Blave cannot track it "
+              f"({str(error)[:60]}) — check the position, tell the agent what filled")
+    try:
+        guard.trip_halt(reason[:200], 'reconciler', unconfirmed={'symbol': symbol, 'park_id': pid})
+    except Exception as e:  # the in-memory flag is set first (lib/guard)
+        logging.error(f"[reconcile] HALT for the unparked order did not persist: {e}")
+    return 'halted'
+
+
+def _retry_parks():
+    """Re-park what a full disk refused; the keys still waiting are held like parked ones."""
+    left = []
+    for args, kw, exchange, names in _park_retry:
+        try:
+            _unconfirmed.park(*args, **kw)
+        except Exception:
+            left.append((args, kw, exchange, names))
+    _park_retry[:] = left
+    return {a[0] for a, _, _, _ in left}
+
+
+def _this_accounts(row):
+    """Is this row of a file every exchange account writes (order_errors.json, orders.jsonl) this
+    process's? A row without `account`, or with the original account's id, is the original account's;
+    a process with no BLAVE_ACCOUNT, or the original account's, is the original account's."""
+    def key(acct):
+        return acct if isinstance(acct, str) and acct and venue_of(acct) != acct else None
+    return key(row.get('account')) == key(os.environ.get('BLAVE_ACCOUNT'))
+
+
+def mark_inflight_released(ids, interrupted=False):
+    """The 全部平倉 rows of in-flight orders (inflight_id = the marker's file name) end in place:
+    released once the marker is gone. interrupted = reap_dead_inflight took it (that P1 —
+    前次執行中斷 — carries it from there, so no filled is claimed). Best-effort."""
+    try:
+        path = 'manager/order_errors.json'
+        rows = _order_errors_for_update(path)
+        hit = [r for r in rows or [] if isinstance(r, dict) and r.get('inflight_id') in ids
+               and not r.get('released') and _this_accounts(r)]
+        if not hit:
+            return
+        now = datetime.utcnow().isoformat()
+        for r in hit:
+            r.update(released=True, released_at=now)
+            if interrupted:
+                r['interrupted'] = True
+            else:
+                r['filled'] = _filled_since(r.get('symbol'), r.get('ts'))
+        tmp = f'{path}.{os.getpid()}.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(_keep_order_error_rows(rows), f, indent=2)
+        atomic_replace(tmp, path)
+    except Exception as e:
+        logging.warning(f'failed to mark inflight rows {ids} released: {e}')
+
+
+def _filled_since(symbol, ts):
+    """Did this account's book get a fill on this symbol at or after ts (orders.jsonl)?"""
+    try:
+        with open(_ORDERS_LOG_PATH) as f:
+            for ln in f:
+                if symbol not in ln:
+                    continue
+                try:
+                    e = json.loads(ln)
+                except ValueError:
+                    continue
+                if e.get('symbol') == symbol and _this_accounts(e) and str(e.get('ts') or '') >= str(ts or '') and any(
+                        float(l.get('executed_qty') or 0) > 0 for l in e.get('legs') or []):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def _close_inflight_rows():
+    """Each round: 全部平倉 rows whose inflight marker is gone end (mark_inflight_released, which takes this
+    process's account's rows only: the markers are its own)."""
+    try:
+        rows = load_json('manager/order_errors.json')
+    except (OSError, ValueError):
+        return
+    if not isinstance(rows, list):
+        return
+    open_ids = {r.get('inflight_id') for r in rows
+                if isinstance(r, dict) and r.get('inflight_id') and not r.get('released')}
+    if not open_ids:
+        return
+    try:
+        from lib.execute import _INFLIGHT_DIR
+    except ImportError:
+        return
+    gone = {i for i in open_ids if not os.path.exists(os.path.join(_INFLIGHT_DIR, i + '.json'))}
+    if gone:
+        mark_inflight_released(gone)
+
+
+def mark_park_released(pid, filled):
+    """The order_errors rows of a park that was settled get released / filled, so the pages
+    stop painting 暫停開倉 for it and the platform logs the release (P3). Best-effort."""
+    try:
+        path = 'manager/order_errors.json'
+        rows = _order_errors_for_update(path)
+        hit = [r for r in rows or [] if isinstance(r, dict) and r.get('park_id') == pid]
+        if not hit:
+            return
+        now = datetime.utcnow().isoformat()
+        for r in hit:
+            r.update(released=True, released_at=now, filled=bool(filled))
+        tmp = f'{path}.{os.getpid()}.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(_keep_order_error_rows(rows), f, indent=2)
+        atomic_replace(tmp, path)
+    except Exception as e:
+        logging.warning(f'failed to mark park {pid} released: {e}')
+
+
+def mark_rows_released(pick):
+    """mark_park_released for rows with no park id: pick(row) → None (leave it), its `filled`, or a
+    dict of fields to set with it (`filled` among them). Best-effort."""
+    try:
+        path = 'manager/order_errors.json'
+        rows = _order_errors_for_update(path)
+        hit = [(r, f) for r in rows or [] if isinstance(r, dict) and not r.get('released')
+               for f in (pick(r),) if f is not None]
+        if not hit:
+            return
+        now = datetime.utcnow().isoformat()
+        for r, filled in hit:
+            more = dict(filled) if isinstance(filled, dict) else {'filled': filled}
+            r.update(released=True, released_at=now, **{**more, 'filled': bool(more.get('filled'))})
+        tmp = f'{path}.{os.getpid()}.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(_keep_order_error_rows(rows), f, indent=2)
+        atomic_replace(tmp, path)
+    except Exception as e:
+        logging.warning(f'failed to mark rows released: {e}')
+
+
+def annotate_rows(pick):
+    """Set fields on order_errors rows, released or not: pick(row) → None (leave it) or a dict of fields. Best-effort
+    (the reconciler's CTPro recovery check marks the released switch-off row it has judged)."""
+    try:
+        path = 'manager/order_errors.json'
+        rows = _order_errors_for_update(path)
+        hit = [(r, f) for r in rows or [] if isinstance(r, dict) for f in (pick(r),) if f]
+        if not hit:
+            return
+        for r, fields in hit:
+            r.update(fields)
+        tmp = f'{path}.{os.getpid()}.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(_keep_order_error_rows(rows), f, indent=2)
+        atomic_replace(tmp, path)
+    except Exception as e:
+        logging.warning(f'failed to annotate rows: {e}')
+
+
+def _booked_park_ids(field='unconfirmed_park_id'):
+    """Park ids already in orders.jsonl under `field` ('unconfirmed_park_id': lib/unconfirmed;
+    'late_fill_park_id': the reconciler's hand-wired parks). An unreadable file raises."""
+    out = set()
+    try:
+        with open(_ORDERS_LOG_PATH) as f:
+            for ln in f:
+                if f'"{field}"' not in ln:
+                    continue
+                try:
+                    out.add(json.loads(ln).get(field))
+                except ValueError:
+                    continue  # a line cut by a full disk: it booked nothing
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def late_fill_booked(park_id):
+    """True when book_late_fill already wrote `park_id`. Raises when orders.jsonl is unreadable."""
+    return park_id in _booked_park_ids('late_fill_park_id')
+
+
+def book_unconfirmed(key, entry, qty, price, source, pid=None):
+    """Book a parked order's fill (lib/unconfirmed) the way a confirmed leg is
+    booked: notional signed_diff for the cost, signed_qty for the quantity, and the
+    netted part (lib/venue_wiring._netted_room / _netted_exit). A park id the book
+    already has is not booked twice (a crash between booking and the release)."""
+    pid = pid or _unconfirmed.park_id(entry)
+    if _sent_before_reset(entry.get('venue'), entry.get('parked_at')):
+        logging.warning(f"[reconcile] parked {key} {pid} predates {entry.get('venue')}'s book reset — "
+                        f"not booked, released")
+        guard.audit('order_unconfirmed_dropped_reset', symbol=key, park_id=pid, venue=entry.get('venue'))
+        return
+    # a close of the whole account position: past the bot's own share it was the user's
+    cap = entry.get('book_cap')
+    if cap is None and entry.get('book_cap_cost') is not None and price > 0:
+        cap = float(entry['book_cap_cost']) / price
+    if cap is not None and qty > float(cap):
+        qty = float(f"{float(cap):.12g}")
+        if qty <= 0:
+            return
+    if pid in _booked_park_ids():
+        logging.info(f"[reconcile] parked {key} {pid} already in the book — not booked again")
+        return
+    sign = (float(entry['sign']) if entry.get('sign') in (1, -1)
+            else 1.0 if float(entry.get('signed_diff') or 0) >= 0 else -1.0)
+    leg = {'signed_diff': round(sign * qty * price, 2), 'reduce_only': bool(entry.get('reduce_only')),
+           'fill_price': price, 'executed_qty': qty, 'exchange': entry.get('venue'),
+           'signed_qty': sign * qty}
+    if float(entry.get('netted_room') or 0) > 0:
+        leg['netted_qty'] = float(f"{min(float(entry['netted_room']), qty):.12g}")
+    if entry.get('netted_exit'):
+        leg['netted_exit'] = True
+    _append_reconciler_log({
+        'action': 'BUY' if sign > 0 else 'SELL', 'symbol': key,
+        'signed_diff': entry.get('signed_diff'), 'exchange': entry.get('venue'),
+        'asset_spec': entry.get('asset_spec'), 'contributors': entry.get('contributors') or [],
+        'legs': [leg], 'unconfirmed_order_id': entry.get('order_id'),
+        'unconfirmed_park_id': pid, 'resolved_by': source}, strict=True)
+    guard.audit('order_unconfirmed_booked', symbol=key, park_id=pid,
+                executed_qty=qty, avg_price=price, source=source)
+
+
+def _settle_parked(query=None, now=None, cancel=None):
+    """Query every parked order first thing in a round (before the book is read, so a
+    fill booked here is in this round's diff). Returns {key: parked reduce cost} for the
+    keys still held (that cost is what parked closes may already have taken off the
+    book — reduce legs leave it alone; a parked entry adds 0, its key alone holds entries);
+    None = the park file is unreadable, nothing may trade this round. One order's trouble
+    keeps only that order parked."""
+    if _unconfirmed is None:
+        return {}
+    _close_inflight_rows()
+    waiting = _retry_parks() if _park_retry else set()
+    try:
+        rows = _unconfirmed.load()
+    except _unconfirmed.ParkUnreadable as e:
+        logging.error(f"[reconcile] {e} — no orders this round")
+        return None
+    if not rows:
+        return {k: float('inf') for k in waiting}
+    if query is None:
+        from lib.venue_wiring import query_parked_order as query
+    if cancel is None:
+        try:
+            from lib.venue_wiring import cancel_parked_order as cancel
+        except ImportError:  # half-updated workspace
+            cancel = lambda entry: False  # noqa: E731
+    now = time.time() if now is None else now
+    held = {k: float('inf') for k in waiting}
+
+    def _reduce_cost(entry):
+        return abs(float(entry.get('signed_diff') or 0)) if entry.get('reduce_only') else 0.0
+
+    for pid, entry in rows.items():
+        key = entry.get('key') if isinstance(entry, dict) else None
+        counted = False
+        try:
+            res = None if entry.get('manual') else query(entry)
+            if res is None and entry.get('limit') and not entry.get('manual') and cancel(entry):
+                # a limit that may still rest (chase post): pulled, then read to its end
+                res = query(entry)
+            if res is not None:
+                qty, price = res
+
+                def _book(e, qty=qty, price=price, pid=pid):
+                    if qty > 0:
+                        book_unconfirmed(e['key'], e, qty, price, source='venue', pid=pid)
+
+                if _unconfirmed.settle(pid, _book):
+                    mark_park_released(pid, qty > 0)
+                    guard.audit('order_unconfirmed_resolved', symbol=key, park_id=pid,
+                                executed_qty=qty)
+                    logging.info(f"[reconcile] parked {key} {pid} resolved: filled {qty:g}")
+                continue
+            held[key] = held.get(key, 0.0) + _reduce_cost(entry)
+            counted = True
+            remind = _unconfirmed.remind_due(entry, now)
+            fields = {'reads': int(entry.get('reads') or 0) + 1}
+            if remind:
+                fields['reminded_at'] = now
+            if _unconfirmed.update(pid, **fields) and remind:
+                _record_order_error(
+                    key, entry.get('venue'),
+                    f"order {pid} outcome still unknown — new entries on this symbol stay "
+                    f"paused; check the position on the venue",
+                    extra={'kind': 'order_unconfirmed', 'stuck': True, 'park_id': pid,
+                           'strategies': _strategy_names(entry.get('contributors')),
+                           **({'manual': True} if entry.get('manual') else {})})
+        except Exception as e:
+            logging.error(f"[reconcile] parked {key} {pid}: {type(e).__name__}: {e} — kept parked")
+            if key and not counted:
+                held[key] = held.get(key, 0.0) + _reduce_cost(entry)
+    return held
 
 
 # ── self-ledger (bot's own tracked position, decoupled from the exchange's
@@ -179,6 +1019,56 @@ def _record_order_error(symbol, exchange, error, extra=None):
 _LEDGER_SEED_PATH = 'manager/ledger_seed.json'
 _ORDERS_LOG_PATH  = 'manager/orders.jsonl'
 _LEDGER_ADOPTION_PATH = 'manager/ledger_migration.json'
+_SEED_LOCK_PATH = 'state/ledger_seed.lock'
+_SEED_LOCK_TIMEOUT_S = 30
+_seed_rlock = threading.RLock()
+_seed_held = {'depth': 0, 'fh': None}
+
+
+@contextmanager
+def _seed_lock(timeout=_SEED_LOCK_TIMEOUT_S):
+    """Every read-modify-write of the seed holds this: the reconciler, flatten, the bind and
+    the unbind write it from separate processes, and a save from a stale read silently drops
+    the other's change (an unbind's venue_reset gone, another venue's zeroed row back).
+    Across processes (flock / msvcrt), re-entrant inside one. Raises TimeoutError."""
+    if not _seed_rlock.acquire(timeout=timeout):
+        raise TimeoutError(f"{_SEED_LOCK_PATH} busy in this process past {timeout}s")
+    try:
+        if _seed_held['depth'] == 0:
+            os.makedirs(os.path.dirname(_SEED_LOCK_PATH), exist_ok=True)
+            fh = open(_SEED_LOCK_PATH, 'a+')
+            deadline = time.time() + timeout
+            while True:
+                try:
+                    if _fcntl is not None:
+                        _fcntl.flock(fh, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                    elif _msvcrt is not None:
+                        _msvcrt.locking(fh.fileno(), _msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.time() >= deadline:
+                        fh.close()
+                        raise TimeoutError(f"{_SEED_LOCK_PATH} held by another process past {timeout}s")
+                    time.sleep(0.05)
+            _seed_held['fh'] = fh
+        _seed_held['depth'] += 1
+        try:
+            yield
+        finally:
+            _seed_held['depth'] -= 1
+            if _seed_held['depth'] == 0:
+                _seed_held['fh'].close()
+                _seed_held['fh'] = None
+    finally:
+        _seed_rlock.release()
+
+
+def _seed_rmw(fn):
+    @functools.wraps(fn)
+    def run(*a, **kw):
+        with _seed_lock():
+            return fn(*a, **kw)
+    return run
 
 
 def _load_ledger_seed():
@@ -203,8 +1093,7 @@ def _load_ledger_seed():
     empty = {'seeded_at': '', 'own_only_basis': None, 'symbols': {}, 'pending': {},
              'venue_reset': {}, 'venue_account': {}}
     try:
-        with open(_LEDGER_SEED_PATH) as f:
-            raw = json.load(f)
+        raw = load_json(_LEDGER_SEED_PATH)
         if not isinstance(raw, dict):
             return empty
         rows = {}
@@ -244,6 +1133,151 @@ def _seed_key(symbol, venue):
 _CURRENT = object()  # "the venue this machine trades on" — see book_venue()
 
 
+def _paper_tw_market(exchange, sym, market):
+    """A TW stock on paper is held as cash shares whatever the strategy's
+    MARKET says (Wei 10-17): spot pays the full price from cash, no leverage,
+    no short — what a real 現股 account can do."""
+    return 'spot' if exchange == 'paper' and _tw_stock(sym) else market
+
+
+def _tw_stock(sym):
+    try:
+        from lib.paper_data import is_tw_stock
+    except ImportError:
+        return False
+    return is_tw_stock(sym)
+
+
+_PAPER_TW_CLOSE_PATH = 'state/paper_tw_close.json'
+
+
+_PAPER_TW_CANCEL = 'close-all: 開盤前已按啟動下單,延後的台股平倉取消,改照策略目標下單'
+_PAPER_TW_CANCEL_RESTART = ('close-all: 機器重開後按了啟動下單(重開後要按它才會恢復下單),'
+                            '延後的台股平倉一併取消,改照策略目標下單')
+_FUT_TW_CANCEL = 'close-all: 開盤前已按啟動下單,延後的台指期平倉取消,改照策略目標下單'
+_FUT_TW_CANCEL_RESTART = ('close-all: 機器重開後按了啟動下單(重開後要按它才會恢復下單),'
+                          '延後的台指期平倉一併取消,改照策略目標下單')
+
+
+_TW_DEFER_DROPPED = 'close-all: 更新後取消等開盤的平倉，部位還在、沒有停損，要自己平'
+_TW_DEFER_DROPPED_PAPER = 'close-all: 更新後取消等開盤的平倉，模擬部位還在，要平請跟 agent 說'
+_TW_DEFER_DROPPED_UNREAD = 'close-all: 更新後取消等開盤的平倉，部位可能還在、沒有停損，要自己查'
+_TW_DEFER_DROPPED_UNREAD_PAPER = 'close-all: 更新後取消等開盤的平倉，模擬部位可能還在，要平請跟 agent 說'
+
+
+def _drop_tw_deferred(diff_actual, halted, book_known=True):
+    """A 0.1.53 close-all deferred these keys to the first round after the open
+    (state/paper_tw_close.json). Since Wei 11-15 nothing a user pressed moves at the open:
+    they are never sent. Every dropped key gets its own failure row (`symbol` = that key, so the
+    positions table can match it): under HALT order_error, P1 real / P2 paper — the user was told
+    it would close, so it is not dropped quietly; resumed, the old cancel row. A key a readable book
+    shows flat (size 0, or no row: the book drops flat rows) is not said; a round with no book to
+    read (book_known False: no baseline yet) says every key, as unread. The rows are written only once the file is gone, so they are not
+    repeated each round; a file that cannot be removed is retried next round, still never sent."""
+    try:
+        rec = load_json(_PAPER_TW_CLOSE_PATH)
+        keys = set(rec.get('keys') or [])
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, AttributeError):
+        rec, keys = {}, set()
+    try:
+        os.remove(_PAPER_TW_CLOSE_PATH)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logging.error(f"[reconcile] {_PAPER_TW_CLOSE_PATH} not removed ({e}) — its closes stay unsent")
+        return
+    unread = set() if book_known else {k for k in keys if k not in diff_actual}
+    held = {k for k in keys if float((diff_actual.get(k) or {}).get('size') or 0) > 0}
+    if not held and not unread:
+        return
+    restart = bool(rec.get('restart_at'))
+    if halted:
+        logging.error(f"[reconcile] close-all deferred to the open dropped: {sorted(held | unread)}")
+    for k in sorted(held | unread):
+        stock = _tw_stock(split_key(k)[0])
+        venue = (diff_actual.get(k) or {}).get('exchange') or ('paper' if stock else book_venue())
+        paper = venue == 'paper'
+        if halted:
+            if k in unread:
+                text = _TW_DEFER_DROPPED_UNREAD_PAPER if paper else _TW_DEFER_DROPPED_UNREAD
+            else:
+                text = _TW_DEFER_DROPPED_PAPER if paper else _TW_DEFER_DROPPED
+        elif stock:
+            text = _PAPER_TW_CANCEL_RESTART if restart else _PAPER_TW_CANCEL
+        else:
+            text = _FUT_TW_CANCEL_RESTART if restart else _FUT_TW_CANCEL
+        _record_order_error(k, venue, text)
+
+
+def _paper_tw_closed_keys(target, diff_actual):
+    """Keys of TW stocks traded on paper while the TWSE session is shut
+    (lib.paper_data.tw_session_open): held as is on BOTH sides, like a gated
+    symbol — no entry and no close until 09:00, the way the exchange would
+    hold them. A daily strategy's after-close signal so fills the next session
+    at the latest close. Empty on an older lib/paper_data."""
+    try:
+        from lib.paper_data import is_tw_stock, tw_session_open
+    except ImportError:
+        return set()
+    keys = set()
+    for k in set(target) | set(diff_actual):
+        if not is_tw_stock(split_key(k)[0]):
+            continue
+        venue = (target.get(k) or {}).get('exchange') or (diff_actual.get(k) or {}).get('exchange')
+        if (venue or book_venue()) == 'paper':
+            keys.add(k)
+    if not keys:
+        return set()
+    try:
+        from lib.venue_wiring import read_env
+        env = read_env()
+    except Exception:
+        env = {}
+    return set() if tw_session_open(env) else keys
+
+
+def _venue_paused_keys(target, diff_actual):
+    """Keys on the auto-wired venue that it pauses right now (lib.venue_wiring.paused_symbols):
+    held on both sides like a closed TW session — an order would only come back refused
+    every round. Paper, TW brokers and an older lib: none."""
+    try:
+        from lib.venue_wiring import hand_wired_venue, paused_symbols
+        if hand_wired_venue():
+            return set()
+        keys = {k for k in set(target) | set(diff_actual)
+                if ((target.get(k) or {}).get('exchange') or (diff_actual.get(k) or {}).get('exchange')
+                    or book_venue()) != 'paper'}
+        return paused_symbols(keys) if keys else set()
+    except Exception as e:
+        logging.warning(f"[reconcile] venue pause check skipped ({e})")
+        return set()
+
+
+def _signed_size(row):
+    if not row:
+        return 0.0
+    size = float(row.get('size') or 0)
+    return -size if row.get('side') == 'short' else size
+
+
+def _paused_split(paused, target, diff_actual):
+    """BingX status 25 forbids OPENING only (FORBIDDEN_TO_OPEN): a reduce or a close of a paused
+    key goes out as usual (a venue refusal is reported as any refusal); an entry or an add is
+    held; a flip keeps only its close leg. Returns (keys held as is, keys that only close)."""
+    hold, close_only = set(), set()
+    for k in paused:
+        t, a = _signed_size(target.get(k)), _signed_size(diff_actual.get(k))
+        if t == 0 or (a != 0 and (t > 0) == (a > 0) and abs(t) <= abs(a)):
+            continue
+        if a != 0 and (t > 0) != (a > 0):
+            close_only.add(k)
+        else:
+            hold.add(k)
+    return hold, close_only
+
+
 def book_venue():
     """The venue the bot's book is read and written for: the one the reconciler
     trades on (the bound TW broker, else the auto-wired venue). None when no
@@ -252,15 +1286,25 @@ def book_venue():
     try:
         from lib.venue_wiring import detect_venue, hand_wired_venue, read_env
         hand_wired = hand_wired_venue()
-        if hand_wired:
-            return hand_wired
-        return detect_venue(read_env())
+        venue = hand_wired or detect_venue(read_env())
     except Exception:
         return None
+    # a process for one exchange account: its book is keyed by the account id (the legacy
+    # account's id is its venue, so a machine with one account keys it as before)
+    return _book_key(venue)
+
+
+def _book_key(venue):
+    """The book's key for `venue` in this process: the process's exchange account when it is one
+    of `venue`'s (the legacy account's id is the venue id), else `venue` as given. Every seed,
+    park and reset lookup by a venue goes through it — a venue name in an account's process means
+    that account's book, never the legacy one (tests/check_multi_account_b.py scans for it)."""
+    account = os.environ.get('BLAVE_ACCOUNT')
+    return account if venue and account and venue_of(account) == venue else venue
 
 
 def _resolve_venue(venue):
-    return book_venue() if venue is _CURRENT else venue
+    return book_venue() if venue is _CURRENT else _book_key(venue)
 
 
 def _creds_fp(env, venue):
@@ -270,7 +1314,7 @@ def _creds_fp(env, venue):
     unreadable id changes nothing), never which account the book is (that is
     the exchange's id)."""
     h = hashlib.sha256()
-    prefix = f"{venue.upper()}_"
+    prefix = f"{venue_of(venue).upper()}_"
     for k in sorted(env or {}):
         ku = str(k).upper()
         if not ku.startswith(prefix):
@@ -286,7 +1330,7 @@ def _read_account_id(venue, env):
     without get_account_id (capital) — nothing to compare."""
     import importlib
     try:
-        mod = importlib.import_module(f"lib.account_{venue}")
+        mod = importlib.import_module(f"lib.account_{venue_of(venue)}")
     except ImportError:
         return None, None, False
     fn = getattr(mod, 'get_account_id', None)
@@ -348,7 +1392,12 @@ def book_account_check(env=None, venue=_CURRENT, account=_CURRENT):
         env = read_env()
     uid, err, transient = _read_account_id(venue, env) if account is _CURRENT else account
     if uid is None and err is None:
-        return 'unsupported', f"lib.account_{venue} has no get_account_id"
+        return 'unsupported', f"lib.account_{venue_of(venue)} has no get_account_id"
+    with _seed_lock():
+        return _book_account_decide(venue, env, uid, err, transient)
+
+
+def _book_account_decide(venue, env, uid, err, transient):
     fp = _creds_fp(env, venue)
     seed = _load_ledger_seed()
     accounts = dict(seed.get('venue_account') or {})
@@ -405,8 +1454,7 @@ def account_changed_reason(venue):
 
 def _account_guard_state():
     try:
-        with open(guard.ACCOUNT_GUARD_PATH) as f:
-            state = json.load(f)
+        state = load_json(guard.ACCOUNT_GUARD_PATH)
     except (OSError, ValueError):
         return {}
     return state if isinstance(state, dict) else {}
@@ -415,10 +1463,13 @@ def _account_guard_state():
 def book_hold_asking(venue):
     """Is the report asking the user about `venue` right now
     (account_guard.book_hold with `ask`)?"""
+    venue = _book_key(venue)
     hold = _account_guard_state().get('book_hold')
-    return isinstance(hold, dict) and bool(hold.get('ask')) and hold.get('venue') == venue
+    return (isinstance(hold, dict) and bool(hold.get('ask'))
+            and hold.get('venue') in (venue, venue_of(venue)))
 
 
+@_seed_rmw
 def book_account_confirm(venue, same, env=None):
     """The user's answer to a book hold (book_account_check → 'unreadable'):
     is the key now bound on `venue` the same exchange account the bot's book
@@ -436,7 +1487,7 @@ def book_account_confirm(venue, same, env=None):
     keep — a book.
     A 'same' after a 'different' for the same key is refused: the reset cannot
     be undone. Audited. Returns the outcome string."""
-    venue = str(venue or "").lower()
+    venue = _book_key(str(venue or "").lower())
     if env is None:
         from lib.venue_wiring import read_env
         env = read_env()
@@ -492,6 +1543,190 @@ def book_account_confirm(venue, same, env=None):
     return outcome
 
 
+_PENDING_SENT_PATHS = {venue_traits.PRESIDENT: 'state/president_pending_sent.json',
+                       venue_traits.CAPITAL: 'state/capital_pending_sent.json',
+                       # getattr: a half-updated workspace's venue_traits has no SINOPAC yet
+                       getattr(venue_traits, 'SINOPAC', None): 'state/sinopac_pending_sent.json'}
+# {venue: reset ts}: an unbind's reset whose cleanup (parked orders, pending_sent) is not done yet
+_RESET_TODO_PATH = p('state/venue_reset_todo.json')
+
+
+def _read_reset_todo():
+    try:
+        todo = load_json(_RESET_TODO_PATH)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(todo, dict):
+        raise ValueError(f"{_RESET_TODO_PATH} is not a JSON object")
+    return todo
+
+
+def _write_reset_todo(todo):
+    if not todo:
+        try:
+            _read_retry(os.remove, _RESET_TODO_PATH)
+        except FileNotFoundError:
+            pass
+        return
+    os.makedirs(os.path.dirname(_RESET_TODO_PATH), exist_ok=True)
+    tmp = f"{_RESET_TODO_PATH}.{os.getpid()}.tmp"
+    with open(tmp, 'w') as f:
+        json.dump(todo, f)
+    atomic_replace(tmp, _RESET_TODO_PATH)
+
+
+def _finish_venue_reset(venue):
+    """The cleanup an unbind's reset owes `venue`: its parked orders released, its
+    sent-but-unclaimed file deleted. ([released pids], [what is still left]); the
+    todo entry goes only when nothing is left."""
+    venue = _book_key(venue)
+    released, left = [], []
+    if _unconfirmed is not None:
+        try:
+            rows = _unconfirmed.load()
+        except Exception as e:
+            rows = {}
+            left.append(f"parked orders unreadable ({type(e).__name__})")
+        for pid, entry in rows.items():
+            if isinstance(entry, dict) and (_book_key(entry.get('venue')) == venue
+                                            or str(entry.get('key') or '').startswith(f"{venue}|")):
+                try:
+                    if _unconfirmed.release(pid):
+                        released.append(pid)
+                except Exception as e:
+                    left.append(f"park {pid} not released ({type(e).__name__})")
+    sent = _PENDING_SENT_PATHS.get(venue_of(venue))
+    # with its side file (lib/president_vault.park_side): left behind, its rows are read as parked
+    for path in (sent, sent + '.unsaved') if sent else ():
+        try:
+            _read_retry(os.remove, path)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            left.append(f"{path} not deleted ({type(e).__name__})")
+    if not left:
+        with _seed_lock():
+            todo = _read_reset_todo()
+            if todo.pop(venue, None) is not None:
+                _write_reset_todo(todo)
+    return released, left
+
+
+def _venue_reset_at(venue):
+    """The seed's venue_reset[venue] as a datetime, None when there is none. Read raw: the
+    seed unreadable raises (the caller keeps whatever it was about to book or drop)."""
+    venue = _book_key(venue)
+    try:
+        raw = load_json(_LEDGER_SEED_PATH)
+    except FileNotFoundError:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"{_LEDGER_SEED_PATH} is not a JSON object")
+    at = (raw.get('venue_reset') or {}).get(venue) if venue else None
+    return datetime.fromisoformat(str(at)) if at else None
+
+
+def _sent_before_reset(venue, sent_epoch):
+    """An order sent before `venue`'s book was reset (an unbind, another account) belongs to
+    the book that was emptied: booked now it would be a position the bot never held on the
+    new one. The seed's venue_reset is the only commit point — this never depends on the
+    unbind's cleanup having deleted the order's record. Unknown send time on a venue that
+    was reset: not booked (every real park row carries one)."""
+    reset = _venue_reset_at(venue)
+    if reset is None:
+        return False
+    try:
+        return datetime.utcfromtimestamp(float(sent_epoch)) <= reset
+    except (TypeError, ValueError, OverflowError, OSError):
+        return True
+
+
+def _settle_reset_todo(venue):
+    """Before `venue`'s book is read: finish an unbind's owed cleanup (release its parked
+    orders, delete its pending_sent). Hygiene only — what was sent before the reset is
+    never booked anyway (_sent_before_reset) — so nothing here raises: what is still
+    left stays owed and is tried again on the next read. A todo entry newer than the
+    seed's venue_reset is a reset that never committed: dropped, nothing cleaned; the seed
+    unreadable keeps it."""
+    venue = _book_key(venue)
+    if not os.path.exists(_RESET_TODO_PATH):
+        return
+    try:
+        at = _read_reset_todo().get(venue)
+        if not at:
+            return
+        reset = _venue_reset_at(venue)
+    except (OSError, ValueError) as e:
+        logging.warning(f"[ledger] {venue}: owed unbind cleanup not checked ({type(e).__name__})")
+        return
+    try:
+        if reset is None or reset < datetime.fromisoformat(str(at)):
+            with _seed_lock():
+                todo = _read_reset_todo()
+                todo.pop(venue, None)
+                _write_reset_todo(todo)
+            return
+        released, left = _finish_venue_reset(venue)
+    except (OSError, ValueError) as e:
+        logging.warning(f"[ledger] {venue}: owed unbind cleanup not done ({type(e).__name__})")
+        return
+    if released:
+        guard.audit("book_reset_cleanup", venue=venue, released=released)
+    if left:
+        logging.warning(f"[ledger] {venue}: unbind cleanup still owed: {left}")
+
+
+def reset_venue_book(venue, reason):
+    """`venue` was unbound (Wei 2026-11-06): the bot holds nothing there any more.
+    Its book restarts now (`venue_reset`, the same cut book_account_check makes for
+    another account), its recorded account and to-be-migrated symbols go, and the
+    orders still parked or sent-but-unclaimed there are dropped — booked later, any
+    of them would grow a position on the empty book. Whatever stays on the account
+    is the user's from here on.
+    Every other venue's rows, fills and parked orders, `seeded_at` and
+    `own_only_basis` are untouched: the seed is edited, never rewritten fresh, or
+    book_ready() turns False and the next start adopts the user's positions.
+    The seed write is the commit point. Before it, any failure raises and nothing is
+    written; after it the reset holds, and a cleanup step that fails (a Windows file
+    lock, an unreadable park file) stays owed in state/venue_reset_todo.json and is
+    retried on every read of this venue's book (_settle_reset_todo). Correctness never
+    waits on it: a parked order or late fill sent before venue_reset is not booked
+    (_sent_before_reset). Returns {'released', 'left'}."""
+    guard.mark_money_process()  # writes the ledger: Stop in the chat never kills this process (lib/guard)
+    venue = _book_key(str(venue or '').lower())
+    if not venue:
+        raise ValueError('reset_venue_book needs a venue')
+    with _seed_lock():
+        try:
+            raw = load_json(_LEDGER_SEED_PATH)
+        except FileNotFoundError:
+            raw = {}
+        if not isinstance(raw, dict):
+            raise ValueError(f"{_LEDGER_SEED_PATH} is not a JSON object")
+        seed = _load_ledger_seed()
+        kept = ('seeded_at', 'own_only_basis', 'symbols', 'venue_reset', 'venue_account')
+        if any(raw.get(k) for k in kept) and not any(seed.get(k) for k in kept):
+            # _load_ledger_seed's empty fallback: saving it would wipe every venue's book
+            raise ValueError(f"{_LEDGER_SEED_PATH} unreadable")
+        now = datetime.utcnow().isoformat()
+        todo = _read_reset_todo()
+        todo[venue] = now
+        _write_reset_todo(todo)  # owed before the reset counts; a reset that never lands drops it
+        seed['venue_reset'] = {**(seed.get('venue_reset') or {}), venue: now}
+        seed['pending'] = {k: v for k, v in (seed.get('pending') or {}).items()
+                           if not str(k).startswith(f"{venue}|")}
+        accounts = dict(seed.get('venue_account') or {})
+        accounts.pop(venue, None)
+        seed['venue_account'] = accounts
+        _save_ledger_seed(seed)
+    # outside the seed lock: settling a parked order takes the park lock and then the seed's
+    released, left = _finish_venue_reset(venue)
+    guard.audit("book_reset", venue=venue, reason=reason, released=released, left=left)
+    if left:
+        logging.warning(f"[ledger] {venue} book reset; cleanup still owed: {left}")
+    return {'released': released, 'left': left}
+
+
 def book_ready(config=None):
     """The book has a baseline the own-positions rule can trust: written by this
     lib (`own_only_basis`), or a machine that was already on the book
@@ -529,9 +1764,10 @@ def _save_ledger_seed(seed):
     tmp = _LEDGER_SEED_PATH + '.tmp'
     with open(tmp, 'w') as f:
         json.dump(out, f, indent=2)
-    os.replace(tmp, _LEDGER_SEED_PATH)
+    atomic_replace(tmp, _LEDGER_SEED_PATH)
 
 
+@_seed_rmw
 def claim_unvenued_rows(venue=_CURRENT):
     """Rows written before books were per venue (seed_ledger --absorb, older
     zero rows) carry no venue and would read as the bot's on EVERY bound venue
@@ -544,7 +1780,11 @@ def claim_unvenued_rows(venue=_CURRENT):
         have moved since. No fill, or fills on two venues: the row is parked
         as "?" — no venue's book reads it (the bot's old share there is left
         alone, never sold on the wrong venue) — and said once.
-    A newer row of the same symbol on the claimed venue wins."""
+    A newer row of the same symbol on the claimed venue wins.
+    Not in a process started for one account (BLAVE_ACCOUNT): it sees its own keys only and would claim
+    every row for itself; the rows were claimed before the machine had a second account."""
+    if os.environ.get("BLAVE_ACCOUNT"):
+        return
     venue = _resolve_venue(venue)
     if not venue:
         return
@@ -599,8 +1839,8 @@ def _fill_venues():
                     e = json.loads(line)
                 except ValueError:
                     continue
-                if e.get('symbol') and e.get('exchange'):
-                    out.setdefault(e['symbol'], set()).add(e['exchange'])
+                if e.get('symbol') and (e.get('account') or e.get('exchange')):
+                    out.setdefault(e['symbol'], set()).add(e.get('account') or e['exchange'])
     except OSError:
         pass
     return out
@@ -660,12 +1900,17 @@ def seed_ledger(get_positions_fn, absorb=False, get_qty_fn=None, venue=_CURRENT)
     # 'seeded_at' cuts off history for EVERY symbol, incl. ones with no row —
     # pre-seed orders.jsonl history must never leak into the ledger
     # which account each venue's book belongs to outlives a re-seed: fills from
-    # here on are still that account's (book_account_check)
-    _save_ledger_seed({'seeded_at': now, 'own_only_basis': 1, 'symbols': symbols,
-                       'venue_account': _load_ledger_seed()['venue_account']})
+    # here on are still that account's (book_account_check); so does each venue's
+    # last reset (_sent_before_reset)
+    with _seed_lock():
+        prev = _load_ledger_seed()
+        _save_ledger_seed({'seeded_at': now, 'own_only_basis': 1, 'symbols': symbols,
+                           'venue_account': prev['venue_account'],
+                           'venue_reset': prev['venue_reset']})
     return {v['symbol']: v['size'] for v in symbols.values()}
 
 
+@_seed_rmw
 def zero_ledger_symbols(symbols, venue=_CURRENT):
     """Reset the self-ledger baseline to flat, timestamped now, for exactly
     these symbols — every OTHER symbol's seed and accumulated history is left
@@ -705,7 +1950,7 @@ def _spot_holding(sym):
     import importlib
     from lib.venue_wiring import _spot_base, detect_venue, read_env
     env = read_env()
-    order = importlib.import_module(f"lib.order_{detect_venue(env)}")
+    order = importlib.import_module(f"lib.order_{venue_of(detect_venue(env))}")
     return float(order.get_spot_balances(env).get(_spot_base(sym), 0.0))
 
 
@@ -734,8 +1979,7 @@ def _funded_states_unreadable(config):
         if not os.path.exists(path):
             continue
         try:
-            with open(path) as f:
-                st = json.load(f)
+            st = load_json(path)
             if not isinstance(st, dict):
                 bad.append(name)
         except (OSError, ValueError):
@@ -759,7 +2003,7 @@ def _venue_quantize(venue, key, qty, lots):
         return float(math.floor(qty + 1e-9))
     from lib.venue_wiring import _lot_base, read_env
     env = read_env()
-    order = importlib.import_module(f"lib.order_{venue}")
+    order = importlib.import_module(f"lib.order_{venue_of(venue)}")
     sym, market = split_key(key)
     if market == 'spot':
         try:
@@ -906,7 +2150,13 @@ def _auto_baseline(target, actual, config, fallback=False):
         if pending:
             doc['pending'] = {_seed_key(k, venue): {'strategy': n, 'since': now}
                               for k, n in pending.items()}
-        _save_ledger_seed(doc)
+        with _seed_lock():
+            # which account each venue's book belongs to, and when it was last reset, outlive the
+            # baseline (book_account_check, _sent_before_reset)
+            prev = _load_ledger_seed()
+            doc['venue_account'] = prev['venue_account']
+            doc['venue_reset'] = prev['venue_reset']
+            _save_ledger_seed(doc)
     except _BaselineWait as e:
         return wait(e.reason, [e.symbol])
     except Exception as e:
@@ -987,24 +2237,26 @@ def _strategy_key(name):
     constant. None when neither says."""
     sym = None
     try:
-        with open(f'strategies/{name}/stats.json') as f:
-            sym = (json.load(f) or {}).get('symbol')
+        sym = (load_json(f'strategies/{name}/stats.json') or {}).get('symbol')
     except (OSError, ValueError, AttributeError):
         pass
     if not sym:
         try:
-            with open(f'strategies/{name}/strategy.py') as f:
-                m = _SYMBOL_RE.search(f.read())
+            m = _SYMBOL_RE.search(_strategy_source(name))
             sym = m.group(1) if m else None
-        except OSError:
+        except (OSError, ValueError):
             sym = None
     if not sym or not isinstance(sym, str):
         return None
-    return market_key(sym.replace('-', '').upper(), strategy_market(name))
+    config = load_portfolio_config()
+    sym = execution_symbol(name, sym.replace('-', '').upper(), config)
+    return market_key(sym, _paper_tw_market((config.get('exchanges') or {}).get(name), sym,
+                                            strategy_market(name)))
 
 
 def _pending_symbols(venue):
     """Symbols waiting in the seed's `pending` — this venue's (None: every venue's)."""
+    venue = _book_key(venue)
     out = set()
     for pk in (_load_ledger_seed().get('pending') or {}):
         v, sym = pk.split('|', 1) if '|' in pk else (None, pk)
@@ -1053,14 +2305,20 @@ def resolve_pending(target, actual, config):
             continue
         done[pk] = row or {'size': 0.0, 'qty': 0.0, 'ts': now, 'venue': venue, 'symbol': sym}
     if done:
-        for pk, row in done.items():
-            seed['pending'].pop(pk, None)
-            _pending_seen.pop(pk, None)
-            seed['symbols'][pk] = row
-        _save_ledger_seed(seed)
-        decided = {r['symbol']: {'size': round(r['size'], 2), 'qty': r['qty']} for r in done.values()}
-        guard.audit('ledger_baseline_pending', venue=venue, decided=decided)
-        logging.warning(f"[ledger] waited-on symbols decided for {venue}: {decided}")
+        with _seed_lock():
+            seed = _load_ledger_seed()  # re-read under the lock: the decision above took reads
+            # one dropped meanwhile (an unbind's reset) stays dropped
+            done = {pk: row for pk, row in done.items() if pk in seed['pending']}
+            for pk, row in done.items():
+                seed['pending'].pop(pk, None)
+                _pending_seen.pop(pk, None)
+                seed['symbols'][pk] = row
+            if done:
+                _save_ledger_seed(seed)
+        if done:
+            decided = {r['symbol']: {'size': round(r['size'], 2), 'qty': r['qty']} for r in done.values()}
+            guard.audit('ledger_baseline_pending', venue=venue, decided=decided)
+            logging.warning(f"[ledger] waited-on symbols decided for {venue}: {decided}")
     return still
 
 
@@ -1110,6 +2368,8 @@ def _ledger_walk(venue=_CURRENT):
     # one venue's book: its own rows and fills, plus rows from before books were
     # per venue (no venue at all). The latest row of a symbol is its baseline.
     venue = _resolve_venue(venue)
+    if venue:
+        _settle_reset_todo(venue)
     reset_at = seed.get('venue_reset', {}).get(venue, '') if venue else ''
     base = {}
     for srow in seed['symbols'].values():
@@ -1185,8 +2445,8 @@ def _ledger_walk(venue=_CURRENT):
         # seeded_at, so zeroing one symbol never discards another symbol's
         # history — and seeded_at covers symbols flat at seed time, whose
         # pre-seed history must be excluded too (measured live 2026-08-20).
-        if venue is not None and entry.get('exchange') not in (None, venue):
-            continue  # another venue's fill: never this venue's position
+        if venue is not None and (entry.get('account') or entry.get('exchange')) not in (None, venue):
+            continue  # another venue's (or exchange account's) fill: never this book's position
         if reset_at and str(entry.get('ts') or '') <= reset_at:
             continue  # the previous account's fill on this venue
         cutoff = base.get(symbol, {}).get('ts') or seed['seeded_at']
@@ -1285,11 +2545,11 @@ def _ledger_walk(venue=_CURRENT):
 # settlement that left the account holding nothing of that root.
 
 def _contract_month_fn(venue):
-    if not venue_traits.has(venue, 'hand_wired'):
+    if not venue_traits.has(venue_of(venue), 'hand_wired'):
         return None
     import importlib
     try:
-        return getattr(importlib.import_module(f"lib.account_{venue}"), 'contract_month', None)
+        return getattr(importlib.import_module(f"lib.account_{venue_of(venue)}"), 'contract_month', None)
     except ImportError:
         return None
 
@@ -1443,15 +2703,14 @@ def ledger_positions(venue=_CURRENT):
 # position. The wiring reports every such read here; only a second one, at
 # least one reconciler poll after the first and with no contradicting read in
 # between, counts. Same file shape and helpers as state/signal_gate.json.
-_ACCOUNT_SHORT_PATH = 'state/ledger_account_short.json'
+_ACCOUNT_SHORT_PATH = p('state/ledger_account_short.json')
 _ACCOUNT_SHORT_MIN_S = 5      # manager/reconciler.py POLL_INTERVAL: never the same round
 _ACCOUNT_SHORT_MAX_S = 900    # unseen for 3 heartbeat rounds = not consecutive any more
 
 
 def _load_account_short():
     try:
-        with open(_ACCOUNT_SHORT_PATH) as f:
-            raw = json.load(f)
+        raw = load_json(_ACCOUNT_SHORT_PATH)
         return {str(k): {'first': float(v['first']), 'last': float(v['last'])}
                 for k, v in (raw or {}).items()}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -1464,7 +2723,7 @@ def _save_account_short(pending):
         tmp = _ACCOUNT_SHORT_PATH + '.tmp'
         with open(tmp, 'w') as f:
             json.dump(pending, f, indent=2)
-        os.replace(tmp, _ACCOUNT_SHORT_PATH)
+        atomic_replace(tmp, _ACCOUNT_SHORT_PATH)
     except OSError as e:
         logging.warning(f'ledger_account_short persist failed: {e}')
 
@@ -1556,10 +2815,12 @@ def settle_expired_months(actual, venue=_CURRENT, now=None):
     venue = _resolve_venue(venue)
     if not _contract_month_fn(venue):
         return set()
+    if _ctpro_book_on(venue):
+        return _settle_ctpro_months(actual, venue, now)
     import importlib
     from lib import president_contracts as tw
     try:
-        listed_fn = getattr(importlib.import_module(f"lib.account_{venue}"), 'listed_months', None)
+        listed_fn = getattr(importlib.import_module(f"lib.account_{venue_of(venue)}"), 'listed_months', None)
     except ImportError:
         listed_fn = None
     changed = set()
@@ -1599,10 +2860,142 @@ def settle_expired_months(actual, venue=_CURRENT, now=None):
     return changed
 
 
+def _ctpro_book_on(venue):
+    """CTPro sends for this book's venue with its book side on (lib/ctpro_route.book_on of this process's book key)."""
+    try:
+        from lib import ctpro_route
+    except ImportError:  # half-updated workspace: no CTPro path
+        return False
+    book_on = getattr(ctpro_route, 'book_on', None)
+    venue = _resolve_venue(venue) if venue else venue   # this process's account: another account of the broker is not the route's
+    return bool(venue and book_on and book_on(venue))
+
+
+def _settle_ctpro_months(actual, venue, now=None):
+    """settle_expired_months while CTPro sends for `venue` (spec §5.4 rule 4): CTPro rolls the months, so a root is
+    judged as a whole once a month the book holds is past its settlement — never inside a roll window, and only on the
+    same account net read again (two reads ≥ _ACCOUNT_SHORT_MIN_S apart; a short one ≥ ctpro_route.ODD_MIN_S, so a
+    roll's one transient read after 13:30 books nothing): the net = the book in other months → the book takes the
+    account's months (`ctpro_book_rolled`, nothing else; the same months already: nothing); short of the book (CTPro did
+    not roll, the month settled) → the book comes down to the account (`ledger_settled`, no notification), the file keeps
+    the target; more than the book → the extra is the user's, the book keeps its lots in a guessed month."""
+    from lib import ctpro_route
+    from lib import president_contracts as tw
+    venue = _resolve_venue(venue)
+    t = time.time() if now is None else now.timestamp()
+    changed = set()
+    for symbol, r in _ledger_walk(venue)[0].items():
+        if symbol not in ctpro_route.ROOTS:
+            continue
+        months = r.get('months') or {}
+        book = int(round(r['qty']))
+        row = (actual or {}).get(symbol) or {}
+        held = int(round(float(row.get('size') or 0))) * (1 if row.get('side') == 'long' else -1 if row.get('side') == 'short' else 0)
+        acct_months = {m: q for m, q in (row.get('months') or {}).items() if m and q}
+        short = ctpro_route.short_of(book, held)
+        due = (any(tw.settled_by_time(m, now) for m in months) and not ctpro_route.rolling(symbol, t)
+               and (short or {m: round(q) for m, q in months.items() if q} != acct_months or r.get('guess')))
+        key = f"{symbol}#settled{held:+d}" if due else None
+        _drop_settle_reads(symbol, key)
+        if not due or not note_account_short(key, True):
+            continue
+        seen = _load_account_short().get(key) or {}
+        if short and time.time() - float(seen.get('first') or time.time()) < ctpro_route.ODD_MIN_S:
+            continue
+        note_account_short(key, False)
+        if short:
+            new = held if held and (held > 0) == (book > 0) else 0
+            event = 'ledger_settled'
+        else:
+            new, event = book, 'ctpro_book_rolled'
+        fits = acct_months and abs(sum(acct_months.values()) - new) < 1e-9
+        _rebase_ledger_symbol(symbol, venue, acct_months if fits else ({} if new == 0 else None), qty=new)
+        pending = _load_account_short()
+        if pending.pop(symbol, None):
+            _save_account_short(pending)
+        logging.warning(f"[ledger] {symbol}: a book month past settlement, the account {held:+d} — book "
+                        f"{book:+d} → {new:+d} ({event})")
+        guard.audit(event, symbol=symbol, venue=venue, months=sorted(months), qty=book - new, book=book,
+                    held=held, ctpro=True)
+        changed.add(symbol)
+    return changed
+
+
+def _drop_settle_reads(symbol, keep):
+    """The settlement reads of `symbol` other than `keep` (a reading that changed starts its count over)."""
+    pending = _load_account_short()
+    stale = [k for k in pending if k.startswith(f"{symbol}#settled") and k != keep]
+    if stale:
+        for k in stale:
+            del pending[k]
+        _save_account_short(pending)
+
+
+def book_late_fill(symbol, venue, contract, lots, park_id=None, ordernos=None):
+    """One orders.jsonl line for `lots` (signed) of `symbol` in `contract` that
+    the venue confirmed only after the order call had returned without the fill
+    (統一 'sent' / 'unknown' — manager/reconciler._president_claim_pending). The
+    usual replay (_ledger_walk) books it and takes its month from `contract`, so
+    the trade history and the book stay one source; a guess row stays a guess.
+    No fill price: none was reported.
+
+    `park_id` makes it idempotent, the way book_unconfirmed is: an id already in
+    the book is not written again (False), and the line is appended strictly, so
+    any failure — the book unreadable, the append refused — raises and the caller
+    keeps its park row for the next round. Returns True when the line was written, None
+    when it was sent before the venue's book reset (an unbind) and so is not booked.
+    Without `park_id` (an older caller): not idempotent, a failed append only HALTs.
+    `ordernos`: the parked sends' order numbers, so the line names the send that filled
+    (runtime/portfolio_reporter.pair_unconfirmed_orders still pairs by nearest send)."""
+    venue = _resolve_venue(venue)
+    lots = float(lots)
+    sent = str(park_id).rsplit('@', 1)[-1] if park_id is not None else None
+    if _sent_before_reset(venue, sent):
+        # None, not False: the caller records it as dropped, not as adopted (reconciler)
+        logging.warning(f"[reconcile] late fill {symbol} {park_id} predates {venue}'s book reset — "
+                        f"not booked, the row is dropped")
+        return None
+    if park_id is not None and late_fill_booked(park_id):
+        logging.info(f"[reconcile] late fill {symbol} {park_id} already in the book — not booked again")
+        return False
+    held = (ledger_book(venue).get(symbol) or {}).get('qty') or 0.0
+    _append_reconciler_log({'action': 'BUY' if lots > 0 else 'SELL', 'symbol': symbol,
+                            'signed_diff': lots, 'exchange': venue_of(venue), 'late_fill': True,
+                            'contributors': [],
+                            'legs': [{'signed_diff': lots, 'reduce_only': held * lots < 0,
+                                      'signed_qty': lots, 'executed_qty': abs(lots),
+                                      'resolved_symbol': contract}],
+                            **({'late_fill_park_id': park_id} if park_id is not None else {}),
+                            **({'late_fill_ordernos': list(ordernos)} if ordernos else {})},
+                           strict=park_id is not None)
+    return True
+
+
+def book_ctpro_fill(symbol, venue, lots, fill_id):
+    """One orders.jsonl line for `lots` (signed) of `symbol` CTPro filled (manager/reconciler._ctpro_claim: the
+    account moved between the book and what Blave wrote). No contract: CTPro picks the month (the book's month is
+    a guessed front month, root-level as spec §5.4 wants). Strict: any failure raises, nothing half-booked; an id
+    already in the book is not written again (False). Returns True when written."""
+    venue = _resolve_venue(venue)
+    lots = float(lots)
+    if fill_id in _booked_park_ids('ctpro_fill_id'):
+        return False
+    held = (ledger_book(venue).get(symbol) or {}).get('qty') or 0.0
+    _append_reconciler_log({'action': 'BUY' if lots > 0 else 'SELL', 'symbol': symbol,
+                            'signed_diff': lots, 'exchange': venue_of(venue), 'ctpro_fill': True,
+                            'contributors': [],
+                            'legs': [{'signed_diff': lots, 'reduce_only': held * lots < 0,
+                                      'signed_qty': lots, 'executed_qty': abs(lots)}],
+                            'ctpro_fill_id': fill_id}, strict=True)
+    return True
+
+
+@_seed_rmw
 def _rebase_ledger_symbol(symbol, venue, months, qty=None):
     """One symbol's book restarts now at `months` ({} = flat) — a lots row,
     so its cost is its quantity. With `qty` and months=None the lots have no
     known month (the seed row is then read as a guessed front month)."""
+    venue = _book_key(venue)
     guard.mark_money_process()  # writes the ledger: Stop in the chat never kills this process (lib/guard)
     seed = _load_ledger_seed()
     qty = float(sum(months.values())) if qty is None else float(qty)
@@ -1748,7 +3141,7 @@ def _report_ledger_adoption():
         tmp = _LEDGER_ADOPTION_PATH + '.tmp'
         with open(tmp, 'w') as f:
             json.dump({'ts': datetime.utcnow().isoformat(), 'symbols': rows}, f, indent=2)
-        os.replace(tmp, _LEDGER_ADOPTION_PATH)
+        atomic_replace(tmp, _LEDGER_ADOPTION_PATH)
         guard.audit('ledger_adopted', symbols=rows)
         logging.warning(f"[ledger] quantity book adopted a pre-quantity ledger: {rows}")
     except Exception as e:
@@ -1758,20 +3151,20 @@ def _report_ledger_adoption():
 # ── signal gate (啟動,等新訊號才進場 — resume_wait) ─────────────────────────
 # state/signal_gate.json = {strategy: position_value_recorded_at_resume}.
 # Written by the runtime's resume_wait command right before it clears HALT.
-# While a funded strategy's CURRENT state.json position equals its recorded
-# value, that strategy has "no new signal yet": its symbol is excluded from
-# reconciling entirely — no catch-up entry, and no close-on-removal against
-# whatever the ledger/book already holds. The moment the position value
-# differs, the gate lifts PERMANENTLY (removed from the file) and the strategy
+# While a funded strategy's CURRENT state.json position keeps its recorded
+# direction, that strategy has "no new signal yet": its symbol is excluded from
+# reconciling — no catch-up entry, and no close-on-removal against whatever the
+# ledger/book already holds — except a reduce once its signal shrank (Wei
+# 2026-12-04, reconcile's reduce_ok). The moment the direction changes (0
+# included), the gate lifts PERMANENTLY (removed from the file) and the strategy
 # trades normally from then on. MultiCharts-style: the start button never
 # places orders; only a signal change does.
-_SIGNAL_GATE_PATH = 'state/signal_gate.json'
+_SIGNAL_GATE_PATH = p('state/signal_gate.json')
 
 
 def _load_signal_gate():
     try:
-        with open(_SIGNAL_GATE_PATH) as f:
-            raw = json.load(f)
+        raw = load_json(_SIGNAL_GATE_PATH)
         return {str(k): float(v) for k, v in (raw or {}).items()}
     except (OSError, ValueError, TypeError, AttributeError):
         return {}
@@ -1783,9 +3176,222 @@ def _save_signal_gate(gate):
         tmp = _SIGNAL_GATE_PATH + '.tmp'
         with open(tmp, 'w') as f:
             json.dump(gate, f, indent=2)
-        os.replace(tmp, _SIGNAL_GATE_PATH)
+        atomic_replace(tmp, _SIGNAL_GATE_PATH)
     except OSError as e:
         logging.warning(f'signal_gate persist failed: {e}')
+
+
+# ── what a waiting strategy is judged against (Wei 2026-12-04) ──────────────
+# Only the reconciler writes the record below; it starts over when the state is
+# `fresh` — a new reconciler process (every 啟動下單 restarts it) or a round
+# under HALT — so an amount changed while stopped is never chased.
+# state/signal_gate_amounts.json = {strategy: amount when the wait started}: a
+# lowered amount is a reduce like a shrunk signal (Wei 2026-12-04)
+_GATE_AMOUNTS_PATH = p('state/signal_gate_amounts.json')
+# a signal must be at least this much under its recorded size before the wait
+# reduces (Wei 2026-12-04): a vol-scaled signal wobbling around its record would
+# otherwise send a small reduce on every dip and never buy it back
+WAIT_REDUCE_MIN_SHRINK = 0.10
+# state/signal_gate_books.json = {key: {book, members: {strategy: {wp, wa, released, left, late}}}} or
+# {key: {blocked: true}}. What a waiting key may reduce (Wei 2026-12-05, 12-06) is kept per gated
+# strategy: each one's own shrink since its start (wa × wp → amount × signal now, the shrunk ones only)
+# less what was already released for it; the key's cap is their sum. A release is booked to the
+# strategies by the book's fall (fills, not orders): first to this round's room (left) in proportion,
+# then to releases still out from earlier rounds (late) — each of those counts the fall as its own,
+# since whose order filled is unknown (sells less, never twice); a book that grows books nothing
+# and forgets nothing. A neighbour's held reduce and another waiting strategy's surplus never enter it. When a strategy's start is re-recorded (the
+# amounts at a new process or under HALT, the signal at another 啟動，等新訊號), its part held stays
+# what it was: released = new start − min(part held, exposure now), never below 0 — a shrink it had
+# not released by then counts as used (Wei 12-06 B-1d), one it had released never goes out again, an
+# older release of one strategy never eats another's (re-audit r4 B-1h, B-1i). A strategy with no
+# record starts at 0 (a new wait). A broken file is kept as .corrupt and every key waiting then is
+# blocked until it stops waiting; a malformed entry blocks only its key (B-1g).
+_GATE_BOOKS_PATH = p('state/signal_gate_books.json')
+_wait_state_loaded = False
+
+
+def _load_dict(path):
+    try:
+        d = load_json(path)
+    except (OSError, ValueError):
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def _write_dict(path, d):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(d, f, indent=2)
+        atomic_replace(tmp, path)
+    except OSError as e:
+        logging.warning(f'{path} persist failed: {e}')
+
+
+def _load_gate_amounts():
+    return {str(k): float(v) for k, v in (_load_dict(_GATE_AMOUNTS_PATH) or {}).items() if _finite(v)}
+
+
+def _wait_member_ok(m):
+    return (isinstance(m, dict) and all(_finite(m.get(f)) for f in ('wp', 'wa', 'released', 'left'))
+            and ('late' not in m or _finite(m['late']))
+            and all(float(m.get(f, 0.0)) >= 0 for f in ('released', 'left', 'late')))
+
+
+def _wait_entry_ok(v):
+    if isinstance(v, dict) and v.get('blocked') is True:
+        return True
+    return (isinstance(v, dict) and _finite(v.get('book')) and isinstance(v.get('members'), dict)
+            and all(_wait_member_ok(m) for m in v['members'].values()))
+
+
+def _wait_book_any(members, fell):
+    # a fall read from the book (not this round's own fills): this round's room (left, whether or not its order went
+    # out) takes it in proportion, once in total, as _wait_book; whose earlier release filled is unknown, so each
+    # member with one still out (late) also counts the rest of the fall it did not take through left, up to its own
+    # late — sells less, never twice (re-audit r9 P2-P, r10)
+    total = sum(m.get('left', 0.0) for m in members.values())
+    share = min(1.0, fell / total) if fell > 0 and total > 0 else 0.0
+    for n, m in members.items():
+        gl = m.get('left', 0.0) * share
+        gt = min(m.get('late', 0.0), fell - gl) if fell > 0 else 0.0
+        if gl > 0 or gt > 0:
+            members[n] = dict(m, released=m['released'] + gl + gt, left=m.get('left', 0.0) - gl, late=m.get('late', 0.0) - gt)
+
+
+def _wait_book(members, fell):
+    """Book a fall of the key's book to the members: first in proportion to this round's room (left), what
+    is over to an older release that has not filled yet (late) — never past either (re-audit r6 P2-A:
+    a room never sent must not take another strategy's fill)."""
+    for f in ('left', 'late'):
+        total = sum(m.get(f, 0.0) for m in members.values())
+        if fell <= 0 or total <= 0:
+            continue
+        if f == 'late':
+            # whose older release filled is unknown: each one with a release still out counts it (sells less, never
+            # twice; re-audit r8 P2-M)
+            for n, m in members.items():
+                if m.get(f, 0.0) > 0:
+                    got = min(m[f], fell)
+                    members[n] = dict(m, released=m['released'] + got, late=m[f] - got)
+            continue
+        share = min(1.0, fell / total)
+        for n, m in members.items():
+            if m.get(f, 0.0) > 0:
+                members[n] = dict(m, released=m['released'] + m[f] * share, **{f: m[f] * (1 - share)})
+        fell -= total * share
+
+
+def _wait_write(keep):
+    os.makedirs(os.path.dirname(_GATE_BOOKS_PATH), exist_ok=True)
+    tmp = _GATE_BOOKS_PATH + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(keep, f, indent=2)
+    atomic_replace(tmp, _GATE_BOOKS_PATH)
+
+
+def _wait_books(target, gated_keys, book):
+    """({key: {strategy: room}}, {key: {strategy: released}}) for the gated keys (room = its own shrink
+    since its start − released for it; {} = blocked), the records brought up to this round's book and
+    starts (see _GATE_BOOKS_PATH). Raises when the record cannot be read for the moment or written: the
+    caller releases nothing that round."""
+    stored, broken = {}, False
+    if os.path.exists(_GATE_BOOKS_PATH):
+        try:
+            stored = load_json(_GATE_BOOKS_PATH, encoding='utf-8')
+        except ValueError:
+            stored = None
+        # an OSError (locked by a scanner for a moment) propagates: this round releases nothing, the record stays
+        if not isinstance(stored, dict):
+            # nothing in it can be trusted: kept for a look (an earlier copy too); every key waiting now
+            # holds as before the cap
+            atomic_replace(_GATE_BOOKS_PATH, f"{_GATE_BOOKS_PATH}.corrupt-{time.strftime('%Y%m%d%H%M%S')}")
+            stored, broken = {k: {'blocked': True} for k in gated_keys}, True
+    keep, rooms, released = {}, {}, {}
+    for k in sorted(gated_keys):
+        old = stored.get(k)
+        if old is not None and (not _wait_entry_ok(old) or old.get('blocked')):
+            keep[k], rooms[k] = {'blocked': True}, {}
+            continue
+        now_book = _signed_size(book.get(k))
+        members = {n: dict(m) for n, m in old['members'].items()} if old else {}
+        if old:
+            # what the book did since the last round's own fills were booked (_wait_settle): a fall is a
+            # late or async fill of a release, or the user's own cut — booked; a growth is not ours — ignored
+            ob = float(old['book'])
+            _wait_book_any(members, abs(ob) if ob * now_book <= 0 else max(0.0, abs(ob) - abs(now_book)))
+        cur = {}
+        for c in target[k].get('contributors') or []:
+            if 'wait_position' not in c:
+                continue   # NaN this round: its record waits as it is
+            wp, wa = float(c['wait_position']), float(c['wait_amount'])
+            start, now = abs(wa * wp), abs(float(c['amount']) * float(c['position']))
+            m = members.get(c['strategy'])
+            if m is None:
+                m = {'wp': wp, 'wa': wa, 'released': 0.0, 'left': 0.0}
+            elif (m['wp'], m['wa']) != (wp, wa):
+                # a new start: the part it holds stays; a shrink it had not released counts as used (B-1d)
+                held = abs(m['wa'] * m['wp']) - m['released'] if m['wp'] * wp > 0 else start
+                m = {'wp': wp, 'wa': wa, 'released': max(0.0, start - min(held, now)), 'left': m['left'], 'late': m.get('late', 0.0)}
+            cur[c['strategy']] = float(c.get('wait_shrink') or 0)
+            members[c['strategy']] = m
+        rooms[k] = {}
+        for n, m in members.items():
+            room = max(0.0, cur[n] - m['released']) if n in cur else 0.0
+            # this round's room is booked first; what was booked-to before and is over this room waits in late
+            # for a release that fills after its strategy is back within 10% or reads NaN (re-audit r5 P2-1)
+            members[n] = dict(m, left=room, late=max(0.0, m['left'] + m.get('late', 0.0) - room))
+            if n in cur:
+                rooms[k][n] = room
+        keep[k] = {'book': now_book, 'members': members}
+        released[k] = {n: m['released'] for n, m in members.items()}
+    if broken or keep != stored:
+        _wait_write(keep)
+    return rooms, released
+
+
+def _wait_settle(fills):
+    """This round's own fills on the keys that released ({key: signed fill}): booked to the members now, so
+    a growth arriving with them next round (a late fill of something else) cannot hide them. A failure
+    leaves them to next round's fall (_wait_books)."""
+    if not fills:
+        return
+    try:
+        stored = load_json(_GATE_BOOKS_PATH, encoding='utf-8')
+        for k, f in fills.items():
+            e = stored.get(k)
+            if not f or not _wait_entry_ok(e) or e.get('blocked'):
+                continue
+            ob = float(e['book'])
+            nb = ob + f
+            members = {n: dict(m) for n, m in e['members'].items()}
+            _wait_book(members, abs(ob) if ob * nb <= 0 else max(0.0, abs(ob) - abs(nb)))
+            stored[k] = {'book': nb, 'members': members}
+        _wait_write(stored)
+    except Exception as e:  # the next round books it from the book's fall
+        logging.warning(f"[reconcile] wait fills not booked ({type(e).__name__}: {e}) — next round reads them from the book")
+
+
+def _wait_reduce_cap(row, signed_book, room):
+    """The target a waiting key may reduce to this round: toward its net target, by at most room (what
+    the shrunk gated members have left, _wait_books)."""
+    a, t = signed_book, _signed_size(row)
+    if native_units(row.get('asset_spec'), row.get('exchange')):
+        room = math.floor(room + 1e-9)   # whole lots, never past the shrink
+    step = min(abs(a) - abs(t), room)
+    return _signed_target_row(row, a - math.copysign(step, a)) if step > 0 else None
+
+
+def _refresh_gate_amounts(fresh):
+    """Record each gated strategy's amount the first round it waits; drop the ones that left."""
+    stored = _load_dict(_GATE_AMOUNTS_PATH)
+    have = {} if fresh else _load_gate_amounts()
+    amounts = strategy_amounts(load_portfolio_config())
+    keep = {n: have[n] if n in have else float(amounts[n])
+            for n in _load_signal_gate() if _finite(amounts.get(n))}
+    if keep != stored:
+        _write_dict(_GATE_AMOUNTS_PATH, keep)
 
 
 # ── market dimension (spot vs swap) ─────────────────────────────────────────
@@ -1802,13 +3408,26 @@ _MARKET_RE = re.compile(r'^\s*MARKET\s*=\s*["\']([a-z]+)["\']', re.M)
 SPOT_SUFFIX = '@spot'
 
 
+def _strategy_source(name):
+    """strategy.py as text for the constant regexes. Decoded as Python would (a PEP 263 coding
+    line, else UTF-8); a file in neither (a Big5 save) is read with replacement characters
+    rather than raising — the constants are ASCII, and a decode error here used to take the
+    whole reconcile round down with it. OSError is the caller's."""
+    import tokenize
+    try:
+        with tokenize.open(f'strategies/{name}/strategy.py') as f:
+            return f.read()
+    except (SyntaxError, ValueError):
+        with open(f'strategies/{name}/strategy.py', 'rb') as f:
+            return f.read().decode('utf-8', 'replace')
+
+
 def strategy_market(name):
     """'spot' | 'swap' from the strategy.py MARKET constant (default swap)."""
     try:
-        with open(f'strategies/{name}/strategy.py') as f:
-            m = _MARKET_RE.search(f.read())
+        m = _MARKET_RE.search(_strategy_source(name))
         return m.group(1) if m else 'swap'
-    except OSError:
+    except (OSError, ValueError):
         return 'swap'
 
 
@@ -1825,6 +3444,42 @@ def split_key(key):
     return key, 'swap'
 
 
+# ── execution contract (TXF / MXF / TMF) ────────────────────────────────────
+# The three index futures run on one series (lib.data.fetch_twfutures_ohlcv maps
+# MXF/TMF to TXF), so a strategy's SYMBOL only picks the contract it trades.
+# portfolio_config["contracts"] = {strategy: root} swaps that contract without
+# touching the strategy — a deployment setting written by the UI save
+# (runtime _cmd_amounts, UI-authoritative like `amounts`). The book key IS the
+# root, so every strategy→key mapping goes through execution_symbol.
+TXF_FAMILY = ('TXF', 'MXF', 'TMF')
+# TWD per index point: 1 TXF = 4 MXF = 20 TMF. A close of a contract no strategy
+# trades any more (the one switched away from) is valued with the KEY's own
+# number — the strategy's spec already says the new contract.
+TXF_FAMILY_CONTRACT_VALUE = {'TXF': 200, 'MXF': 50, 'TMF': 10}
+
+
+def txf_root(symbol):
+    """'TXF' / 'MXF' / 'TMF' for a family symbol (Shioaji 'R1' suffix accepted), else None."""
+    s = str(symbol or '').replace('-', '').upper()
+    if s.endswith('R1') and len(s) > 2:
+        s = s[:-2]
+    return s if s in TXF_FAMILY else None
+
+
+def execution_symbol(name, signal_symbol, config):
+    """The symbol strategy `name` trades: its contracts override when the signal
+    symbol is a TXF-family root and the override is one too, else the symbol."""
+    if not txf_root(signal_symbol):
+        return signal_symbol
+    want = ((config or {}).get('contracts') or {}).get(name)
+    return want if isinstance(want, str) and want in TXF_FAMILY else signal_symbol
+
+
+def is_txf_family_key(key):
+    sym, market = split_key(key)
+    return market != 'spot' and txf_root(sym) is not None
+
+
 def spot_symbols():
     """Plain symbols whose SPOT inventory the reconciler must read = symbols of
     funded spot strategies (amount != 0 — position 0 still needs the inventory
@@ -1838,18 +3493,18 @@ def spot_symbols():
     for name, state in load_all_states().items():
         sym = (state.get('symbol') or '').replace('-', '').upper()
         if sym and exchanges.get(name) and float(amounts.get(name, 0)) != 0 \
-                and strategy_market(name) == 'spot':
+                and _paper_tw_market(exchanges.get(name), sym, strategy_market(name)) == 'spot':
             out.add(sym)
     return out
 
 
-_SPOT_SCOPE_PATH = 'manager/spot_scope.json'
+_SPOT_SCOPE_PATH = p('manager/spot_scope.json')
 
 
-# threshold default MUST track manager/reconciler.py THRESHOLD (both 10):
+# threshold default is manager/reconciler.py THRESHOLD (both lib.execute.RECONCILE_THRESHOLD):
 # a scope threshold above the reconcile one strands inventory in scope forever
 # (rows below reconcile threshold never sell, never leave scope) — audit L1
-def spot_scope(inventory_value_fn, threshold=10):
+def spot_scope(inventory_value_fn, threshold=RECONCILE_THRESHOLD):
     """{symbol: usd_value} of every spot inventory the reconciler must treat
     as `actual` — and the rule that makes REMOVING a spot strategy exit its
     position instead of orphaning it (futures parity: strategy leaves →
@@ -1871,18 +3526,28 @@ def spot_scope(inventory_value_fn, threshold=10):
     inventory — same error contract as get_positions)."""
     targeted = spot_symbols()
     try:
-        with open(_SPOT_SCOPE_PATH) as f:
-            prev = set(json.load(f))
-    except (OSError, ValueError):
+        prev = set(load_json(_SPOT_SCOPE_PATH))
+    except FileNotFoundError:
         prev = set()
+    except (ValueError, TypeError):
+        # not a list of symbols (a crash mid-write before atomic writes): what it held is gone
+        # either way; set aside so it is not lost for good, start from the targets
+        logging.error(f'{_SPOT_SCOPE_PATH} unreadable — set aside as .corrupt; previously '
+                      f'managed spot symbols outside the targets are no longer in scope')
+        atomic_replace(_SPOT_SCOPE_PATH, _SPOT_SCOPE_PATH + '.corrupt')
+        prev = set()
+    # any other OSError (still locked after the retries) propagates: a scope read without the
+    # persisted symbols would drop them and strand their inventory (the contract above)
     values = {}
     for sym in sorted(targeted | prev):
         values[sym] = float(inventory_value_fn(sym))
     keep = targeted | {s for s, v in values.items() if v >= threshold}
     try:  # best-effort persist — next round recomputes from targets anyway
         os.makedirs('manager', exist_ok=True)
-        with open(_SPOT_SCOPE_PATH, 'w') as f:
+        tmp = f'{_SPOT_SCOPE_PATH}.{os.getpid()}.tmp'  # the reconciler and flatten both write it
+        with open(tmp, 'w') as f:
             json.dump(sorted(keep), f)
+        atomic_replace(tmp, _SPOT_SCOPE_PATH)
     except OSError as e:
         logging.warning(f'spot_scope persist failed: {e}')
     return values
@@ -1923,18 +3588,35 @@ _UI_EVENT_COOLDOWN_S = 3600
 
 
 def _load_ui_mirror():
-    """{'amounts': {name: float}, 'exchanges': {name: str}} from the UI
-    mirror, or None when absent/invalid (fail-open — see section comment)."""
+    """{'amounts': {name: float}, 'exchanges': {name: str}[, 'contracts':
+    {name: root}][, 'allocations': {name: {account: float}}]} from the UI mirror,
+    or None when absent/invalid (fail-open — see section comment; lib.accounts.mirror_valid
+    is the same test). `contracts` only when the mirror carries the key: a mirror
+    written by a runtime that predates it must not clear the config's overrides
+    (that would trade the saved TMF lots as TXF lots). `allocations` likewise only
+    when present, but its absence means none (load_portfolio_config)."""
     try:
-        with open(_UI_MIRROR_PATH) as f:
-            raw = json.load(f)
+        raw = load_json(_UI_MIRROR_PATH)
         amounts = raw.get('amounts')
         exchanges = raw.get('exchanges')
         if not isinstance(amounts, dict) or not isinstance(exchanges, dict):
             return None
-        return {'amounts': {str(k): float(v) for k, v in amounts.items()},
-                'exchanges': {str(k): str(v if v is not None else '')
-                              for k, v in exchanges.items()}}
+        out = {'amounts': {str(k): float(v) for k, v in amounts.items()},
+               'exchanges': {str(k): str(v if v is not None else '')
+                             for k, v in exchanges.items()}}
+        if 'contracts' in raw:
+            contracts = raw.get('contracts')
+            if not isinstance(contracts, dict):
+                return None
+            out['contracts'] = {str(k): str(v) for k, v in contracts.items() if v in TXF_FAMILY}
+        if 'allocations' in raw:
+            allocations = raw.get('allocations')
+            if not isinstance(allocations, dict) \
+                    or not all(isinstance(row, dict) for row in allocations.values()):
+                return None
+            out['allocations'] = {str(k): {str(a): float(v) for a, v in row.items()}
+                                  for k, row in allocations.items()}
+        return out
     except (OSError, ValueError, TypeError):
         return None
 
@@ -2029,15 +3711,57 @@ def load_portfolio_config():
     if not os.path.exists(path):
         config = {'account_value': 0, 'weights': {}, 'exchanges': {}, 'asset_specs': {}}
     else:
-        with open(path) as f:
-            config = json.load(f)
+        config = load_json(path)
     ui = _load_ui_mirror()
     if ui is not None and isinstance(config, dict):
         if config.get('amounts') != ui['amounts'] \
-                or config.get('exchanges') != ui['exchanges']:
+                or config.get('exchanges') != ui['exchanges'] \
+                or ('contracts' in ui and (config.get('contracts') or {}) != ui['contracts']) \
+                or (config.get('allocations') or {}) != ui.get('allocations', {}):
             _ui_override_alert((config.get('amounts'), config.get('exchanges'), ui))
         config['amounts'] = ui['amounts']
         config['exchanges'] = ui['exchanges']
+        if 'contracts' in ui:
+            config['contracts'] = ui['contracts']
+        # a new key, never written by an older runtime: a mirror without it saves no allocation,
+        # and one hand-written into the config alone does not count (redline L2)
+        if 'allocations' in ui:
+            config['allocations'] = ui['allocations']
+        else:
+            config.pop('allocations', None)
+    account = os.environ.get('BLAVE_ACCOUNT')
+    if account and isinstance(config, dict):
+        config = account_config(config, account)
+    return config
+
+
+def account_config(config, account):
+    """The config as one exchange account's process trades it (spec multi-account-per-host v3 §5.2):
+    `amounts` = that account's dollars, `exchanges` = its venue, `allocations` spent. The legacy
+    account keeps `amounts` and `exchanges` as saved — every member, routed to it, its share (0 =
+    converge to flat) — less a member whose `exchanges` names another venue (coexist spec §2.2 (3):
+    the TW broker or paper account beside it trades that one; an empty or missing route stays, it
+    follows the bound venue). Another account's members are those with a cell for it (0 included); a
+    strategy funded only elsewhere is no member here, so neither traded nor frozen as unrouted."""
+    from lib import accounts
+    config = dict(config)
+    allocations = config.pop('allocations', None)
+    if not accounts.is_scoped(account):
+        routes = config.get('exchanges')
+        if isinstance(routes, dict):
+            other = {n for n, v in routes.items() if v and accounts.venue_of(str(v)) != account}
+            if other:
+                config['exchanges'] = {n: v for n, v in routes.items() if n not in other}
+                if isinstance(config.get('amounts'), dict):
+                    config['amounts'] = {n: v for n, v in config['amounts'].items() if n not in other}
+        return config
+    amounts = config.get('amounts')
+    rows = allocations if isinstance(allocations, dict) else {}
+    mine = {n: r[account] for n, r in rows.items()
+            if isinstance(r, dict) and account in r and (not isinstance(amounts, dict) or n in amounts)}
+    config['amounts'] = {n: accounts._float(v) for n, v in mine.items()}
+    config['exchanges'] = {n: accounts.venue_of(account) for n in mine}
+    config['weights'] = {}  # the pre-`amounts` sizing never reaches an added account
     return config
 
 
@@ -2074,8 +3798,7 @@ def load_all_states():
     for path in glob.glob('strategies/*/state.json'):
         name = os.path.basename(os.path.dirname(path))
         try:
-            with open(path) as f:
-                states[name] = json.load(f)
+            states[name] = load_json(path)
         except Exception as e:
             logging.warning(f"Failed to load state {path}: {e}")
     return states
@@ -2094,9 +3817,26 @@ def removed_asset_specs(config, target):
         sym = (states.get(name) or {}).get('symbol')
         if not isinstance(spec, dict) or not sym:
             continue
-        key = market_key(str(sym).replace('-', '').upper(), strategy_market(name))
+        sym = execution_symbol(name, str(sym).replace('-', '').upper(), config)
+        key = market_key(sym, strategy_market(name))
         if key not in target:
             out.setdefault(key, spec)
+    for name, spec in specs.items():
+        # the contract a strategy was switched away from: its spec now says the
+        # new contract, so the old key's close is valued with the key's own
+        # contract_value (paper refuses a fill whose value differs from the held)
+        root = txf_root((states.get(name) or {}).get('symbol'))
+        if not root or not isinstance(spec, dict) or spec.get('type') != 'futures_contracts':
+            continue
+        for k in TXF_FAMILY:
+            if k in target:
+                continue
+            have = out.get(k)
+            if have is None or have.get('contract_value') != TXF_FAMILY_CONTRACT_VALUE[k]:
+                # only the unit fields: anything venue-specific in the strategy's
+                # spec (a hand-written capital_symbol) names the NEW contract
+                out[k] = {f: spec[f] for f in ('type', 'currency', 'lot_size') if f in spec}
+                out[k]['contract_value'] = TXF_FAMILY_CONTRACT_VALUE[k]
     return out
 
 
@@ -2112,15 +3852,772 @@ def strategy_amounts(config=None):
     Deployment redline (L2): a config loaded via load_portfolio_config already
     carries the UI-authoritative amounts (mirror override, incl. over this
     legacy fallback — the mirror always has an `amounts` dict).
+
+    Several accounts (`allocations`, spec multi-account-per-host v3 §3.5): a
+    process started for one account (BLAVE_ACCOUNT) gets that account's
+    dollars; any other process the sum over every account, so every gate that
+    asks "does this strategy trade" sees a strategy funded on any of them.
     """
     config = config if config is not None else load_portfolio_config()
     amounts = config.get('amounts')
     if isinstance(amounts, dict):
-        return {k: float(v) for k, v in amounts.items()}
+        out = {k: float(v) for k, v in amounts.items()}
+        allocations = config.get('allocations')
+        if not allocations:
+            return out
+        from lib import accounts
+        account = accounts.current()
+        if account:
+            return accounts.account_amounts(out, allocations, account)
+        return accounts.total_amounts(out, allocations)
     account_value = float(config.get('account_value', 0))
     leverage      = float(config.get('leverage', 1.0))
     weights       = config.get('weights', {}) or {}
     return {k: account_value * leverage * float(w) for k, w in weights.items()}
+
+
+def funded_names(config=None):
+    """Members with money on any account — "is it trading", whatever process asks."""
+    config = config if config is not None else load_portfolio_config()
+    amounts = config.get('amounts')
+    if isinstance(amounts, dict):
+        from lib import accounts
+        return accounts.funded({k: float(v) for k, v in amounts.items()}, config.get('allocations'))
+    return {k for k, v in strategy_amounts(config).items() if v > 0}
+
+
+def strategy_venues(name, config=None):
+    """The venues `name` trades on: each funded account's venue, else its `exchanges` route."""
+    config = config if config is not None else load_portfolio_config()
+    from lib import accounts
+    return accounts.venues(name, config.get('amounts') or {}, config.get('exchanges') or {},
+                           config.get('allocations'))
+
+
+def _unrouted_member_keys(amounts, exchanges, states, config, book=None):
+    """[(name, key)] for every `amounts` member whose routing is blank: the keys its state
+    trades (Type C: every weight; else its symbol, routed by its contract), or, with no
+    readable state, the key stats.json / SYMBOL name. A member whose key cannot be told at all
+    is left out (logged) — it has never traded anything to protect.
+
+    A TW stock key outside spot also holds its `@spot` twin: routed to paper it was
+    bought as cash shares (_paper_tw_market), and a blank route no longer says whether
+    it was paper — holding only `2330` let the reconciler sell the `2330@spot` it owns.
+    `book` (the own-positions book's keys) narrows that to a twin the book really holds,
+    so a strategy that never bought on paper does not freeze another one's entry on
+    `2330@spot`; None (account-read mode, or the book unreadable) holds the twin."""
+    out = []
+    for name in amounts:
+        if (exchanges or {}).get(name):
+            continue
+        state = states.get(name) or {}
+        market = strategy_market(name)
+        keys = []
+        if isinstance(state.get('weights'), dict):
+            keys = [market_key(str(sym).replace('-', '').upper(), market) for sym in state['weights']]
+        elif state.get('symbol'):
+            sym = execution_symbol(name, str(state['symbol']).replace('-', '').upper(), config)
+            keys = [market_key(sym, market)]
+        else:
+            k = _strategy_key(name)
+            if k:
+                keys = [k]
+            else:
+                logging.warning(f"[portfolio] {name}: no exchange routed and no symbol to hold")
+        twins = [market_key(split_key(k)[0], 'spot') for k in keys
+                 if split_key(k)[1] != 'spot' and _tw_stock(split_key(k)[0])]
+        twins = [t for t in twins if book is None or t in book]
+        out.extend((name, k) for k in dict.fromkeys(keys + twins))
+    return out
+
+
+# A funded member that has not written its first state.json yet (just joined — runtime
+# _retire_prejoin_signals moved an old one away — or never computed) leaves what it replaces on
+# the book until it does. Without it, swapping a strategy for a new version on the same coin closed
+# the position one round (the newcomer contributes nothing yet) and bought it back the next.
+# What it replaces is fixed at its first trusted round from the previous round's snapshot: the
+# shares of the members that no longer contribute (left `amounts`, set to 0, waiting again), each
+# bounded by what the book holds beyond the others' share — a target that never reached the book
+# (HALT, a rejected order, a hand close, a signal gate) is nothing to keep. In account-read mode the
+# book also moves by hand and with the mark: each round the hold shrinks (never grows) to what the
+# book has beyond the others' share as of the previous round, so a neighbour's stop after a hand
+# close is not absorbed by a hold the book no longer has. Inside the window the key's target is the
+# others' target now plus that hold, clamped into [book now, others now] and into [book now, this
+# same round's target without the wait] — the second bound is the guarantee: no round sends more
+# than, or the other way from, what it would send without the wait. Two newcomers on one key swap
+# together (the first to compute waits for the other) only where that bound allows. A newcomer
+# routed to another exchange than the book's / the leavers' holds nothing: the old position is on an
+# account the newcomer's exits never reach. A member that has had a share of the key is never a
+# newcomer: waiting again it is a departure whose own next signal trades. One bar of the newcomer's
+# INTERVAL at most, never longer than FIRST_SIGNAL_WAIT_MAX_S: past that it is reconciled as before
+# (no state = no contribution), so a member that never computes can never park an exit.
+FIRST_SIGNAL_WAIT_MAX_S = 7200
+_FIRST_SIGNAL_WAIT_PATH = p('state/first_signal_wait.json')
+_FIRST_SIGNAL_CLOCK_SKEW_S = 300
+_INTERVAL_RE = re.compile(r'^\s*INTERVAL\s*=\s*["\']([^"\']+)["\']', re.M)
+# same rule as the shell's trUniverse (# comments stripped first): what the save dialog can see
+# is what is held
+_UNIVERSE_RE = re.compile(r'^UNIVERSE\s*=\s*\[([^\]]*)\]', re.M)
+# the book a failed write could not persist: newer than the file, so the next round reads it —
+# a full disk must not restart every window each round
+_first_signal_unsaved = None
+_first_signal_errors = set()
+
+
+def _strip_py_comments(src):
+    """src without its # comments; a # inside a '…' / "…" literal on that line is kept."""
+    out = []
+    for line in src.split('\n'):
+        quote, esc, cut = None, False, len(line)
+        for i, ch in enumerate(line):
+            if esc:
+                esc = False
+            elif quote:
+                if ch == '\\':
+                    esc = True
+                elif ch == quote:
+                    quote = None
+            elif ch in '"\'':
+                quote = ch
+            elif ch == '#':
+                cut = i
+                break
+        out.append(line[:cut])
+    return '\n'.join(out)
+
+
+def _bar_seconds(name):
+    """The strategy's INTERVAL in seconds, None without a readable one (Type B)."""
+    try:
+        m = _INTERVAL_RE.search(_strategy_source(name))
+        from lib.bar_ready import interval_to_timedelta
+        bar = interval_to_timedelta(m.group(1)).total_seconds() if m else None
+    except (OSError, ValueError, OverflowError):
+        bar = None
+    return bar if bar and bar > 0 else None
+
+
+def _first_signal_window_s(name):
+    bar = _bar_seconds(name)
+    return min(bar, FIRST_SIGNAL_WAIT_MAX_S) if bar else FIRST_SIGNAL_WAIT_MAX_S
+
+
+# A scheduled Type A/C tick that keeps failing leaves state.json at its last good target, and the
+# reconciler would keep trading toward it (a US strategy hand-run once, then refused every tick).
+# Stale = wait_for_bar's last failure (a failed run, or its expected bar 15 minutes overdue on a
+# market whose hours it knows — data_missing_at) is newer than state.json AND recent (a failing strategy
+# fails again every few minutes: 300s backoff, a 15-min stall throttle, a 20-min run timeout — so
+# TARGET_STALE_RECENT_S covers the slowest repeat) AND state.json is older than TARGET_STALE_BARS
+# bars, at least TARGET_STALE_FLOOR_S, plus TARGET_STALE_WEEKEND_S for daily-and-longer bars of
+# a market that closes on weekends (not a crypto-only strategy). That age is wall-clock, except for
+# an intraday TAIFEX index-futures strategy: session time only (_tw_fut_open_s).
+# Recency matters for going stale: one transient error at the start of a data gap (a TAIFEX
+# night-to-day gap, a weekend, a holiday) would otherwise read as stale for the whole gap. Once
+# held (state/stale_share.json names it), the one way out is the strategy computing again:
+# state.json written after the last failure (a good run also clears the failure). Left by
+# design: a single failure while the next bar has not landed, on a target already past the age
+# limit (after a long holiday), holds until that strategy's next good run. Type B (no INTERVAL,
+# no bar_wait contract) is not judged.
+# What it holds: only the stale member's own share of the key, and only from growing — see
+# _stale_share_targets. The other members on the key trade normally.
+TARGET_STALE_BARS = 2
+TARGET_STALE_FLOOR_S = 1800
+TARGET_STALE_RECENT_S = 2700
+TARGET_STALE_WEEKEND_S = 2 * 86400
+_stale_targets_logged = set()
+
+
+_CRYPTO_FETCHERS = frozenset(('fetch_kline', 'fetch_kline_batch', 'fetch_bingx_kline', 'fetch_okx_kline',
+                              'fetch_bitunix_kline', 'fetch_hyperliquid_kline'))
+_FETCHER_RE = re.compile(r'\bfetch_[a-z0-9_]+\b')
+
+
+def _named_fetchers(srcs):
+    """The fetch_* names the sources mention (comments aside, strings included), less the
+    functions they define themselves (the template's fetch_data, a helper) unless one reuses a
+    lib.data fetcher's name. SyntaxError / ValueError on a source that does not parse."""
+    import ast
+    from lib import data
+    lib_fetchers = set(data._PRICE_FETCHERS) | set(data._NON_PRICE_FETCHERS)
+    found, local = set(), set()
+    for src in srcs:
+        local |= {n.name for n in ast.walk(ast.parse(src))
+                  if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        found |= set(_FETCHER_RE.findall(_strip_py_comments(src)))
+    return found - (local - lib_fetchers)
+
+
+def _crypto_only(name):
+    """Every lib.data fetcher the strategy names is a crypto kline (trades 7 days a week)."""
+    try:
+        found = _named_fetchers([_strategy_source(name)])
+    except (OSError, ValueError, SyntaxError):
+        return False
+    return bool(found) and found <= _CRYPTO_FETCHERS
+
+
+# TAIFEX index-futures sessions, Taipei (manager/wait_for_bar _TW_FUT_*): day 08:45–13:45, night
+# 15:00–05:00, both opening Monday–Friday.
+_TW_FUT_SYMBOL_RE = re.compile(r'^SYMBOL\s*=\s*["\'](?:TXF|MXF|TMF)(?:R1)?["\']', re.M)
+_TW_FUT_SESSIONS = ((timedelta(hours=8, minutes=45), timedelta(hours=13, minutes=45)),
+                    (timedelta(hours=15), timedelta(hours=29)))
+_TPE_TZ = timezone(timedelta(hours=8))
+
+
+def _tw_index_futures(name):
+    """wait_for_bar's 'index' kind with TAIFEX data only (_tw_futures_kind + _tw_fut_data):
+    TXF / MXF / TMF, every price fetcher a TAIFEX one."""
+    try:
+        src = _strategy_source(name)
+        from lib.data import _PRICE_FETCHERS, _price_fetcher_scan
+        names, _ = _price_fetcher_scan(src)
+    except Exception:
+        return False
+    return ('fetch_twfutures_ohlcv' in src and bool(_TW_FUT_SYMBOL_RE.search(src)) and bool(names)
+            and all(_PRICE_FETCHERS.get(n) == 'twfutures' for n in names))
+
+
+def _tw_fut_open_s(t0, t1):
+    """Seconds of [t0, t1] (epoch) inside a TAIFEX index-futures session. The holiday table is not
+    read: a closed weekday counts as trading, as all of it did before."""
+    a, b = datetime.fromtimestamp(t0, _TPE_TZ), datetime.fromtimestamp(t1, _TPE_TZ)
+    day = datetime(a.year, a.month, a.day, tzinfo=_TPE_TZ) - timedelta(days=1)
+    total = 0.0
+    while day <= b:
+        if day.weekday() <= 4:
+            for lo, hi in _TW_FUT_SESSIONS:
+                total += max(0.0, (min(b, day + hi) - max(a, day + lo)).total_seconds())
+        day += timedelta(days=1)
+    return total
+
+
+# ── Woke from sleep (desktop 0.1.58, Wei 11-17 甲) ────────────────────────────────────────────────
+# manager/reconciler sets this for WAKE_HOLD_MAX_S after the computer wakes. A funded Type A/C
+# strategy that has not recomputed since the wake has its share held from growing — the same
+# "only shrink" hold as a stale target (_stale_share_targets): entries and adds wait, reduces and
+# closes go. The names are kept apart from the stale ones (anchor `wake`) so the stale release
+# rule never takes them over: they leave when they recompute or when the window ends.
+_wake_hold = None          # {'down_to': epoch, 'until': epoch}
+_wake_hold_logged = set()
+_TW_STOCK_DAILY_FETCHERS = frozenset(("fetch_twstock_price", "fetch_twstock_price_adj",
+                                      "fetch_twstock_price_batch", "fetch_twstock_price_adj_batch",
+                                      "fetch_twstock_wide"))
+
+
+def set_wake_hold(down_to, until):
+    global _wake_hold
+    _wake_hold = {'down_to': float(down_to), 'until': float(until)}
+    _wake_hold_logged.clear()
+
+
+def clear_wake_hold():
+    global _wake_hold
+    _wake_hold = None
+
+
+def _naive_utc(iso):
+    try:
+        t = datetime.fromisoformat(str(iso))
+    except (TypeError, ValueError):
+        return None
+    return t.astimezone(timezone.utc).replace(tzinfo=None) if t.tzinfo else t
+
+
+def _tw_stock_daily_one(name, cfg):
+    spec = ((cfg or {}).get('asset_specs') or {}).get(name)
+    if isinstance(spec, dict) and spec.get('type') == 'futures_contracts':
+        return False
+    try:
+        from lib.data import _price_fetcher_scan
+        names, _ = _price_fetcher_scan(_strategy_source(name))
+    except Exception:
+        return False
+    return bool(names) and set(names) <= _TW_STOCK_DAILY_FETCHERS
+
+
+def _recomputed_since_one(name, down_to, cfg=None):
+    """runtime/portfolio_reporter._recomputed_since for one strategy (two update channels, so a
+    copy; tests/check_wake_hold.py pins both on one fixture): its last processed bar is at least
+    the bar that had just closed at down_to, or a check after down_to found nothing newer and did
+    not fail. No INTERVAL (Type B) → True: the reconciler does not trade its signal. Any doubt → False."""
+    try:
+        bar = _bar_seconds(name)
+        if not bar:
+            return True
+        td = timedelta(seconds=bar)
+        epoch = datetime(1970, 1, 1)
+        boot = epoch + timedelta(seconds=float(down_to))
+        need = epoch + ((boot - epoch) // td) * td - td
+        if td == timedelta(days=1) and _tw_stock_daily_one(name, cfg if cfg is not None else load_portfolio_config()):
+            while need.weekday() >= 5:
+                need -= td
+        path = f'state/bar_wait/{name}.json'
+        try:
+            st = load_json(path)
+            checked_after = os.path.getmtime(path) > float(down_to)
+        except (OSError, ValueError):
+            st, checked_after = {}, False
+        st = st if isinstance(st, dict) else {}
+        processed = _naive_utc(st.get('last_processed_bar'))
+        if processed is not None and processed >= need:
+            return True
+        seen = _naive_utc(st.get('last_seen_bar'))
+        failed_after = any(isinstance(st.get(k), (int, float)) and st[k] > float(down_to)
+                           for k in ('last_attempt_failed_at', 'wrapper_error_alerted_at'))
+        return bool(checked_after and not failed_after and processed is not None
+                    and seen is not None and seen <= processed)
+    except Exception as e:
+        logging.warning(f"[portfolio] {name}: recompute check failed ({type(e).__name__}: {e}) — held")
+        return False
+
+
+def _wake_held(names, stale, now=None):
+    """The names held because the computer woke and they have not recomputed since."""
+    hold = _wake_hold
+    now = time.time() if now is None else now
+    if not hold or now >= hold['until']:
+        return set()
+    cfg = load_portfolio_config()
+    return {n for n in names if n not in stale and not _recomputed_since_one(n, hold['down_to'], cfg)}
+
+
+def _stale_target_age(name, now=None):
+    """Seconds since `name`'s state.json was written when that target is stale, else None. An
+    intraday TAIFEX index-futures strategy counts only session time: its target from the night's
+    last bar is not hours old at the 08:45 open."""
+    bar = _bar_seconds(name)
+    if not bar:
+        return None
+    try:
+        wait = load_json(f'state/bar_wait/{name}.json')
+        # data_missing_at: the expected bar kept not coming (Blave answering 200 with nothing new)
+        # — no run fails, yet the target is as old as if one had
+        failed = max((v for v in (wait.get('last_attempt_failed_at'), wait.get('data_missing_at'))
+                      if _finite(v)), default=None)
+        written = os.path.getmtime(f'strategies/{name}/state.json')
+    except (OSError, ValueError, AttributeError):
+        return None
+    now = time.time() if now is None else now
+    if not _finite(failed) or failed < written:
+        return None  # the strategy computed after its last failure (a good run clears it too)
+    age = _tw_fut_open_s(written, now) if bar < 86400 and _tw_index_futures(name) else now - written
+    if now - failed > TARGET_STALE_RECENT_S:
+        # Only a hold already in place outlives the failure's recency: the failure aging out
+        # is not a new signal, so releasing here would trade the old target back (11-04: a
+        # 15:00 target bought back at 17:38). A new hold still needs a recent failure.
+        return age if name in _stale_held_names() else None
+    limit = (max(TARGET_STALE_BARS * bar, TARGET_STALE_FLOOR_S)
+             + (TARGET_STALE_WEEKEND_S if bar >= 86400 and not _crypto_only(name) else 0))
+    return age if age > limit else None
+
+
+_STALE_SHARE_PATH = p('state/stale_share.json')
+_stale_share_unsaved = None
+_stale_share_last = {}  # the last book this process read or wrote: stands in for a corrupt file
+
+
+def _stale_share_book():
+    """{key: {'names': [...], 'share': signed}} — the share each key's stale members hold."""
+    global _stale_share_last
+    if _stale_share_unsaved is not None:
+        return json.loads(json.dumps(_stale_share_unsaved))
+    try:
+        book = load_json(_STALE_SHARE_PATH)
+    except OSError:
+        return {}
+    except ValueError:
+        logging.warning(f"[reconcile] {_STALE_SHARE_PATH} unreadable — last known shares kept")
+        return json.loads(json.dumps(_stale_share_last))
+    book = {k: v for k, v in book.items() if isinstance(v, dict) and _finite(v.get('share'))
+            and isinstance(v.get('names'), list)} if isinstance(book, dict) else {}
+    _stale_share_last = book
+    return json.loads(json.dumps(book))
+
+
+def _stale_held_names():
+    """Names a stale hold holds; a name only woken-held (the anchor's `wake`) is not one."""
+    return {n for v in _stale_share_book().values() for n in v.get('names') or ()
+            if n not in (v.get('wake') or ())}
+
+
+def _stale_share_save(book):
+    global _stale_share_unsaved, _stale_share_last
+    try:
+        os.makedirs(os.path.dirname(_STALE_SHARE_PATH), exist_ok=True)
+        tmp = _STALE_SHARE_PATH + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(book, f, indent=2)
+        atomic_replace(tmp, _STALE_SHARE_PATH)
+        _stale_share_unsaved = None
+        _stale_share_last = book
+    except OSError as e:
+        _stale_share_unsaved = book
+        logging.warning(f'stale_share persist failed (kept in memory): {e}')
+
+
+def _toward_zero(x, bound):
+    """x moved toward 0 so it never passes `bound` and never sits on the other side of it."""
+    return min(max(x, min(0.0, bound)), max(0.0, bound))
+
+
+def _stale_share_targets(target, book, skip_roots=(), stale_keys=None):
+    """target with each key's stale members held to the share they had when they went stale.
+    The share is fixed in the first stale round from the book and the OTHER members' targets of
+    the previous round (what the book held for them — this round's may not be bought yet), kept
+    on disk, and from then on only shrinks: toward the stale members' own target, and toward the
+    key's book less the others' previous targets on the other side when that is smaller (a hand
+    close, a partial fill, a mark drop). The other
+    members trade their target as computed. Cleared once no member on the key is stale. A
+    contract rollover in progress (skip_roots) is left as computed: the user's own switch moves
+    the share to the new contract, and holding it there would close it. stale_keys = every key
+    still stale this round, including those another hold takes out of `target`: their share
+    stays as recorded."""
+    anchors = _stale_share_book()
+    if stale_keys is None:
+        stale_keys = {k for k, v in target.items() if v.get('stale_target')}
+    prev = None
+    out, changed = dict(target), False
+    for key, row in target.items():
+        names = sorted(set(row.get('stale_target') or ()))
+        # a waiting key (wait_reduce) stays out even in a round it reduces: no share anchored under the gate
+        if not names or row.get('gated') or row.get('awaiting') or row.get('wait_reduce'):
+            continue
+        wake = sorted(set(row.get('wake_hold') or ()) & set(names))
+        sym, market = split_key(key)
+        if market != 'spot' and txf_root(sym) in skip_roots:
+            continue
+        contribs = [c for c in row.get('contributors') or [] if isinstance(c, dict)]
+        stale = sum(float(c.get('contribution') or 0) for c in contribs if c.get('strategy') in names)
+        others = sum(float(c.get('contribution') or 0) for c in contribs if c.get('strategy') not in names)
+        held_book = _row_signed(book.get(key))
+        rec = anchors.get(key)
+        if prev is None:
+            prev = _last_snapshot_target() or {}
+        prow = prev.get(key)
+        before = (sum(v for n, v in _contribs(prow).items() if n not in names)
+                  if isinstance(prow, dict) else others)
+        if rec is None or rec['names'] != names:
+            share = _toward_zero(stale, held_book - before)
+            if rec is not None:
+                # the members that joined bring their own previous share, the ones that left take
+                # theirs: a residual on the book (a failed exit) never becomes the stale share
+                pc = _contribs(prow) if isinstance(prow, dict) else {}
+                joined = sum(pc.get(n, 0.0) for n in names if n not in rec['names'])
+                left = sum(pc.get(n, 0.0) for n in rec['names'] if n not in names)
+                share = _toward_zero(share, float(rec['share']) + joined - left)
+            guard.audit('stale_share_held', symbol=key, strategies=names, wants=round(stale, 4),
+                        held=round(share, 4), first=True)
+        else:
+            # the bound is the key's book with the others' opposite side added back: a short of
+            # another member beside the stale long (−1.09 beside +6.09, book +5) sold the share
+            # down a lot a round, to 0 and past it (11-04). The others' same side stays in: their
+            # entry that has not filled yet must not shrink the share.
+            share = float(rec['share'])
+            bound = held_book - (before if before * share < 0 else 0.0)
+            share = _toward_zero(_toward_zero(share, stale), bound)
+            if abs(share - rec['share']) > 1e-9:
+                guard.audit('stale_share_held', symbol=key, strategies=names,
+                            wants=round(stale, 4), held=round(share, 4))
+        if (rec is None or rec['names'] != names or abs(share - rec['share']) > 1e-9
+                or sorted(rec.get('wake') or ()) != wake):
+            logging.warning(f"[reconcile] {key}: {', '.join(names)} not refreshed — its share held "
+                            f"at {share:g} (wants {stale:g}); the others trade")
+            anchors[key] = dict({'names': names, 'share': share}, **({'wake': wake} if wake else {}))
+            changed = True
+        signed = others + share
+        if native_units(row.get('asset_spec'), row.get('exchange'), actual=book.get(key)):
+            signed = math.copysign(math.floor(abs(signed) + 0.5 + 1e-9), signed) if signed else 0.0
+        if market == 'spot' and signed < 0:
+            signed = 0.0
+        out[key] = dict(_signed_target_row(row, signed), stale_held=round(share, 4))
+    for key in [k for k in anchors if k not in stale_keys]:
+        del anchors[key]
+        changed = True
+    if changed:
+        _stale_share_save(anchors)
+    return out
+
+
+def _first_signal_keys(name):
+    """Book keys a not-yet-computed member will trade: its SYMBOL (_strategy_key), else a
+    portfolio's literal UNIVERSE, else its last backtest preview's assets. [] = cannot tell."""
+    k = _strategy_key(name)
+    if k:
+        return [k]
+    config = load_portfolio_config()
+    exchange, market = (config.get('exchanges') or {}).get(name), strategy_market(name)
+    key = lambda s: market_key(s, _paper_tw_market(exchange, s, market))
+    syms = []
+    try:
+        m = _UNIVERSE_RE.search(_strip_py_comments(_strategy_source(name)))
+        syms = [x[1:-1] for x in re.findall(r'["\'][^"\']{1,32}["\']', m.group(1))] if m else []
+    except (OSError, ValueError):
+        pass
+    if not syms:
+        pv = _read_json_state(f'strategies/{name}/backtest_state.json') or {}
+        if isinstance(pv.get('weights'), dict):
+            syms = list(pv['weights'])
+        elif isinstance(pv.get('symbol'), str) and pv['symbol']:
+            return [key(execution_symbol(name, pv['symbol'].replace('-', '').upper(), config))]
+    return sorted({key(str(s).replace('-', '').upper()) for s in syms if s})
+
+
+def _finite(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _first_signal_book():
+    """{'members': {name: {since[, expired]}}, 'anchors': {key: {frozen, seen, departed, cohort}}}."""
+    if _first_signal_unsaved is not None:
+        return json.loads(json.dumps(_first_signal_unsaved))
+    try:
+        book = load_json(_FIRST_SIGNAL_WAIT_PATH)
+    except (OSError, ValueError):
+        book = {}
+    book = book if isinstance(book, dict) else {}
+    return {part: book[part] if isinstance(book.get(part), dict) else {}
+            for part in ('members', 'anchors')}
+
+
+def _first_signal_save(book):
+    global _first_signal_unsaved
+    try:
+        os.makedirs(os.path.dirname(_FIRST_SIGNAL_WAIT_PATH), exist_ok=True)
+        tmp = _FIRST_SIGNAL_WAIT_PATH + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(book, f, indent=2)
+        atomic_replace(tmp, _FIRST_SIGNAL_WAIT_PATH)
+        _first_signal_unsaved = None
+    except OSError as e:
+        _first_signal_unsaved = book
+        logging.warning(f'first_signal_wait persist failed (kept in memory): {e}')
+
+
+def _first_signal_holds(amounts, exchanges, now=None):
+    """{name: (keys, until)} for the members waiting this round. A member's window starts at the
+    first round that saw it funded and routed without a state (a re-save does not restart it);
+    it leaves the record once it has a state.json or is no longer funded and routed. A start
+    that is not a finite time at or before now (a corrupt file, a clock set back) counts from
+    now — still one window at most."""
+    now = time.time() if now is None else now
+    book = _first_signal_book()
+    members = book['members']
+    want = [n for n, a in amounts.items()
+            if a and (exchanges or {}).get(n) and not os.path.exists(f'strategies/{n}/state.json')]
+    out, changed = {}, False
+    for name in [n for n in members if n not in want]:
+        del members[name]
+        changed = True
+    for name in want:
+        rec = members.get(name)
+        if not (isinstance(rec, dict) and _finite(rec.get('since'))
+                and rec['since'] <= now + _FIRST_SIGNAL_CLOCK_SKEW_S):
+            if isinstance(rec, dict):
+                logging.warning(f"[portfolio] {name}: first-signal wait start {rec.get('since')!r} "
+                                f"is unusable — counted from now")
+            keys = _first_signal_keys(name)
+            rec = members[name] = {'since': now}
+            changed = True
+            if keys:
+                guard.audit('first_signal_wait', strategy=name, keys=keys,
+                            until=round(now + _first_signal_window_s(name)))
+            else:
+                rec['expired'] = True
+                guard.audit('first_signal_wait_no_keys', strategy=name)
+                logging.warning(f"[portfolio] {name}: no state.json yet and no SYMBOL / UNIVERSE / "
+                                f"preview to tell its keys — nothing held for it")
+        if rec.get('expired'):
+            continue
+        until = rec['since'] + _first_signal_window_s(name)
+        keys = _first_signal_keys(name)
+        if now >= until or not keys:
+            rec['expired'] = True
+            changed = True
+            guard.audit('first_signal_wait_expired', strategy=name, keys=keys,
+                        waited_s=round(now - rec['since']))
+            logging.warning(f"[portfolio] {name}: still no state.json after "
+                            f"{round(now - rec['since'])}s — {keys} reconciled without it")
+            continue
+        out[name] = (keys, until)
+    held = {k for keys, _ in out.values() for k in keys}
+    for key in [k for k in book['anchors'] if k not in held]:
+        del book['anchors'][key]
+        changed = True
+    if changed:
+        _first_signal_save(book)
+    return out
+
+
+def _first_signal_anchor_ok(a):
+    return (isinstance(a, dict) and _finite(a.get('frozen'))
+            and all(isinstance(a.get(p), dict) and all(_finite(v) for v in a[p].values())
+                    for p in ('seen', 'departed'))
+            and isinstance(a.get('cohort', []), list) and isinstance(a.get('venues', []), list)
+            and all(isinstance(x, str) for x in a.get('venues', [])))
+
+
+def _last_snapshot_target():
+    """The previous round's snapshot target (reconcile writes this round's after the diff)."""
+    try:
+        tg = load_json(_LAST_RECONCILE_PATH).get('target')
+    except (OSError, ValueError, AttributeError):
+        return None
+    return tg if isinstance(tg, dict) else None
+
+
+def _contribs(row):
+    out = {}
+    for c in (row or {}).get('contributors') or []:
+        if isinstance(c, dict) and c.get('strategy') is not None:
+            v = c.get('contribution')
+            out[str(c['strategy'])] = float(v) if _finite(v) else 0.0
+    return out
+
+
+def _book_signed(row):
+    try:
+        v = _signed_row(row if isinstance(row, dict) else None)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if math.isfinite(v) else 0.0
+
+
+def _within(v, room):
+    """The part of v the book can still be holding: same sign as room and no larger, else 0."""
+    if v * room <= 0:
+        return 0.0
+    return v if abs(v) <= abs(room) else room
+
+
+def _settled(row, s):
+    if row.get('market') == 'spot' and s < 0:
+        s = 0.0
+    if native_units(row.get('asset_spec'), row.get('exchange')):
+        s = math.copysign(math.floor(abs(s) + 0.5 + 1e-9), s) if s else 0.0
+    return s
+
+
+def _first_signal_targets(target, trusted, funded, skip=(), book=None, account=False, exchanges=None):
+    """reconcile's half of the first-signal wait (see the comment above FIRST_SIGNAL_WAIT_MAX_S).
+    Every key a waiting member trades is anchored on its first trusted round, even one another
+    gate holds that round — the snapshot it anchors on is the save round's only then. Only a key
+    aggregate_portfolio flagged first_signal_hold (held for a first signal and by nothing else)
+    gets its window target. `book` is what this round diffs against. While the book cannot be
+    trusted (a baseline wait) or the key waits on a pending baseline, nothing is anchored: the
+    baseline decides from this round's target what is the bot's. `account` = the book is the
+    account read (not self_ledger); `exchanges` = the config's routing."""
+    rows = [k for k, v in target.items() if v.get('awaiting')]
+    if not rows:
+        return target
+    target, flagged, book = dict(target), set(), book or {}
+    for k in rows:
+        if target[k].get('first_signal_hold'):
+            flagged.add(k)
+            target[k] = {f: v for f, v in target[k].items() if f != 'first_signal_hold'}
+    funded = set(funded)
+    data = _first_signal_book()
+    anchors, changed, last = data['anchors'], False, None
+    for k in rows:
+        row = target[k]
+        if not trusted or k in skip:
+            continue
+        cur = _contribs(row)
+        waiting = set(row.get('awaiting') or {})
+        a = anchors.get(k)
+        if not _first_signal_anchor_ok(a):
+            if a is not None:
+                logging.warning(f"[portfolio] {k}: first-signal anchor {a!r} is unusable — re-anchored")
+            if last is None:
+                last = _last_snapshot_target() or {}
+            prev = last.get(k) if isinstance(last.get(k), dict) else {}
+            fresh = set(prev.get('awaiting') if isinstance(prev.get('awaiting'), dict) else ())
+            fresh |= {str(n) for n in prev.get('cohort') or [] if isinstance(prev.get('cohort'), list)}
+            nb = {n: v for n, v in _contribs(prev).items() if n not in fresh}
+            gated = {str(c.get('strategy')) for c in prev.get('contributors') or []
+                     if isinstance(c, dict) and c.get('gated')}
+            removed = [n for n in nb if n not in cur and n not in funded and n not in waiting]
+            back = sorted(n for n in nb if n in waiting)
+            room = _book_signed(book.get(k)) - sum(v for n, v in nb.items()
+                                                   if n not in removed and n not in back)
+            # the key was already in a window whose anchor is lost
+            prior = prev['frozen'] if prev.get('awaiting') and _finite(prev.get('frozen')) else 0.0
+            frozen = _within(prior + sum(nb[n] for n in removed if n not in gated), room)
+            room -= frozen
+            departed = {}
+            for n in [n for n in back if n not in gated]:
+                departed[n] = _within(nb[n], room)
+                room -= departed[n]
+            for n in sorted(n for n in removed + back if n in gated):
+                if n in back:
+                    departed[n] = room
+                else:
+                    frozen += room
+                room = 0.0
+            cohort = sorted((waiting - set(nb)) | {n for n in cur if n in fresh})
+            seen = {n: v for n, v in cur.items() if n not in cohort}
+            venues = sorted({str(x) for x in (prev.get('exchange'), (book.get(k) or {}).get('exchange'))
+                             if x})
+            a = anchors[k] = {'frozen': frozen, 'seen': seen, 'departed': departed, 'cohort': cohort,
+                              'venues': venues}
+            changed = True
+        else:
+            if account:
+                room = _book_signed(book.get(k)) - sum(a['seen'].values())
+                frozen = _within(a['frozen'], room)
+                room -= frozen
+                departed = {}
+                for n, c in sorted(a['departed'].items()):
+                    departed[n] = _within(c, room)
+                    room -= departed[n]
+                if frozen != a['frozen'] or departed != a['departed']:
+                    a = anchors[k] = dict(a, frozen=frozen, departed=departed)
+                    changed = True
+            # a neighbour waiting again is a departure, not a newcomer: its next signal trades
+            cohort = sorted(set(a.get('cohort') or []) | (waiting - set(a['seen']) - set(a['departed'])))
+            seen = {n: v for n, v in cur.items() if n not in cohort}
+            departed = dict(a['departed'])
+            room = (_book_signed(book.get(k)) - sum(a['seen'].values()) - a['frozen']
+                    - sum(departed.values()))
+            for n, c in sorted(a['seen'].items()):
+                if n not in seen and (n not in funded or n in waiting):
+                    room += c
+                    departed[n] = _within(c, room)
+                    room -= departed[n]
+            departed = {n: c for n, c in departed.items() if n not in seen}
+            if departed != a['departed'] or seen != a['seen'] or cohort != a.get('cohort'):
+                a = anchors[k] = dict(a, seen=seen, departed=departed, cohort=cohort)
+                changed = True
+        here = (book.get(k) or {}).get('exchange')
+        venues = set(a.get('venues') or []) | ({str(here)} if here else set())
+        routes = {str((exchanges or {}).get(n)) for n in waiting if (exchanges or {}).get(n)}
+        if venues and routes and venues != routes:
+            row = {f: v for f, v in target[k].items() if f not in ('awaiting', 'cohort', 'frozen')}
+            if k in flagged and not row.get('contributors'):
+                del target[k]
+            else:
+                target[k] = dict(row, gated=False) if k in flagged else row
+            continue
+        hold = a['frozen'] + sum(a['departed'].values())
+        if k in flagged:
+            others = _settled(row, sum(a['seen'].values()))
+            held = _book_signed(book.get(k))
+            s = _settled(row, sum(a['seen'].values()) + hold)
+            s = min(max(s, min(others, held)), max(others, held))
+            full = _signed_row(row)
+            s = min(max(s, min(full, held)), max(full, held))
+            target[k] = dict(_signed_target_row(row, s), gated=False)
+            if not row.get('contributors') and abs(hold) < 1e-9:
+                # nothing held and nobody else on it: the round without the wait has no row
+                # here, so its close-on-removal decides, not a target of 0 (reconcile drops it
+                # from the diff; the snapshot keeps it for the page)
+                target[k]['diff_absent'] = True
+        target[k] = dict(target[k], frozen=round(hold, 8))
+        done = [n for n in a['cohort'] if n in cur]
+        if done:
+            target[k]['cohort'] = done
+    if changed:
+        _first_signal_save(data)
+    return target
 
 
 def aggregate_portfolio():
@@ -2151,6 +4648,7 @@ def aggregate_portfolio():
     states        = load_all_states()
     totals        = {}
     gate          = _load_signal_gate()
+    gate_amounts  = _load_gate_amounts()
     lifted        = set()
 
     def _add(key, market, exchange, asset_spec, contribution, contributor, gated):
@@ -2194,14 +4692,19 @@ def aggregate_portfolio():
                     continue
                 if w != w:  # NaN
                     w = 0.0
-                if market == 'spot' and w < 0:
+                m = _paper_tw_market(exchange, sym, market)
+                if w < 0 and (m == 'spot' or (exchange == 'paper' and _tw_stock(sym))):
                     # this strategy's own short intent must not cancel another
-                    # strategy's long on the same coin — spot cannot short
+                    # strategy's long on the same coin — spot cannot short, nor
+                    # can a TW stock on paper (Wei 10-17: a short is a close)
                     w = 0.0
-                key = market_key(str(sym).replace('-', '').upper(), market)
-                _add(key, market, exchange, asset_spec, amount * w,
+                key = market_key(str(sym).replace('-', '').upper(), m)
+                _add(key, m, exchange, asset_spec, amount * w,
                      {'strategy': name, 'position': w, 'amount': amount,
-                      'contribution': round(amount * w, 4), 'portfolio': True}, gated)
+                      'contribution': round(amount * w, 4), 'portfolio': True,
+                      **({'gated': True} if gated else {})}, gated)
+                if gated:
+                    totals[key]['hold'] = True
             continue
 
         symbol     = state.get('symbol')
@@ -2209,6 +4712,7 @@ def aggregate_portfolio():
         # Binance-style, OKX reports dashed; without one canon the reconciler
         # sees "BTCUSDT target" and "BTC-USDT actual" as two symbols and churns
         symbol     = symbol.replace('-', '').upper() if symbol else symbol
+        symbol     = execution_symbol(name, symbol, config) if symbol else symbol
         exchange   = exchanges.get(name)
         position   = float(state.get('position', 0))
         amount     = float(amounts.get(name, 0))
@@ -2217,18 +4721,32 @@ def aggregate_portfolio():
         if not symbol or not exchange or amount == 0:
             continue
 
-        # signal gate (resume_wait): the strategy's signal hasn't changed
+        # signal gate (resume_wait): the strategy's signal kept its direction
         # since the user started with 「等新訊號才進場」 — mark it; the moment
-        # the value differs the gate lifts PERMANENTLY. Checked only for
+        # the direction changes the gate lifts PERMANENTLY. Checked only for
         # funded strategies (the ones that could trade at all).
-        gated = False
-        if name in gate:
+        gated = hold = False
+        resized = 0
+        if not math.isfinite(position):
+            # A Type B state.json can carry NaN / Infinity (json round-trips
+            # them). Held like a gated symbol: no order either way on this key,
+            # the rest of the round trades — read as 0 it would silently close
+            # the position, left in it would raise for the whole machine.
+            logging.warning(f"[portfolio] {name}: position {position} is not a number — "
+                            f"{symbol} held as is, no orders until the strategy writes a valid one")
+            position, gated, hold = 0.0, True, True
+        elif name in gate:
             # "new signal" = the DIRECTION changed (enter, exit, or flip —
             # sign including zero), not any value change: a vol-scaled
             # strategy re-computing 0.5→0.52 same-direction is a sizing
-            # adjustment, not a new trading decision, and must not lift the
-            # wait (audit #6, Wei 2026-08-20). For ±1/0 strategies this is
-            # identical to exact-value comparison.
+            # adjustment and must not lift the wait (audit #6, Wei 2026-08-20).
+            # A same-direction SHRINK may still reduce what is held (Wei
+            # 2026-12-04): `resized` tells reconcile, the gate stays. Judged
+            # against the start (recorded signal × amount then), not the last
+            # round: a shrink is a signal at least WAIT_REDUCE_MIN_SHRINK under
+            # its record, or an amount the user lowered; either way the
+            # exposure must come out smaller. More exposure than at the start
+            # is growth, held.
             def _sign(x):
                 return 1 if x > 0 else (-1 if x < 0 else 0)
             if _sign(position) != _sign(gate[name]):
@@ -2237,13 +4755,23 @@ def aggregate_portfolio():
                 lifted.add(name)
             else:
                 gated = True
+                start = gate_amounts.get(name, amount)
+                now, then = abs(amount * position), abs(start * gate[name])
+                shrunk = (abs(position) <= (1 - WAIT_REDUCE_MIN_SHRINK) * abs(gate[name]) + 1e-12
+                          or amount < start)
+                resized = 1 if now > then + 1e-9 else (-1 if shrunk and now < then - 1e-9 else 0)
+                shrink = then - now if resized == -1 else 0.0
 
         contribution = amount * position
+        if contribution < 0 and exchange == 'paper' and _tw_stock(symbol):
+            # Wei 10-17: paper never shorts a TW stock — a short signal is flat,
+            # and does not cancel another strategy's long on the same stock
+            contribution = 0.0
 
         # spot and swap are different inventories — same symbol, different key,
         # so a spot strategy and a perp strategy on BTCUSDT never net against
         # each other (they'd converge the WRONG account's position)
-        market = strategy_market(name)
+        market = _paper_tw_market(exchange, symbol, strategy_market(name))
         key = market_key(symbol, market)
 
         if key not in totals:
@@ -2255,11 +4783,21 @@ def aggregate_portfolio():
         # gating, trading the un-gated part would immediately "correct" the
         # gated strategy's absent contribution, defeating the wait
         totals[key]['gated'] = totals[key]['gated'] or gated
+        totals[key]['hold'] = totals[key].get('hold', False) or hold
+        if resized:
+            totals[key]['resized'] = totals[key].get('resized', set()) | {resized}
+        if gated and not hold and resized == -1:
+            totals[key]['shrink'] = totals[key].get('shrink', 0.0) + shrink
         totals[key]['contributors'].append({
             'strategy':          name,
             'position':          position,
             'amount':            amount,
             'contribution': round(contribution, 4),
+            # only when set; a waiting key trades only in a round it reduces, so orders.jsonl rows seldom carry it
+            **({'gated': True} if gated else {}),
+            # what the wait is judged against (the save dialog predicts with the same rule)
+            **({'wait_position': gate[name], 'wait_amount': gate_amounts.get(name, amount), 'wait_shrink': round(shrink, 6)}
+               if gated and not hold else {}),
         })
 
     result = {}
@@ -2273,6 +4811,13 @@ def aggregate_portfolio():
                 f"[portfolio] {key}: net target {s:.2f} is SHORT on a spot "
                 f"market — clamped to 0 (spot cannot short)")
             s = 0.0
+        if native_units(data['asset_spec'], data['exchange']):
+            # Whole lots, summed first (Wei 2026-10-13): lot rows have no diff
+            # gate and the order fns round the DIFF half-up, so a 0.5 target
+            # bought 1, read -0.5 and sold it back every round. Half-up away
+            # from zero like those fns (never round(): a .5 tie goes to even);
+            # 1e-9 keeps a float-summed 0.49999… tie on the same side.
+            s = math.copysign(math.floor(abs(s) + 0.5 + 1e-9), s) if s else 0.0
         result[key] = {
             'side':         'long' if s > 0 else ('short' if s < 0 else None),
             'size':    abs(s),
@@ -2282,6 +4827,112 @@ def aggregate_portfolio():
             'contributors': data['contributors'],
             'gated':        data['gated'],
         }
+        if data['gated']:
+            # what the gated members that shrank gave up, also in a round a member grew or another
+            # holds the key: a record retaken that round counts it as used (_wait_books)
+            result[key]['wait_shrink'] = round(data.get('shrink', 0.0), 6)
+        if data['gated'] and not data.get('hold'):
+            # held by signal gates alone: adds wait, a reduce goes out (reconcile
+            # checks it against the book) once a gated signal shrank and none grew
+            result[key]['wait_reduce'] = True
+            if data.get('resized') == {-1}:
+                result[key]['wait_shrunk'] = True
+    stale = {}
+    for name in {c['strategy'] for row in result.values() for c in row['contributors']}:
+        try:
+            age = _stale_target_age(name)
+        except Exception as e:  # never a reason to skip this round's exits
+            logging.error(f"[portfolio] {name}: stale-target check failed ({e}) — not held")
+            age = None
+        if age is not None:
+            stale[name] = age
+    try:
+        woke = _wake_held({c['strategy'] for row in result.values() for c in row['contributors']}, stale)
+    except Exception as e:  # never a reason to skip this round's exits
+        logging.error(f"[portfolio] wake hold failed ({type(e).__name__}: {e}) — not held")
+        woke = set()
+    for key, row in result.items():
+        names = sorted(c['strategy'] for c in row['contributors'] if c['strategy'] in stale)
+        held = sorted(c['strategy'] for c in row['contributors'] if c['strategy'] in woke)
+        if names or held:
+            row['stale_target'] = sorted(set(names) | set(held))
+        if held:
+            row['wake_hold'] = held
+    for name in woke - _wake_hold_logged:
+        _wake_hold_logged.add(name)
+        keys = sorted(k for k, row in result.items() if name in row.get('wake_hold', ()))
+        logging.info(f"[portfolio] {name}: not recomputed since the computer woke — its share of {keys} "
+                     f"only shrinks until it does (at most until the wake window ends)")
+        guard.audit('wake_hold', strategy=name, keys=keys)
+    for name in set(stale) - _stale_targets_logged:
+        keys = sorted(k for k, row in result.items() if name in row.get('stale_target', ()))
+        logging.warning(f"[portfolio] {name}: target not refreshed for {round(stale[name])}s while "
+                        f"its scheduled run keeps failing — its share of {keys} can only shrink")
+        guard.audit('target_stale', strategy=name, keys=keys, age_s=round(stale[name]))
+        try:
+            from lib.events import emit_target_stale
+            emit_target_stale(name, keys, stale[name])
+        except Exception as e:  # a half-updated workspace's lib/events has no helper yet
+            logging.warning(f"[portfolio] target_stale event not written ({e})")
+    traded = {c['strategy'] for row in result.values() for c in row['contributors']}
+    for name in _stale_targets_logged - set(stale):
+        why = 'refreshed' if name in traded else 'no longer traded'
+        logging.info(f"[portfolio] {name}: target {why} — its share is no longer held")
+        guard.audit('target_fresh', strategy=name, why=why)
+    _stale_targets_logged.clear()
+    _stale_targets_logged.update(stale)
+    # A member with no venue (still a key of `amounts`, its routing blank — an unbind keeps the
+    # portfolio, Wei 10-14) is "no exchange for now", not "removed": the keys it trades are held
+    # as they are on the account (flagged gated + unrouted, so reconcile leaves both sides alone
+    # and the snapshot shows why) — no close-on-removal, no entry. A name not in `amounts` is
+    # removed and closes as ever.
+    held_unrouted = {}
+    book = None
+    if any(not (exchanges or {}).get(n) for n in amounts) and own_positions_only(config):
+        try:
+            book = set(ledger_book())
+        except Exception:
+            book = None
+    for name, key in _unrouted_member_keys(amounts, exchanges, states, config, book):
+        row = result.get(key)
+        if row is None:
+            row = result[key] = {'side': None, 'size': 0.0, 'exchange': '', 'asset_spec': asset_specs.get(name),
+                                 'market': split_key(key)[1], 'contributors': [], 'gated': True}
+        row['gated'] = True
+        row.pop('wait_reduce', None)
+        row.pop('wait_shrunk', None)
+        row['unrouted'] = sorted(set(row.get('unrouted') or []) | {name})
+        held_unrouted.setdefault(name, []).append(key)
+    for name, keys in held_unrouted.items():
+        # both twins held: the line names the one the book actually has
+        named = [k for k in keys if k in (book or ())] or keys
+        logging.info(f"[portfolio] {name}: no exchange routed — {', '.join(named)} held as is (save 下單設定 to route)")
+    # only an optimisation against a close-and-buy-back: no bug in it may stop this round's exits
+    try:
+        holds = _first_signal_holds(amounts, exchanges)
+    except Exception as e:
+        holds = {}
+        err = f'{type(e).__name__}: {e}'[:200]
+        logging.error(f"[portfolio] first-signal wait failed ({err}) — nothing held for it this round")
+        if err not in _first_signal_errors:
+            _first_signal_errors.add(err)
+            guard.audit('first_signal_wait_error', error=err)
+    for name, (keys, until) in holds.items():
+        for key in keys:
+            row = result.get(key)
+            if row is None:
+                row = result[key] = {'side': None, 'size': 0.0, 'exchange': exchanges.get(name),
+                                     'asset_spec': asset_specs.get(name), 'market': split_key(key)[1],
+                                     'contributors': [], 'gated': False}
+            if not row['gated'] or row.get('first_signal_hold'):
+                # reconcile turns it into the window target (_first_signal_targets); any other
+                # gate on the key keeps it held as is
+                row['gated'] = row['first_signal_hold'] = True
+            row['awaiting'] = dict(row.get('awaiting') or {}, **{name: round(until)})
+            row.pop('wait_reduce', None)
+            row.pop('wait_shrunk', None)
+        logging.info(f"[portfolio] {name}: no first signal yet — what it replaces on {keys} is "
+                     f"held (at most {round(until - time.time())}s more)")
     if lifted:
         # merge-on-save (audit #7): re-load the file and remove ONLY the lifted
         # names — dumping our stale in-memory copy would clobber a gate that
@@ -2320,7 +4971,7 @@ def native_units(asset_spec, *exchanges, actual=None):
     the capital exchange label — or the account row's own unit ("contracts",
     which the paper venue reports) — stands in for it there."""
     return (asset_type(asset_spec) in NATIVE_UNIT_TYPES
-            or any(venue_traits.has(e, 'native_units') for e in exchanges)
+            or any(venue_traits.has(venue_of(e), 'native_units') for e in exchanges)
             or (actual or {}).get('unit') == 'contracts')
 
 
@@ -2351,9 +5002,9 @@ def _daily_sigma(symbol):
     path every lib already uses). None when it cannot be had: no Blave key in
     .env (nothing to call with, and no network round-trip from a bare
     workspace), a symbol the feed does not carry, too few bars."""
-    from dotenv import dotenv_values
     from lib import data
-    env = dotenv_values()
+    from lib.accounts import platform_env
+    env = platform_env()
     hdrs = {'api-key': env.get('blave_api_key', ''),
             'secret-key': env.get('blave_secret_key', '')}
     if not hdrs['api-key'] and data._kline_source() != 'binance':
@@ -2374,8 +5025,7 @@ def _drift_sigma(symbol):
     """Cached _daily_sigma: one lookup per symbol per _DRIFT_BAND_TTL_S,
     failures cached too (a feed that has no bars today has none in 300s)."""
     try:
-        with open(_DRIFT_BAND_PATH) as f:
-            cache = json.load(f) or {}
+        cache = load_json(_DRIFT_BAND_PATH) or {}
     except (OSError, ValueError):
         cache = {}
     now = time.time()
@@ -2399,7 +5049,7 @@ def _drift_sigma(symbol):
         tmp = _DRIFT_BAND_PATH + '.tmp'
         with open(tmp, 'w') as f:
             json.dump(cache, f, indent=2)
-        os.replace(tmp, _DRIFT_BAND_PATH)
+        atomic_replace(tmp, _DRIFT_BAND_PATH)
     except OSError as e:
         logging.warning(f'drift_band cache persist failed: {e}')
     return sigma
@@ -2452,7 +5102,7 @@ def _close_threshold(threshold, symbol):
     return threshold(symbol, True) if flat is None else flat
 
 
-def compute_diff(target, actual, threshold=10, gates=None, drift_band=None):
+def compute_diff(target, actual, threshold=RECONCILE_THRESHOLD, gates=None, drift_band=None):
     """
     Compute required position adjustments.
     target:  output of aggregate_portfolio()
@@ -2588,7 +5238,252 @@ def compute_diff(target, actual, threshold=10, gates=None, drift_band=None):
     return orders
 
 
-def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=None):
+def _signed_row(row):
+    row = row or {}
+    size = float(row.get('size') or 0)
+    return size if row.get('side') == 'long' else -size if row.get('side') == 'short' else 0.0
+
+
+def _rollover_reduces(target, book):
+    """TXF-family keys still holding something to close: more than the target,
+    or any of it on the other side of the target (a flip's close leg)."""
+    out = set()
+    for k in set(target) | set(book):
+        if not is_txf_family_key(k):
+            continue
+        b, t = _signed_row(book.get(k)), _signed_row(target.get(k))
+        if abs(b) > 1e-9 and (b * t <= 0 or abs(b) > abs(t) + 1e-9):
+            out.add(k)
+    return out
+
+
+_ROLLOVER_PATH = 'state/contract_rollover.json'
+# One writer per file, so neither can lose the other's update: the runtime alone
+# writes the records (at the save), this lib alone writes which of them it saw
+# finished ({strategy: the record's `id`}); a record whose `id` matches is done.
+# The records are the machine's (one `contracts` map); the done-marks are each
+# account's (Wei 12-12, coexist spec §6 Q3): one TXF strategy on 永豐 and paper
+# rolls on each account's own book, and one finishing never marks the other's.
+# Every account's process keeps its own under state/accounts/<id>/, the legacy
+# one's too: the bare file is what the runtime reads as the machine's, so a
+# legacy account finishing there would close the record for the others.
+def _rollover_done_path():
+    acct = os.environ.get('BLAVE_ACCOUNT') or ''
+    if re.match(r'^[a-z0-9]{2,20}(__a[0-9]{1,3})?$', acct):   # = lib/accounts.ACCOUNT_RE
+        return f"state/accounts/{acct}/contract_rollover_done.json"
+    return p('state/contract_rollover_done.json')
+
+
+_ROLLOVER_DONE_PATH = _rollover_done_path()
+
+
+def _read_json_state(path):
+    """dict, {} when absent, None when there but unreadable."""
+    try:
+        raw = load_json(path)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _rollover_token(rec):
+    """What a done-mark matches: the runtime's per-write `id` (`at` for a record without one)."""
+    return rec.get('id', rec.get('at'))
+
+
+def _load_rollovers():
+    """Open rollovers {strategy: {'from', 'to', 'at'}} (`to` None = unpicked:
+    nothing to open, the old contract still closing); None = a file is there but
+    unreadable (every family entry then waits)."""
+    raw = _read_json_state(_ROLLOVER_PATH)
+    done = _read_json_state(_ROLLOVER_DONE_PATH)
+    if raw is None or done is None:
+        return None
+    out = {}
+    for n, r in raw.items():
+        if not isinstance(r, dict) or r.get('from') not in TXF_FAMILY:
+            continue
+        if r.get('to') is not None and (r['to'] not in TXF_FAMILY or r['to'] == r['from']):
+            continue
+        if done.get(n) is not None and done.get(n) == _rollover_token(r):
+            continue
+        out[str(n)] = r
+    return out
+
+
+def _mark_rollovers_done(finished):
+    """Record {strategy: at} as finished; entries for records the runtime has
+    since rewritten or dropped are pruned here (this file has no other writer)."""
+    raw = _read_json_state(_ROLLOVER_PATH) or {}
+    done = _read_json_state(_ROLLOVER_DONE_PATH) or {}
+    keep = {n: a for n, a in done.items() if isinstance(raw.get(n), dict) and _rollover_token(raw[n]) == a}
+    keep.update(finished)
+    try:
+        from lib.president_vault import replace_json  # O_EXCL temp named like runtime/atomic_file
+        replace_json(_ROLLOVER_DONE_PATH, keep)
+    except (OSError, ImportError) as e:
+        logging.warning(f"[reconcile] contract rollover done-mark not written ({e}) — next round retries")
+        return
+    for n in finished:
+        guard.audit('contract_rollover_done', strategy=n)
+
+
+def _rollover_strategy_moved(name, rec, config):
+    """This round's config already trades `name` where the record says (or, with
+    `to` None, no longer has it as a member). A round that read the config
+    before the save still targets the old contract — its book matching that
+    target says nothing about the switch, so it must not finish the record.
+    An account's process whose view does not have `name` holds nothing of it
+    to roll: done there (its own done-mark; the others keep theirs)."""
+    amounts = (config or {}).get('amounts')
+    member = isinstance(amounts, dict) and name in amounts
+    if rec.get('to') is None:
+        return not member
+    if not member:
+        return bool(os.environ.get('BLAVE_ACCOUNT'))
+    sym = None
+    for fname in ('state.json', 'stats.json'):
+        try:
+            sym = (load_json(f'strategies/{name}/{fname}') or {}).get('symbol')
+        except (OSError, ValueError, AttributeError):
+            continue
+        if sym:
+            break
+    return txf_root(execution_symbol(name, str(sym or '').upper(), config)) == rec['to']
+
+
+def _rollovers_this_round(target, book, trusted, config, waiting_keys=()):
+    """(snapshot rows, {new root: [old roots]}) for rollovers still open. Done =
+    this round's config already moved the strategy (_rollover_strategy_moved),
+    and the old contract has nothing left to close (_rollover_reduces: book
+    above target or on the other side of it) and is not waiting on a baseline
+    decision (`waiting_keys`: the seed's pending symbols — their lots are not in
+    the book yet). `trusted` = the book is a real read (no baseline wait)."""
+    recs = _load_rollovers()
+    open_roots = {txf_root(split_key(k)[0]) for k in _rollover_reduces(target, book)}
+    open_roots |= {txf_root(split_key(k)[0]) for k in waiting_keys} - {None}
+    if recs is None:
+        logging.warning(f"[reconcile] {_ROLLOVER_PATH} unreadable — every TXF-family entry waits "
+                        f"while any family contract has something to close")
+        return [], {r: sorted(open_roots - {r}) for r in TXF_FAMILY if open_roots - {r}}
+    rows, hold, finished = [], {}, {}
+    for name, r in sorted(recs.items()):
+        if (trusted and r['from'] not in open_roots
+                and _rollover_strategy_moved(name, r, config)):
+            finished[name] = _rollover_token(r)
+            continue
+        rows.append({'strategy': name, 'from': r['from'], 'to': r.get('to'), 'since': r.get('at')})
+        if r.get('to'):
+            hold.setdefault(r['to'], []).append(r['from'])
+    if finished:
+        _mark_rollovers_done(finished)
+    return rows, {k: sorted(set(v)) for k, v in hold.items()}
+
+
+def _halt_rollover_targets(rolls, target, book):
+    """{key: signed lots} for HALT: every open rollover's strategy is counted on
+    its OLD contract, not the new one — amount × position in the new contract's
+    lots, valued over to the old one (cv_to / cv_from). Per strategy, a non-zero
+    share is at least 1 lot on the old contract (same sign): 1 TXF switched to
+    9 TMF is 0.45 TXF, which would round away and close the lot with nothing
+    bought. Then each touched key is its contributions summed, whole lots
+    half-up. An old contract's target is kept between its normal target and its
+    book: the hold only stops a close, it never reaches past what is held.
+    Held there, the old contract keeps the rolling strategy's lots while halted
+    and the new contract reads what the others on it want. A halted round sends
+    nothing (HALT is a full freeze), so this only keeps the snapshot honest: it
+    lists the orders 啟動下單 would send, close first."""
+    sums, olds, news = {}, set(), set()
+    for row in rolls:
+        frm, to, name = row.get('from'), row.get('to'), row.get('strategy')
+        if not to:
+            continue
+        for k in target:
+            if split_key(k)[1] == 'spot' or txf_root(split_key(k)[0]) != to:
+                continue
+            for c in target[k].get('contributors') or []:
+                if c.get('strategy') != name:
+                    continue
+                share = float(c.get('contribution') or 0)
+                if not share:
+                    continue
+                on_old = share * TXF_FAMILY_CONTRACT_VALUE[to] / TXF_FAMILY_CONTRACT_VALUE[frm]
+                if abs(on_old) < 1:
+                    on_old = math.copysign(1.0, on_old)
+                from_key = next((x for x in list(target) + list(book) if split_key(x)[1] != 'spot'
+                                 and txf_root(split_key(x)[0]) == frm), frm)
+                sums[k] = sums.get(k, 0.0) - share
+                sums[from_key] = sums.get(from_key, 0.0) + on_old
+                news.add(k)
+                olds.add(from_key)
+
+    def whole(t):
+        return math.copysign(math.floor(abs(t) + 0.5 + 1e-9), t) if abs(t) > 1e-9 else 0.0
+
+    out = {}
+    for k in olds | news:
+        base = sum(float(c.get('contribution') or 0)
+                   for c in ((target.get(k) or {}).get('contributors') or []))
+        t = whole(base + sums.get(k, 0.0))
+        if k in olds:
+            normal, held = whole(base), _signed_row(book.get(k))
+            t = min(max(t, min(normal, held)), max(normal, held))
+        out[k] = t
+    return out
+
+
+def _signed_target_row(row, signed):
+    row = dict(row)
+    row.update(side='long' if signed > 0 else ('short' if signed < 0 else None), size=abs(signed))
+    return row
+
+
+def _wait_reduces(target_row, book_row):
+    t, a = _signed_size(target_row), _signed_size(book_row)
+    return t * a > 0 and abs(t) < abs(a)
+
+
+def _order_phase(order, book):
+    """0 = shrinks a held position only, 1 = a flip (close leg first), 2 = adds."""
+    a = _signed_row(book.get(order['symbol']))
+    t = a + order['signed_diff']
+    if a and t * a < 0:
+        return 1
+    return 0 if abs(t) < abs(a) else 2
+
+
+def _ctpro_asked(book):
+    """(diff start, CTPro roots, roots held this round) for a round whose book venue CTPro sends for (B_READY, route
+    on): each TXF / MXF / TMF row starts from the target Blave last wrote into its file, not the book — the book
+    moves only when the account shows CTPro's fill (manager/reconciler._ctpro_claim), and a target back at the book
+    while CTPro has not filled must still be written (spec §5.3). The record unreadable: those roots sit out the round
+    (nothing written off the book alone). Anything else: (book, set(), set())."""
+    venue = book_venue()
+    if not _ctpro_book_on(venue):
+        return book, set(), set()
+    from lib import ctpro_route
+    roots = set(ctpro_route.ROOTS)
+    try:
+        asked = ctpro_route.recorded_targets(venue_of(venue))
+    except Exception as e:  # noqa: BLE001
+        logging.error(f"[reconcile] CTPro record unreadable ({type(e).__name__}) — TXF/MXF/TMF wait this round")
+        return {k: v for k, v in book.items() if k not in roots}, roots, roots
+    out = dict(book)
+    for root, lots in asked.items():
+        row = book.get(root) or {}
+        if _signed_size(row) == lots:
+            continue
+        if not lots:
+            out.pop(root, None)
+            continue
+        out[root] = dict(row, side='long' if lots > 0 else 'short', size=float(abs(lots)), qty=float(abs(lots)),
+                         exchange=row.get('exchange') or venue)
+    return out, roots, set()
+
+
+def reconcile(get_positions_fn, place_order_fn, threshold=RECONCILE_THRESHOLD, send_telegram_fn=None):
     """
     Full reconciliation cycle:
       1. aggregate_portfolio() → target (weighted positions × account value, in account currency)
@@ -2608,9 +5503,10 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
     This prevents simultaneous long+short on hedge-mode exchanges (OKX 兩倉模式, etc.).
     If place_order_fn does not accept reduce_only, the kwarg is silently dropped.
 
-    Kill switch: while state/HALT exists, legs that ADD exposure are denied here
-    (audited to state/audit.jsonl) before place_order_fn is called. Legs that
-    reduce or close a position always go through — see lib/guard.py.
+    Kill switch: while state/HALT exists, every leg is denied here — entries,
+    reduces, closes, a flip's close leg — (audited to state/audit.jsonl) before
+    place_order_fn is called. The one exception is a close-all leg flatten
+    deferred to this reconciler (paper TW stocks after hours) — see lib/guard.py.
 
     Returns the orders that got AT LEAST ONE confirmed fill this round — not
     every order attempted. Callers use truthiness to schedule an immediate
@@ -2651,14 +5547,26 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
     # Clearing HALT changes the reconciler's watched __halt__ mtime, so a
     # clean round follows within one poll tick — the cost is one round's delay.
     halted_at_start = guard.halted()
+    backoff = _RejectBackoff(halted_at_start)
+    # an order the venue took without a known outcome holds its symbol's entries, never the round
+    parked = _settle_parked()
 
+    global _wait_state_loaded
+    wait_fresh = halted_at_start or not _wait_state_loaded
+    _wait_state_loaded = True
+    try:
+        _refresh_gate_amounts(wait_fresh)
+        if wait_fresh and os.path.exists(_WAIT_HOLD_LEFTOVER):
+            os.remove(_WAIT_HOLD_LEFTOVER)  # left by a 2026-12-04 build that reduced for neighbours
+    except Exception as e:  # without a record every amount reads as the start: nothing more is released
+        logging.error(f"[reconcile] wait records not refreshed ({type(e).__name__}: {e})")
     target = aggregate_portfolio()
     actual = get_positions_fn()
     # Defense in depth: target keys are canonical (dashless uppercase) since
     # aggregate; an account lib / hand-written get_positions returning venue
     # format ('BTC-USDT') would otherwise split one instrument into two rows —
     # buy leg on one, close leg on the other, churning fees every round (and
-    # under HALT the close leg still passes: it would quietly flatten a real
+    # once trading resumes the close leg would quietly flatten a real
     # position). Normalize here so no wiring mistake can reach compute_diff.
     def _canon_key(k):
         sym, market = split_key(str(k))
@@ -2720,7 +5628,7 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
         # venue (群益, 統一) reports no unit either: its rows are lots by
         # trait, so the book's venue stands in (native_units reads `exchange`).
         book = book_venue()
-        lots_venue = book if venue_traits.has(book, 'native_units') else None
+        lots_venue = book if venue_traits.has(venue_of(book), 'native_units') else None
         for k, row in ledger.items():
             unit = (actual.get(k) or {}).get('unit')
             if unit:
@@ -2730,6 +5638,12 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
     # no baseline = no book to diff against; the round is read-only anyway,
     # and the account read must not stand in for the book
     diff_actual = ledger if ledger is not None else ({} if own_only else actual)
+    # CTPro sends this book's TW futures: what the files ask for is the diff's start (_ctpro_asked)
+    ctpro_roots = set()
+    if ledger is not None:
+        diff_actual, ctpro_roots, ctpro_hold = _ctpro_asked(diff_actual)
+        if ctpro_hold:
+            target = {k: v for k, v in target.items() if k not in ctpro_hold}
     # A close-on-removal row (held, no target) carries the spec its entry was
     # sized with — the strategy's, still in the config — so the order log and
     # the app read the leg in lots, not as money.
@@ -2740,13 +5654,83 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
             if k in specs:
                 diff_actual[k]['asset_spec'] = specs[k]
 
+    # Contract rollovers in progress (runtime _cmd_amounts records them at the
+    # save): judged BEFORE the gate / pending filters below — an old contract
+    # held as is (another strategy on it waits, a NaN signal) still holds what it
+    # holds, and its rollover's new contract waits with it. Only that one.
+    diff_actual_full = diff_actual
+    rolls, hold_roots = _rollovers_this_round(
+        target, diff_actual, trusted=needs_baseline is None and portfolio_configured(),
+        config=config, waiting_keys=pending_keys)
+    halt_targets = _halt_rollover_targets(rolls, target, diff_actual)
+    try:
+        target = _first_signal_targets(target, trusted=needs_baseline is None,
+                                       skip=pending_keys, book=diff_actual,
+                                       funded={n for n, a in strategy_amounts(config).items() if a},
+                                       account=not own_only, exchanges=config.get('exchanges'))
+    except Exception as e:
+        # never a reason to hold more: the flagged keys reconcile as if nobody waited
+        logging.error(f"[reconcile] first-signal window target failed ({type(e).__name__}: {e}) "
+                      f"— those keys reconcile without it this round")
+        target = {k: (dict({f: x for f, x in v.items() if f != 'first_signal_hold'}, gated=False)
+                      if v.get('first_signal_hold') else v) for k, v in target.items()}
+
+    # a 0.1.53 close-all deferred to the TW open: dropped, never sent (judged on the unfiltered book)
+    _drop_tw_deferred(diff_actual_full, halted_at_start, book_known=not (own_only and ledger is None))
     # signal gate (resume_wait): a gated symbol is excluded from BOTH sides of
-    # the diff — no catch-up entry (absent target would be wrong: it exists,
-    # it's gated), and no close-on-removal against whatever the book already
-    # holds. The gate lifts inside aggregate_portfolio() the moment the
-    # strategy's signal changes; from that round on the symbol diffs normally.
+    # the diff — no catch-up entry, and no close-on-removal against whatever the
+    # book holds — except a reduce (Wei 2026-12-04): a gated strategy's shrink
+    # since the start (reduce_ok). Same side, smaller, judged on the book this
+    # round diffs against, never past 0; the last word after compute_diff keeps
+    # only pure reduces. Another strategy's own reduce on a waiting key is held
+    # with it (Wei 2026-12-04), and the reduce is at most the shrunk members' own
+    # shrink (Wei 2026-12-05, _wait_reduce_cap): a neighbour's reduce and another
+    # waiting strategy's surplus stay. The gate lifts inside aggregate_portfolio()
+    # when the direction changes; from that round on the symbol diffs normally.
     gated_symbols = {k for k, v in target.items() if v.get('gated')}
+    try:
+        rooms, released = _wait_books(target, gated_symbols, diff_actual)
+    except Exception as e:  # no usable record: nothing is released this round
+        logging.error(f"[reconcile] wait books not refreshed ({type(e).__name__}: {e}) — no wait reduce this round")
+        rooms, released = {}, {}
+    capped = {}
+    for k in sorted(rooms):
+        # the save dialog predicts per strategy: max(0, shrink − wait_released) summed (wait_used: older shells,
+        # pooled). Blocked = everything used
+        cs = target[k].get('contributors') or []
+        rel = released.get(k) or {}
+        blocked = not rooms[k]
+        cs = [dict(c, wait_released=round(abs(float(c.get('wait_amount') or 0) * float(c.get('wait_position') or 0))
+                                          if blocked else rel.get(c['strategy'], 0.0), 6))
+              if 'wait_position' in c else c for c in cs]
+        sh = sum(float(c.get('wait_shrink') or 0) for c in cs)
+        target[k] = dict(target[k], contributors=cs,
+                         wait_used=round(sum(abs(float(c.get('wait_amount') or 0) * float(c.get('wait_position') or 0)) for c in cs)
+                                         if blocked else sh - sum(rooms[k].values()), 6))
+    for k in gated_symbols:
+        if (k in rooms and target[k].get('wait_shrunk')
+                and _wait_reduces(target[k], diff_actual.get(k))):
+            row = _wait_reduce_cap(target[k], _signed_size(diff_actual.get(k)), sum(rooms[k].values()))
+            if row is not None and _wait_reduces(row, diff_actual.get(k)):
+                capped[k] = row
+    reduce_ok = set(capped)
+    if reduce_ok:
+        logging.info(f"[reconcile] waiting for a new signal, its signal shrank — reduces: "
+                     f"{ {k: round(capped[k]['size'], 4) for k in sorted(reduce_ok)} }")
+        target = {k: dict(capped[k], gated=False) if k in reduce_ok else v for k, v in target.items()}
+        gated_symbols -= reduce_ok
     full_target = target  # snapshot keeps gated rows (flagged 'gated': True)
+    absent = [k for k, v in target.items() if v.get('diff_absent')]
+    if absent:
+        target = {k: v for k, v in target.items() if k not in absent}
+        # the spec backfill above ran while these keys were still targets: a close-on-removal
+        # leg needs the same spec the round without the wait gives it
+        late = [k for k in absent if k in diff_actual and not diff_actual[k].get('asset_spec')]
+        if late:
+            specs = removed_asset_specs(config, target)
+            for k in late:
+                if k in specs:
+                    diff_actual[k]['asset_spec'] = specs[k]
     if gated_symbols:
         logging.info(f"[reconcile] signal-gated (waiting for a new signal): "
                      f"{sorted(gated_symbols)}")
@@ -2756,15 +5740,70 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
         # a symbol whose strategy's state was unreadable when the baseline was
         # written: neither bought nor sold until resolve_pending decides it
         logging.info(f"[reconcile] waiting on an unreadable strategy's state: {sorted(pending_keys)}")
-        target = {k: v for k, v in target.items() if k not in pending_keys}
-        diff_actual = {k: v for k, v in diff_actual.items() if k not in pending_keys}
+        hold = set(pending_keys)
+        target = {k: v for k, v in target.items() if k not in hold}
+        diff_actual = {k: v for k, v in diff_actual.items() if k not in hold}
+    closed_keys = _paper_tw_closed_keys(target, diff_actual)
+    if closed_keys:
+        logging.info(f"[reconcile] TW market closed — paper holds {sorted(closed_keys)} until the session")
+    paused = _venue_paused_keys(target, diff_actual)
+    if paused:
+        hold, close_only = _paused_split(paused, target, diff_actual)
+        if hold:
+            logging.info(f"[reconcile] venue forbids opening — holds {sorted(hold)} until it reopens")
+            closed_keys |= hold
+        for k in close_only:
+            logging.info(f"[reconcile] venue forbids opening — {k} only closes (no new side)")
+            target[k] = {**target[k], 'size': 0.0}
+    if closed_keys:
+        target = {k: v for k, v in target.items() if k not in closed_keys}
+        diff_actual = {k: v for k, v in diff_actual.items() if k not in closed_keys}
+    if parked:
+        logging.warning(f"[reconcile] {sorted(parked)}: entries held — an order's outcome is "
+                        f"unknown (state/order_unconfirmed.json); closes of the booked part go on")
 
     # per-symbol venue gates, for the snapshot (unrelated to gated_symbols
     # above — that is the SIGNAL gate). The drift band only when the diff is
     # against the account read: a book's cost does not move with the mark.
+    if halted_at_start:
+        # HALT holds a rollover's lots on its old contract (_halt_rollover_targets)
+        for k, signed in halt_targets.items():
+            if k in gated_symbols or k in pending_keys:
+                continue  # held as is anyway
+            if (full_target.get(k) or {}).get('awaiting'):
+                # a first-signal window target leaves the rolling strategy's lots out: held as is
+                target = {x: v for x, v in target.items() if x != k}
+                diff_actual = {x: v for x, v in diff_actual.items() if x != k}
+                continue
+            base = target.get(k) or {'exchange': (diff_actual.get(k) or {}).get('exchange'),
+                                     'asset_spec': (diff_actual.get(k) or {}).get('asset_spec'),
+                                     'market': 'swap', 'contributors': [], 'gated': False}
+            target = dict(target)
+            target[k] = _signed_target_row(base, signed)
+    if (any(v.get('stale_target') for v in full_target.values()) or os.path.exists(_STALE_SHARE_PATH)
+            or _stale_share_unsaved is not None):
+        skip = ({r.get(e) for r in rolls for e in ('from', 'to')}
+                | set(hold_roots) | {x for v in hold_roots.values() for x in v}) - {None}
+        try:
+            target = _stale_share_targets(target, diff_actual, skip,
+                                          {k for k, v in full_target.items() if v.get('stale_target')})
+        except Exception as e:  # never a reason to skip this round's exits
+            logging.error(f"[reconcile] stale-share hold failed ({type(e).__name__}: {e}) "
+                          f"— those keys reconcile as computed this round")
+        else:
+            full_target = dict(full_target, **{k: v for k, v in target.items()
+                                               if v.get('stale_held') is not None})
     entry_gates = {}
     orders = compute_diff(target, diff_actual, threshold, gates=entry_gates,
                           drift_band=None if own_only else drift_band)
+    # last word on a key released from the wait: only a pure reduce (phase 0) goes out, whatever
+    # changed the target after it was judged (stale share, any later step)
+    released = {k for k, v in target.items() if v.get('wait_reduce') and not v.get('gated')}
+    dropped = [o for o in orders if o['symbol'] in released and _order_phase(o, diff_actual) != 0]
+    if dropped:
+        logging.warning(f"[reconcile] waiting key: dropped a leg that is not a pure reduce: "
+                        f"{[(o['symbol'], o['signed_diff']) for o in dropped]}")
+        orders = [o for o in orders if o not in dropped]
 
     # Never configured = read-only (Wei 2026-09-23). With no config the target
     # is empty and every position on the account — the user's own manual ones
@@ -2787,16 +5826,41 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
         _unconfigured_logged = False
     if needs_baseline is not None:
         orders = []
+    if parked is None:
+        orders = []
+    parked = parked or {}
+
+    # Reduces before entries (stable: set order means nothing): a contract
+    # rollover's close leaves first, and the snapshot lists them as they go.
+    orders.sort(key=lambda o: _order_phase(o, diff_actual))
 
     # Written before placing, so it records the state that WAS acted on. A
     # reconcile that crashes mid-loop still leaves the observation behind.
     # full_target, not the filtered dict (audit #8): a gated strategy's target
     # must stay visible to the workspace view — carrying 'gated': True — not
     # vanish while it waits for its signal.
+    # unreadable record under HALT: which contracts roll is unknown, so the whole
+    # family holds (no close-only half); said on the page, no new send point
+    roll_roots = set(TXF_FAMILY) if _load_rollovers() is None else set()
+    halted_now = halted_at_start or guard.halted()
+    if roll_roots:
+        rolls = [{'strategy': None, 'from': None, 'to': None, 'since': None,
+                  'state': 'record_unreadable'}]
+    for row in rolls:
+        if row.get('state') == 'record_unreadable':
+            continue
+        # what the page shows: closing the old contract, or waiting because the
+        # old contract is held as is (a waiting / unreadable strategy on it)
+        olds = [k for k in set(full_target) | set(diff_actual_full)
+                if txf_root(split_key(k)[0]) == row['from'] and split_key(k)[1] != 'spot']
+        row['state'] = ('halted' if halted_now and row.get('to') else
+                        'waiting_gate' if any(k in gated_symbols for k in olds) else
+                        'waiting_pending' if any(k in pending_keys for k in olds) else 'closing')
     _write_reconcile_snapshot(full_target, actual, orders, ledger=ledger,
                               gates=entry_gates, read_only=read_only,
                               own_only=own_only, needs_baseline=needs_baseline,
-                              baseline_pending=sorted(pending_keys))
+                              baseline_pending=sorted(pending_keys), rollovers=rolls,
+                              market_closed=sorted(closed_keys))
 
     # Checked once via signature inspection (not a runtime try/except TypeError) so a
     # TypeError raised *after* place_order_fn already submitted the order — e.g. while
@@ -2837,6 +5901,7 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
         return place_order_fn(symbol, sub_diff, asset_spec)
 
     ledger_venue = book_venue() if ledger is not None else None
+    wait_fills = {}  # waiting keys' own reduce fills this round (_wait_settle)
     executed = []  # orders with ≥1 confirmed fill — the return value
     try:  # a lib.execute from before market markers: no marker, as before
         from lib.execute import (_remove_inflight_marker as unmark_inflight,
@@ -2856,6 +5921,7 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
         # live 2026-08-14 — "Converged, nothing filled" with zero attempts).
         a        = diff_actual.get(symbol, {})
         is_lot_based = native_units(asset_spec, order.get('exchange'), actual=a)
+        symbol_root = txf_root(split_key(symbol)[0]) if split_key(symbol)[1] != 'spot' else None
 
         # Detect position flip: split into reduce-only close + directional open
         # to avoid simultaneous long+short on hedge-mode exchanges. Must use
@@ -2865,12 +5931,17 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
         # exactly the touch self_ledger exists to prevent.
         a_signed = (a.get('size', 0)  if a.get('side') == 'long'  else
                     -a.get('size', 0) if a.get('side') == 'short' else 0)
+        if symbol in halt_targets and not halted_at_start and guard.halted():
+            # halted mid-round: this order was sized off the un-held target
+            diff = halt_targets[symbol] - a_signed
+            if abs(diff) < 1e-9:
+                guard.audit('rollover_halted', symbol=symbol)
+                continue
         t_signed = a_signed + diff
 
-        # Third element is is_entry — whether the leg ADDS exposure, which is the
-        # only thing state/HALT blocks. A flip's second leg always does; a plain
-        # adjustment only when it grows the position (|target| > |actual|), so a
-        # halt never traps a position that is being reduced.
+        # Third element is is_entry — whether the leg ADDS exposure. A flip's
+        # second leg always does; a plain adjustment only when it grows the
+        # position (|target| > |actual|).
         if a_signed != 0 and t_signed != 0 and t_signed * a_signed < 0:
             sub_orders = [(-a_signed, True, False), (t_signed, False, True)]
         else:
@@ -2885,6 +5956,7 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
 
         failed = False
         marked = False
+        keep_marker = False  # an unknown outcome that could not be parked: restart HALTs too
         legs = []  # per-leg exchange-confirmed fills for orders.jsonl / the web 交易歷史
         notices = []  # (key, default, kwargs), sent after the ledger write below
         logged = [False]
@@ -2916,6 +5988,19 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
             del legs[:]
 
         for sub_diff, reduce_only, is_entry in sub_orders:
+            if parked and symbol in parked:
+                # Wei 10-27: a parked order holds new exposure, not exits (stops keep working).
+                # A parked close may already have filled: its cost comes off what this leg
+                # wants to reduce and only the rest goes out — a whole close sends book − parked
+                if is_entry or not reduce_only:
+                    logging.info(f"[reconcile] {symbol} {sub_diff:+.2f} held — parked order "
+                                 f"outcome unknown")
+                    continue
+                sure = max(0.0, min(abs(a_signed), abs(sub_diff)) - parked[symbol])
+                if sure <= 1e-9:
+                    continue
+                if abs(sub_diff) > sure:
+                    sub_diff = sure if sub_diff > 0 else -sure
             whole = reduce_only and abs(sub_diff) >= abs(a_signed) - 1e-9
             leg_threshold = (0 if is_lot_based else
                              _close_threshold(threshold, symbol) if whole else
@@ -2923,24 +6008,54 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
             if abs(sub_diff) < leg_threshold:
                 continue
 
-            # Kill switch, enforced here rather than only in lib/order_*.py: every
-            # reconciler goes through this function, including the hand-written
-            # place_order_fn of an exchange that has no official lib/order_* module.
-            # Deliberately silent on Telegram — the user tripped the halt, and a
-            # denial every poll is the noise they were trying to stop.
-            if is_entry and (halted_at_start or guard.halted()):
+            # HALT and a rollover (Wei 10-14): neither contract trades until
+            # 啟動下單 lifts HALT, then close first, open next. The freeze below
+            # denies the legs anyway; this keeps the rollover's own audit line
+            # and the unreadable-record case (no way to tell which contracts
+            # roll, so no family leg at all).
+            if symbol_root in roll_roots and (halted_at_start or guard.halted()):
+                guard.audit('rollover_halted', symbol=symbol, signed_diff=sub_diff)
+                logging.info(f"[reconcile] {symbol} {sub_diff:+g} held — contract rollover "
+                             f"waits for 啟動下單 (HALT)")
+                failed = True
+                break
+
+            # Contract rollover: the NEW contract of a rollover in progress gets no
+            # entry while the old one still has something to close. Read off the
+            # book at the round's start, so a close that failed, filled in part,
+            # parked (統一 IOC) or waits on a confirmed short read all keep the
+            # entry out; a close that filled lets it go next round (force_next).
+            if is_entry and txf_root(split_key(symbol)[0]) in hold_roots \
+                    and split_key(symbol)[1] != 'spot':
+                waiting = hold_roots[txf_root(split_key(symbol)[0])]
+                guard.audit('entry_held_rollover', symbol=symbol, signed_diff=sub_diff,
+                            waiting_on=waiting)
+                logging.warning(f"[reconcile] {symbol} entry {sub_diff:+g} held — contract "
+                                f"rollover, {waiting} not closed yet")
+                failed = True
+                break
+
+            # Kill switch (a full freeze, Wei 10-17), enforced here rather than
+            # only in lib/order_*.py: every reconciler goes through this function,
+            # including the hand-written place_order_fn of an exchange that has no
+            # official lib/order_* module. Deliberately silent on Telegram — a
+            # denial every poll is the noise a pause exists to stop.
+            halted_leg = halted_at_start or guard.halted()
+            if halted_leg:
                 guard.audit('order_denied_halt', symbol=symbol, signed_diff=sub_diff,
-                            exchange=order.get('exchange'), source='reconcile')
+                            exchange=order.get('exchange'), source='reconcile',
+                            intent='entry' if is_entry else 'reduce')
                 logging.warning(
-                    f"[reconcile] {symbol} entry {sub_diff:+.2f} denied — state/HALT is set "
-                    f"({guard.halt_info()})"
+                    f"[reconcile] {symbol} {'entry' if is_entry else 'reduce'} {sub_diff:+.2f} "
+                    f"denied — state/HALT is set ({guard.halt_info()})"
                 )
                 failed = True
                 break
 
             cap_writeoff = None
-            if (reduce_only and ledger is not None
-                    and venue_traits.has(order.get('exchange') or ledger_venue, 'hand_wired')):
+            # a CTPro root's leg is a target for the file, not a send: CTPro sizes it off the account itself
+            if (reduce_only and ledger is not None and symbol not in ctpro_roots
+                    and venue_traits.has(venue_of(order.get('exchange') or ledger_venue), 'hand_wired')):
                 capped, cap_writeoff = hand_wired_reduce_cap(
                     symbol, sub_diff, a_signed, actual.get(symbol),
                     venue=order.get('exchange') or ledger_venue, book_row=a)
@@ -2969,23 +6084,81 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
                 failed = True
                 break
 
+            wait_s = None if reduce_only else backoff.hold(order.get('exchange'), symbol,
+                                                            1 if sub_diff > 0 else -1)
+            if wait_s:
+                logging.info(f"[reconcile] {symbol} entry {sub_diff:+.2f} held — rejected for the "
+                             f"same reason, next try in {wait_s / 60:.0f} min")
+                failed = True
+                break
+
             # A market fill is only in the book once its orders.jsonl line is: a
             # process killed in between would leave the fill out and buy it again
             # after the restart. The marker (the one TWAP / chase write) outlives
             # such a kill, and the next start's reap_dead_inflight HALTs on it.
             if mark_inflight and not marked:
-                mark_inflight(f"{symbol}#market", "market", sub_diff)
-                marked = True
+                ok = mark_inflight(f"{symbol}#market", "market", sub_diff)
+                if ok is False:
+                    guard.audit('sync_marker_unwritable', symbol=symbol, signed_diff=sub_diff,
+                                intent='entry' if is_entry else 'reduce')
+                if ok is False and is_entry:
+                    # no marker = a kill mid-order leaves no trace (reap_dead_inflight): the full
+                    # disk that refused it would refuse the park too — no new exposure this round
+                    logging.warning(f"[reconcile] {symbol} entry {sub_diff:+.2f} held — the "
+                                    f"inflight marker could not be written")
+                    failed = True
+                    break
+                marked = ok is not False
             try:
                 placed = _call_place(symbol, sub_diff, asset_spec, reduce_only,
                                      exchange=order.get('exchange'),
                                      contributors=order.get('contributors'))
             except Exception as e:
-                log_msg = f"order error {symbol}: {e}"
-                logging.error(log_msg)
-                _record_order_error(symbol, order.get('exchange'), e)
-                notices.append(('order_error', '⚠️ Order failed {symbol}: {error}',
-                                {'symbol': symbol, 'error': _reject_plain(e)}))
+                names = _strategy_names(order.get('contributors'))
+                if _outcome_unknown(e):
+                    # not throttled: every parked order is a different order
+                    got = park_or_halt(symbol, order.get('exchange'), e, sub_diff, reduce_only,
+                                       asset_spec, order.get('contributors'))
+                    logging.error(f"order outcome unknown {symbol}: {e} — {got}")
+                    if got == 'parked':
+                        notices.append(('order_unconfirmed', _UNCONFIRMED_TG[_machine_lang()],
+                                        {'symbol': symbol, 'strategy': _strategy_phrase(names),
+                                         'strategy_en': _strategy_phrase_en(names),
+                                         'exchange': order.get('exchange') or ''}))
+                    else:
+                        keep_marker = True
+                    failed = True
+                    break
+                notice, seen = backoff.fail(order.get('exchange'), symbol,
+                                            'reduce' if reduce_only else 'entry', e,
+                                            1 if sub_diff > 0 else -1, backoff=not reduce_only)
+                extra = {'strategies': names} if names else {}
+                hours = int((seen['last_at'] - seen['first_at']) // 3600)
+                if notice:
+                    extra.update(count=seen['count'],
+                                 since=datetime.utcfromtimestamp(seen['first_at']).isoformat(),
+                                 **({'reminder': True} if notice == 'reminder' else {}))
+                if not reduce_only:
+                    extra['next_retry_at'] = seen.get('next_retry_at')
+                extra['_reject_leg'] = 'reduce' if reduce_only else 'entry'
+                _record_order_error(symbol, order.get('exchange'), e, extra=extra,
+                                    repeat=notice is None)
+                if notice == 'first':
+                    logging.error(f"order error {symbol}: {e}")
+                    notices.append(('order_error', '⚠️ Order failed {symbol}: {error}',
+                                    {'symbol': symbol, 'error': _reject_plain(e)}))
+                elif notice == 'reminder':
+                    logging.error(f"order error {symbol}: still failing after {hours}h, "
+                                  f"{seen['count']} times: {e}")
+                    notices.append(('order_error_reminder',
+                                    '⚠️ Order still failing {symbol} ({hours}h, {count} times): {error}',
+                                    {'symbol': symbol, 'error': _reject_plain(e), 'hours': hours,
+                                     'count': seen['count']}))
+                elif seen.get('notified_at') is None:
+                    logging.warning(f"order error {symbol}: {e} — {seen['count']} in a row, told at "
+                                    f"{REJECT_NOTIFY_AFTER}")
+                else:
+                    logging.debug(f"order error {symbol}: same reason again, already notified")
                 failed = True
                 break
 
@@ -2996,6 +6169,8 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
                 logging.info(f"[reconcile] {symbol} skipped by place_order — "
                              f"below minimum or async execution in flight")
                 continue
+            _order_error_notified.pop((symbol, 'reduce' if reduce_only else 'entry'), None)   # it went through: a later failure is news again
+            backoff.went_through(order.get('exchange'), symbol, 'reduce' if reduce_only else 'entry')
 
             # self_ledger: the wiring closed the bot's whole book on this side
             # and says what is left can never be sold (see
@@ -3032,7 +6207,12 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
                                  ('netted_exit', 'netted_exit'),
                                  # 群益: the month contract that filled (TX2610) — the order row's
                                  # symbol is the book key (TXF); the pages show 「大台（TX2610）」
-                                 ('resolved_symbol', 'resolved_symbol')):
+                                 ('resolved_symbol', 'resolved_symbol'),
+                                 # 統一's 委託書號: names the send a late fill (late_fill_ordernos) belongs to
+                                 ('orderno', 'orderno'),
+                                 # TW futures: the lots and month contract actually sent — an unfilled
+                                 # send's trade-history row shows these, not the whole diff
+                                 ('sent_qty', 'sent_qty'), ('sent_symbol', 'sent_symbol')):
                     if placed.get(src) is not None:
                         leg[dst] = placed[src]
                 if not float(placed.get('executed_qty') or 0):
@@ -3066,6 +6246,10 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
                             # crypto: executed_qty is BASE-currency qty — convert to
                             # account-currency notional to match sub_diff's unit
                             filled_signed = sign * abs(float(executed_qty)) * float(leg['fill_price'])
+                        elif not float(executed_qty):
+                            # sent, nothing filled, no price: the request did not move, and a
+                            # replayed leg without signed_qty adds signed_diff to the cost
+                            filled_signed = 0.0
                         else:
                             filled_signed = None
                         if filled_signed is not None:
@@ -3092,19 +6276,29 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
                     except (TypeError, ValueError):
                         pass
             legs.append(leg)
+            if symbol in reduce_ok:   # what filled, for _wait_settle
+                wait_fills[symbol] = wait_fills.get(symbol, 0.0) + float(leg.get('signed_diff') or 0)
             if writeoff:
                 # the zero row's timestamp is a cutoff: this close must be in
                 # the log before it, and a flip's entry leg after it
                 _flush_legs()
                 apply_ledger_writeoff(symbol, writeoff)
+            if (isinstance(placed, dict) and placed.get('executed_qty') is not None
+                    and not float(placed['executed_qty'])):
+                # sent, nothing filled yet: the row stays (it is the trade history's row A,
+                # runtime/portfolio_reporter.pair_unconfirmed_orders) and so does the re-run
+                # that claims a late fill, but "Bought TXF 0 lots" is not news
+                continue
 
             # is_lot_based rows (capital/TW futures) are sized in LOTS, not
             # account-currency notional — the $-formatted default badly
             # understates a real index-futures trade (would send "Bought TXF
             # $1.00" for a 1-lot TXF entry). Same flag as compute_diff()'s
             # threshold exemption above.
+            # A paper TW stock row is booked in TWD (the strategy's amount currency), not USD.
             unit = ('{amount:g} shares' if asset_type(asset_spec) == 'shares' else
-                    '{amount:g} lots' if is_lot_based else '${amount:.2f}')
+                    '{amount:g} lots' if is_lot_based else
+                    '{amount:,.0f} TWD' if _tw_stock(split_key(symbol)[0]) else '${amount:.2f}')
             if reduce_only:
                 key     = 'order_close_long'  if sub_diff < 0 else 'order_close_short'
                 default = (f'📉 Closed long {{symbol}} {unit}' if sub_diff < 0 else
@@ -3124,12 +6318,20 @@ def reconcile(get_positions_fn, place_order_fn, threshold=10, send_telegram_fn=N
             notices.append((key, default, {'symbol': symbol, 'amount': filled}))
 
         _flush_legs()
-        if marked:
+        if marked and not keep_marker:
             unmark_inflight(f"{symbol}#market")
+        elif marked:
+            try:  # left for the next start's reap: not a leg in flight in this process any more
+                from lib.execute import disown_inflight_marker
+                disown_inflight_marker(f"{symbol}#market")
+            except ImportError:
+                pass
         if logged[0]:
             executed.append(order)
 
         for key, default, kw in notices:
             _notify(key, default, **kw)
 
+    backoff.finish()
+    _wait_settle(wait_fills)
     return executed

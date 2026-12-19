@@ -18,8 +18,10 @@ SYMBOL_UNAVAILABLE = "symbol_unavailable"
 KEY_PERMISSION = "key_permission"
 REDUCE_ONLY_REJECTED = "reduce_only_rejected"
 PAPER_MARGIN = "paper_margin"
+STOCK_AGREEMENT = "stock_agreement"  # the account has not signed the venue's stock-perp agreement
+MARKET_CLOSED = "market_closed"  # the user's close-all refused because the market is shut (manager/flatten)
 KINDS = (INSUFFICIENT_MARGIN, BELOW_MIN_SIZE, SYMBOL_UNAVAILABLE, KEY_PERMISSION,
-         REDUCE_ONLY_REJECTED, PAPER_MARGIN)
+         REDUCE_ONLY_REJECTED, PAPER_MARGIN, STOCK_AGREEMENT, MARKET_CLOSED)
 
 _TOKEN_RE = re.compile(r"\[order_reject:([a-z_]+)\] ?")
 
@@ -63,6 +65,8 @@ def credential_codes(venue):
     empty if that lib can't be imported — the message then just goes untagged."""
     try:
         import importlib
-        return frozenset(str(c) for c in getattr(importlib.import_module(f"lib.account_{venue}"), "_CREDENTIAL", ()))
+        from lib import venue_traits
+        venue_of = getattr(venue_traits, "venue_of", None) or (lambda v: v)   # an older venue_traits: one account
+        return frozenset(str(c) for c in getattr(importlib.import_module(f"lib.account_{venue_of(venue)}"), "_CREDENTIAL", ()))
     except Exception:
         return frozenset()

@@ -121,7 +121,7 @@ def hashes():
 
 
 def results_in_place():
-    for f, body in (("scan.json", "{}"), ("wf.json", "{}")):
+    for f, body in (("scan.json", "{}"), ("wf.json", "{}"), ("backtest_state.json", "{}")):
         (OUT / f).write_text(body)
 
 
@@ -161,7 +161,7 @@ stash = VDIR / "pre-restore"
 check(all(not (OUT / f).exists() for f in strategy.RESTORE_STASHED)
       and sorted(p.name for p in stash.iterdir()) == sorted(strategy.RESTORE_STASHED)
       and (stash / "pnl.png").read_bytes() == before_pnl,
-      "…stats.json / scan.json / wf.json / pnl.png moved into versions/pre-restore/")
+      "…stats.json / scan.json / wf.json / pnl.png / backtest_state.json moved into versions/pre-restore/")
 lv = strategy.list_versions(NAME)
 check([i.get("current") for i in lv] == [None, True, None] and "current" not in index()["items"][1],
       "list_versions marks the current entry (in the answer only, never stored)")
@@ -192,7 +192,9 @@ check((OUT / "stats.json").exists() and (OUT / "pnl.png").exists() and not (VDIR
 check(not TG and not PUSHED, f"…pushes nothing: no Telegram, no photo, no chat mirror (got {TG} {PUSHED})")
 check(not (VDIR / "drift.json").exists(), "…and clears the drift flag")
 run("b", env={"BLAVE_MODE": "backtest"}, tg=TG.append)
-check(len(TG) == 1 and ("photo", str(OUT / "pnl.png")) in PUSHED and ("chat", str(OUT / "pnl.png")) in PUSHED,
+# what is pushed is the headed temp copy of pnl.png (check_chart_headline.py), the same file to both
+check(len(TG) == 1 and [k for k, _ in PUSHED] == ["chat", "photo"] and PUSHED[0][1] == PUSHED[1][1]
+      and Path(PUSHED[0][1]).name == "pnl.png",
       "positive control: the same backtest without BLAVE_QUIET sends Telegram + photo + chat mirror")
 
 # ── same code: current first, then the highest match ─────────────────────────
@@ -424,6 +426,19 @@ try:
 except FileNotFoundError as e:
     check(getattr(e, "restore_code", None) == "NO_VERSION" and p22.read_bytes() == before,
           "blob without an index entry → NO_VERSION, file untouched (not a misleading inplace:false)")
+
+# ── a broken index: NO_VERSION that says how to get the list back, file untouched ──
+ix = WS / "strategies" / P22 / "versions" / "index.json"
+ix_before = ix.read_bytes()
+ix.write_text("{broken")
+try:
+    strategy.restore(P22, 1)
+    check(False, "broken index → NO_VERSION")
+except FileNotFoundError as e:
+    check(getattr(e, "restore_code", None) == "NO_VERSION" and "backtest" in str(e)
+          and "rebuild" in str(e) and p22.read_bytes() == before,
+          "broken index → NO_VERSION telling the agent to run a backtest to rebuild it, file untouched")
+ix.write_bytes(ix_before)
 
 # ── P2-6: two unbacktested edits restored over in turn are both kept ──────────
 vd = WS / "strategies" / P22 / "versions"

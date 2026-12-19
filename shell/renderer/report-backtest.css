@@ -21,6 +21,7 @@
   align-items: center;
   gap: var(--space-4) var(--space-24);
   overflow-x: clip;
+  position: relative;   /* 交易成本泡泡的定位基準(見下) */
   font-size: 12px;
   line-height: 1.5;
   color: var(--ink-3);
@@ -28,6 +29,11 @@
 }
 .bt-meta .bt-sym { color: var(--ink); font-weight: 600; letter-spacing: 0.02em; }
 .bt-meta > .mgrp { position: relative; display: inline-flex; gap: var(--space-4); white-space: nowrap; }
+/* 「交易成本」的說明泡泡:.mgrp 不折行,泡泡要自己折(寬度上限照 .tip 的 260,容器更窄就照容器寬)。
+   帶泡泡的那一組不定位,泡泡改以 .bt-meta 為基準、預設貼左緣:永遠落在 overflow-x: clip 的範圍內,不靠排版時機;
+   出現時由 report-backtest.js 挪到標籤上方、左右夾在容器裡 */
+.bt-meta .tip { width: max-content; max-width: min(260px, 100%); white-space: normal; left: 0; }
+.bt-meta > .mgrp:has(> .tip) { position: static; }
 /* 分隔點是裝飾,可以比要被讀的字淡一階;第二個 content 讓讀屏不念 */
 .bt-meta > .mgrp + .mgrp::before {
   content: "·";
@@ -36,8 +42,32 @@
   right: 100%;
   width: var(--space-24);
   text-align: center;
-  color: var(--color-greyDark);
+  color: var(--ink-disabled);
 }
+/* 不定位的那一組:點改成組裡第一個 flex 項目,左負邊距推進組間空隙(右負邊距抵掉組內 4 的間距);折到行首時一樣在容器左緣外被裁 */
+.bt-meta > .mgrp + .mgrp:has(> .tip)::before { position: static; flex: none; margin: 0 calc(-1 * var(--space-4)) 0 calc(-1 * var(--space-24)); }
+
+/* ---- 1b. 更新績效(renderer/perf.js 掛進 .bt-meta 列尾;spec stats-manual-refresh §10)----
+   .upd-box 不是 .mgrp:靠右、前面不畫點;更新中是圓環(Loader inline 階 16/2,currentColor = ink-3)+ 三個字。
+   失敗那一行緊跟在 meta 下面(8),三組條列照舊離它 16 */
+.bt-meta > .upd-box { display: inline-grid; justify-items: end; align-items: center; margin-left: auto; }
+.upd-box > * { grid-area: 1 / 1; }
+.upd-box > .upd-hold { display: inline-flex; gap: var(--space-8); white-space: nowrap; visibility: hidden; }
+.upd-box > .upd-hold.is-run { padding-left: calc(16px + var(--space-6)); }   /* 圓環 16 + 間距,同 .busy */
+.upd-box > .upd { display: inline-flex; align-items: center; gap: var(--space-8); white-space: nowrap; }
+.upd-box > .upd .ts[title] { cursor: help; }
+.upd-box > .upd .busy { display: inline-flex; align-items: center; gap: var(--space-6); }
+.upd-box > .upd .btn-quiet[aria-disabled="true"] { color: var(--ink-disabled); text-decoration: none; cursor: not-allowed; }
+.upd-box > .upd .btn-quiet::before { inset: -15px -6px; }   /* 熱區補到 44 高(視覺 14 + 15×2;設計稽核量到 42.25,只動這一顆,全域 .btn-quiet 仍是 24 最小) */
+.bt > .bt-meta + .upd-fail { margin-top: var(--space-8); }
+.bt > .upd-fail + * { margin-top: var(--space-16); }
+.upd-fail { display: flex; align-items: flex-start; gap: var(--space-6); margin: 0; font-size: 12px; line-height: 1.5; color: var(--ink-2); }
+.upd-fail .fault-mark { margin-top: 8px; }   /* 12px × 1.5 首行的中線(同 versions.css .vr-t) */
+.upd-fail.is-calm .fault-mark { background: var(--ink-3); }   /* 沒資料權限是帳號狀態,不是這次跑壞了 */
+/* 跟策略庫差在哪那一句(perf.js btVsLibPaint;spec retention-p1 §3):同失敗行那一格與字級,不掛記號;整句是 tooltip 鈕(虛線底),字留 --ink-2、數字等寬 */
+.bt-vs-lib { position: relative; }
+.bt-vs-lib .tr-tipb { font: inherit; color: var(--ink-2); text-align: left; font-variant-numeric: tabular-nums; }
+.bt-vs-lib .tip { left: 0; bottom: auto; top: calc(100% + 6px); max-width: min(320px, 100%); }
 
 /* ---- 2. 三組條列(tearsheet 慣例,雲端 .bt-cols / .bt-mrow 同構) ----
    平面、無卡片:組與組之間是 24px 溝 + 一條直 hairline,列與列之間是 8+8 的節奏
@@ -101,25 +131,28 @@
   color: var(--ink);
   white-space: nowrap;
 }
-.bt-mv.hero { font-size: 18px; font-weight: 600; }
-.bt-mv.pos { color: var(--color-green); }
-.bt-mv.neg { color: var(--color-red); }
-.bt-mv.na { color: var(--color-greyDark); }
+.bt-mv.hero { font-size: 20px; font-weight: 600; }
+.bt-mv.pos { color: var(--color-greenText); }
+.bt-mv.neg { color: var(--color-redText); }
+.bt-mv.na { color: var(--ink-disabled); }
 /* Type C 的基準是一句話不是數字:不進 mono、可以換行 */
 .bt-mv.prose { font-size: 12px; white-space: normal; text-align: right; }
 
 /* ---- 3 / 4 共用:小標 + 資料 frame ---- */
 .bt-label {
   display: flex;
+  flex-wrap: wrap;                    /* 有隨機帶時四項,窄欄放不下一行 */
   align-items: center;
-  gap: var(--space-12);
+  gap: var(--space-4) var(--space-12);
   margin-bottom: var(--space-8);
   font-size: 12px;
   line-height: 1.5;
   color: var(--ink-3);
 }
 /* 圖例:兩條線的顏色要有文字對應,不能只靠「上面那條 / 下面那條」 */
-.bt-legend { display: inline-flex; align-items: center; gap: var(--space-6); }
+.bt-legend { position: relative; display: inline-flex; align-items: center; gap: var(--space-6); }
+/* 圖例泡泡同 .bt-mk:不宣告就被圖例字寬縮成一條直的(Wei 10-17 截圖) */
+.bt-legend .tip { width: max-content; }
 .bt-legend::before {
   content: "";
   width: var(--space-12);
@@ -128,6 +161,22 @@
   background: var(--color-primary);
 }
 .bt-legend.dd::before { background: var(--color-red); }
+/* 隨機投組:帶 = 方塊(與圖上同色同 0.55)、中位數 = 虛線段(與圖上同色);
+   畫法跟策略組合頁同一個概念,全站一種長相。買進持有基準線跟中位數同一套虛線 */
+.bt-legend.band::before {
+  width: 10px;
+  height: 10px;
+  border-radius: var(--radius-micro);
+  background: color-mix(in srgb, var(--chart-band) 55%, transparent);
+}
+.bt-legend.med::before,
+.bt-legend.bh::before {
+  width: 14px;
+  height: 0;
+  border-radius: 0;
+  border-top: 2px dashed var(--color-greyMedium);
+  background: none;
+}
 
 .bt-frame {
   padding: var(--space-16);           /* canon › Density:frame 自身內距 16 */
@@ -137,7 +186,7 @@
   overflow: hidden;
 }
 /* 幾何(權益:回撤的分割、軸邊距)在 JS;這裡只給它畫進去的那個盒子 */
-.bt-canvas { display: block; width: 100%; height: 320px; }
+.bt-canvas { display: block; width: 100%; height: clamp(320px, 22cqi, 440px); }   /* 寬欄時長高、有上限(寬螢幕 A 版);cqi 量的是 .bt */
 /* 直方圖只有一個區,不必跟上下兩區的權益圖一樣高(雲端 histogram block 的 680:225 比例) */
 .bt-canvas-mcpt { height: 224px; }
 /* 標題是一句話不是圖例:取消 .bt-label 的 flex,讓裡面的 .mono 數字照行內排 */
@@ -150,49 +199,54 @@
 .bt-heat-frame { overflow-x: auto; }
 .bt-heat {
   width: 100%;
-  /* 雲端是 680(它的中欄寬);桌面版的中欄常見只有 500 上下,680 會讓橫捲變成常態,
-     而被捲出畫面的剛好是最右邊的年度合計(實測)。降到 460:12 個月 + 年度欄在
-     500px 裡每格約 30px,「+31%」在 11px 字下放得下;更窄才橫捲。格距同步縮一階。 */
-  min-width: 460px;
+  /* 最小寬由 JS 照量到的格字寬算(report-backtest.js heatGeom),寫在 inline style:預設 1280 寬的中欄放得下整年、
+     更窄才 frame 橫捲,不截字(0.1.57 驗收 S5、0.1.58 驗收)。格距 2px,heatGeom 的 HEAT_GAP 同值 */
   table-layout: fixed;
   border-collapse: separate;
   border-spacing: var(--space-2);
+  font-size: 12px;   /* canon type:表格數值最小 12px;JS 算欄寬的 ch 也以這個字級為準 */
   font-variant-numeric: tabular-nums;
 }
 .bt-heat th {
-  font-size: 11px;
+  padding: 0;   /* 瀏覽器預設 th 有 1px 內距:不歸零,表會比 heatGeom 算的寬(1280 多 1px 就要捲,設計稽核 0158 M5) */
   font-weight: 500;
   color: var(--ink-3);
   text-align: center;
 }
-.bt-heat th:first-child { width: 40px; }
+.bt-heat th:first-child { width: 40px; }   /* 量不到時的預設;JS 照年份字寬改 inline width */
 /* 橫捲時年份欄釘住;box-shadow 補滿 frame 內距那條縫,不然捲過去的格子會從縫裡透出來。
    左邊的值由 frame 內距推導,改內距時這裡跟著對 */
 .bt-heat tbody th,
 .bt-heat thead th:first-child {
   position: sticky;
   left: 0;
-  padding-right: var(--space-8);
+  padding-right: var(--space-4);   /* 4 + 2px 格距:預設 1280 寬整年放得下(0.1.58 驗收);JS heatGeom 的 HEAT_HEAD_PAD 同值 */
   text-align: left;
   background: var(--bg-body);
   box-shadow:
-    var(--space-4) 0 0 var(--bg-body),
+    var(--space-2) 0 0 var(--bg-body),   /* 只蓋 2px 格距,不蓋到第一個月格的圓角(設計稽核 0158 S6) */
     calc((var(--space-16) + var(--space-4)) * -1) 0 0 var(--bg-body);
 }
 .bt-heat td {
   height: 30px;
-  padding: 0;
+  padding: 0 var(--space-2);   /* 數字不貼色塊邊;heatGeom 的 HEAT_CELL_PAD 同值、算進欄寬 */
   border-radius: var(--radius-micro);
-  font-size: 11px;
   text-align: center;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow: visible;   /* 欄寬照量到的字寬給(heatGeom);次像素誤差讓字伸進格距,絕不用「…」截掉數字 */
   color: var(--ink);
 }
 /* 年度合計是推導值不是原始月份:加粗 + 一條浮在 4px 格距中間的分隔線
    (用 border 的話熱色會直接貼到線上,沒有空氣) */
-.bt-heat .yr { width: 48px; position: relative; }
+/* 年度欄釘在右邊(設計稽核 0158 S4):欄寬照字撐之後,最小視窗 1024 下表比 frame 寬,年度合計不能跟著被捲走——捲的只有中間的月份。
+   box-shadow 左邊補 2px 格距、右邊補 frame 內距那條縫(同年份欄,值由 frame 內距推導);熱色格的底由 JS 疊在 --bg-body 上,捲過去的格子不透出來 */
+.bt-heat .yr {
+  width: 48px; position: sticky; right: 0; z-index: 1;
+  box-shadow:
+    calc(var(--space-2) * -1) 0 0 var(--bg-body),
+    calc(var(--space-16) + var(--space-4)) 0 0 var(--bg-body);
+}
+.bt-heat th.yr, .bt-heat td.yr:empty { background: var(--bg-body); }
 .bt-heat td.yr { font-weight: 700; }
 .bt-heat .yr::before {
   content: "";
@@ -212,3 +266,14 @@
   font-size: 13px;
   color: var(--ink-3);
 }
+
+/* 卡內橫捲的右緣淡出(report-backtest.js scrollFade;canon tables.md):從透明淡到 frame 的底色,不擋滑鼠;
+   上下各讓 1px 框線、右上右下跟著 frame 圓角 */
+.x-fade-host { position: relative; }
+.x-fade {
+  position: absolute; top: 1px; bottom: 1px; width: 24px; pointer-events: none;
+  background: linear-gradient(90deg, transparent, var(--bg-body));
+  border-radius: 0 calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px) 0;
+}
+.x-fade.mid { border-radius: 0; }
+.x-fade[hidden] { display: none; }

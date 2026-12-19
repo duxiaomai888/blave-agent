@@ -189,12 +189,12 @@ function brStat(b, withSegs) {
    滑過才出(這裡);離開、按下去、Esc、視窗退到背景都收(同 report-robust.js 那顆單例的事件組)。鍵盤聚焦走 CSS 的
    :focus-visible + .tip(同 .mp-tip),視窗退到背景 :focus 就不成立、自然收。停用的鈕收不到滑鼠事件,不出 */
 let brTipOn = null;
-function brTipHide() { if (brTipOn) { brTipOn.classList.remove("is-on"); brTipOn = null; } }
+function brTipHide() { if (!brTipOn) return false; brTipOn.classList.remove("is-on"); brTipOn = null; return true; }
 function brTipAttach(btn, tip) {
   btn.addEventListener("mouseenter", () => { brTipHide(); tip.classList.add("is-on"); brTipOn = tip; });
   ["mouseleave", "pointerdown"].forEach((ev) => btn.addEventListener(ev, brTipHide));
 }
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") brTipHide(); });
+window.addEventListener("keydown", (e) => { if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229 && brTipHide()) { e.preventDefault(); e.stopPropagation(); } }, true);   // 同 report-robust.js:先收泡泡、不往下傳
 if (window.blave.onWindowActive) window.blave.onWindowActive((on) => { if (!on) brTipHide(); });
 
 /* 真的讀到內容的頁(進圖示疊、算「已讀」):讀過、不是搜尋結果頁、不是只停在中繼頁 */
@@ -292,7 +292,7 @@ function brVerifyRow(id, on) {
   x.verify = false;
   BR.blocks.forEach((b) => { const i = b.ids.indexOf(id); if (i < 0 || b.sum) return; b.ids.splice(i, 1); b.wall.querySelectorAll(".pt").forEach((el) => { if (el.dataset.id === id) el.remove(); }); brPaintHead(b); });
 }
-function brAppend(el) { $("chat-scroll").appendChild(el); if (typeof busyPin === "function") busyPin(); scrollChat(); }
+function brAppend(el) { chatEl().appendChild(el); if (typeof busyPin === "function") busyPin(); scrollChat(); }
 function brAddRow(b, id) {
   if (b.ids.includes(id)) return;
   b.ids.push(id);
@@ -397,14 +397,8 @@ function brStatLine(host) {
   const exp = BR.exp;
   const x = exp && exp.mode === "one" ? BR.tabs.get(exp.id) : null;
   if (x && typeof tvStat === "function" && tvStat(host, x)) return;   // 「送進 TradingView」那一頁:狀態句由 pine-install.js 畫
-  if (brUserOp(x)) {
-    host.append(brIcon("hand"), brEl("span", "t", t("br.userOp")));
-    const hb = brEl("button", "btn-fill"); hb.type = "button"; hb.append(brEl("span", "", t("br.handback.done")));
-    hb.setAttribute("aria-label", t("br.handback.aria", { domain: brReg(brHost(x.url)) || x.url }));
-    // 鈕按下去就跟著狀態句一起消失,讀屏用戶聽不到結果:補念一句
-    hb.addEventListener("click", () => { if (x.need) trackFeature("browser_handoff"); trackFeature("browser_hb_head"); window.blave.browserHandback(x.id); srSay(t("br.handedBack")); });
-    host.append(hb); return;
-  }
+  // 接手中只講狀態:交還鈕在請求卡上(brAsk)與聊天那一列(brSyncHold),標題列不再放(0.1.20 A 案,同一欄不擺兩顆)
+  if (brUserOp(x)) { host.append(brIcon("hand"), brEl("span", "t", t("br.userOp"))); return; }
   // 單頁:講「這一頁」的狀態,跟分頁格訊息槽同一組字(讀取中 2/5、已讀完、打不開、要登入);已讀 d/n 只在聊天卡頭講一次。
   // 太長只截文字那一段(.t);icon、進度格、文字鈕不縮
   // 回合結束後點進一格未讀的頁:多半就是想知道「它怎麼了」——講完整的一句,前面不放狀態節點(不然「未讀」講兩次)
@@ -414,6 +408,7 @@ function brStatLine(host) {
   if (b) host.append(brStat(b, true));
 }
 async function brExpand(id, reopened) {
+  if (typeof frLayout === "function") frLayout(true);   // 首開置中:先排好中央欄再開網頁層,不然網頁的位置算成 0(renderer/firstrun.js)
   brLastBounds = ""; BR.sig = null; BR.wallBlock = null;
   const bw = brOverlay();
   const res = await window.blave.browserExpand(id, null);
@@ -442,6 +437,7 @@ async function brExpand(id, reopened) {
   if (typeof tvRepaintSlots === "function") tvRepaintSlots();
 }
 function brWall(b) {
+  if (typeof frLayout === "function") frLayout(true);   // 同 brExpand
   brLastBounds = ""; BR.sig = null; BR.wallBlock = null;
   trackFeature("browser_wall");
   brOverlay().hidden = false;
@@ -450,6 +446,7 @@ function brWall(b) {
   brPaintOverlay(); BR.blocks.forEach(brPaintHead); brObserve();
 }
 async function brSnap(s, block) {
+  if (typeof frLayout === "function") frLayout(true);   // 同 brExpand
   brLastBounds = ""; BR.sig = null; BR.wallBlock = null;
   const snap = s.snapshot_id ? await window.blave.browserSnapshot(sessionId, s.snapshot_id) : null;
   window.blave.browserCollapse();
@@ -469,6 +466,7 @@ function brCollapse(byUser) {
   document.querySelectorAll(".pt").forEach((el) => { const x = BR.tabs.get(el.dataset.id); if (x) brPaintTile(el, x); });
   brObserve();
   if (typeof tvRepaintSlots === "function") tvRepaintSlots();
+  if (typeof frLayout === "function") frLayout();   // 首開置中:收起網頁也算關掉中央(renderer/firstrun.js)
 }
 /* Esc = 收回展開層(brCollapse,不關分頁、不打斷 agent)。排在 app.js escTop 那些框後面(它們關了一層就 preventDefault);網址列編輯中的 Esc 是取消編輯。
    焦點在網頁裡(原生 view)時按鍵不會到這裡——那是頁面自己的 Esc */
@@ -545,8 +543,18 @@ function brAsk(x) {
   // 外送檢查(確認網址):不是接手操作,是這個網址放行一次;網址本身在上面的網址列看得到
   if (k === "confirm") me.addEventListener("click", () => window.blave.browserUserDone(x.id, "open"));
   else me.addEventListener("click", () => { trackFeature("browser_takeover"); window.blave.browserTakeover(x.id); });
-  // 接手中:「我來…」已經做了,只留出口;卡不拆,頁面框才不會在用戶按下去的那一刻上跳。確認網址的「仍要開啟」不是接手,照留
-  act.append(skip); if (!x.user || k === "confirm") act.append(me); box.append(txt, act);
+  // 接手中:「我來…」換成「好了，交還 agent」(同一列、同尺寸,卡高不變,頁面框才不會在用戶按下去的那一刻上跳);描邊出口照舊在左。
+  // 確認網址的「仍要開啟」不是接手,照留。驗證頁按早了主行程會照等(verify.js),這顆鈕不會把這次搜尋變成「不搜尋」
+  act.append(skip);
+  if (!x.user || k === "confirm") act.append(me);
+  else if (brUserOp(x)) {
+    const hb = brEl("button", "btn-fill", t("br.handback.done")); hb.type = "button";
+    hb.setAttribute("aria-label", t("br.handback.aria", { domain: brReg(brHost(x.url)) || x.url }));
+    // 鈕按下去跟著卡一起消失,讀屏用戶聽不到結果:補念一句。browser_handoff 照舊(接手後交還;卡一定帶 need),接得上舊版的報表
+    hb.addEventListener("click", () => { trackFeature("browser_handoff"); trackFeature("browser_hb_card"); window.blave.browserHandback(x.id); srSay(t("br.handedBack")); });
+    act.append(hb);
+  }
+  box.append(txt, act);
   return box;
 }
 /* 純文字快照:把 markdown 標記剝掉只留字(圖片佔位整行拿掉、連結只留文字、表格分隔列拿掉) */
@@ -700,6 +708,7 @@ function brPaintTabStrip(bw) {
 // ── 事件 ─────────────────────────────────────────────────────
 function brOnEvent(ev) {
   if (!ev || typeof ev !== "object") return;
+  // 每條對話的瀏覽卡畫在自己的分頁裡(chattabs.js 換進那個分頁之後才叫到這裡);沒開著的對話不畫,展開層與分頁狀態照舊是全 app 一份
   if (ev.session_id && typeof sessionId !== "undefined" && ev.session_id !== sessionId) return;
   const id = typeof ev.id === "string" ? ev.id : null;
   const x = id ? brTab(id) : null;
@@ -762,7 +771,7 @@ function brOnEvent(ev) {
   }
   if (id) brPaint(id);
 }
-window.blave.onBrowserEvent(brOnEvent);
+window.blave.onBrowserEvent((ev) => { const T = ev && ev.session_id && typeof CS !== "undefined" ? CS.tabs.get(ev.session_id) : null; if (T) withTab(T, () => brOnEvent(ev)); else brOnEvent(ev); });
 
 // ── 舊對話:照時間把每一輪的摘要列插回逐字稿(app.js csOpen 用) ──
 async function brHistoryItems(sid) {
@@ -791,26 +800,29 @@ function brRestore(item) {
   const srcs = Array.isArray(r.sources) ? r.sources : [];
   srcs.forEach((s) => s && brNoteFav(s.url, s.fav, s.plate));
   brTakeSources(b, r.tabs, srcs);
-  $("chat-scroll").appendChild(b.el);
+  chatEl().appendChild(b.el);
   brFinish(b);
 }
 /* 換對話 / 新對話:區塊跟著聊天欄一起清掉;展開在中欄的收回 */
 function brReset() { if (typeof tvReset === "function") tvReset(); brCollapse(false); BR.blocks = []; BR.cur = null; BR.tabs.clear(); if (BR.io) BR.io.disconnect(); }
 function brRepaint() { BR.sig = null; BR.blocks.forEach((b) => { brPaintHead(b); b.ids.forEach((id) => { const x = BR.tabs.get(id); if (x) b.wall.querySelectorAll(".pt").forEach((el) => { if (el.dataset.id === id) brPaintTile(el, x); }); }); }); brPaintOverlay(); }
 
-// ── 設定 › 隱私:內建瀏覽器開關 + 清除瀏覽資料(app.js privPaint 呼叫) ──
-async function brPrivPaint(box) {
+// ── 設定 › Agent:內建瀏覽器開關 + 清除瀏覽資料(rules.js 的 rulesPaint 每次重畫給一格新的 .br-set) ──
+async function brSetPaint(box) {
   let p = null; try { p = await window.blave.browserPrefs(); } catch (_) { return; }
   if (!box.isConnected || box.querySelector("#br-sw")) return;
-  const row = brEl("div", "sw-row"); row.append(brEl("span", "sw-l", t("br.set.switch")));
+  // 說明句走泡泡(同 設定 › 一般 的提示音):開關兩態都看得到,內容只講開著時的邊界
+  const row = brEl("div", "sw-row"), lbl = brEl("label", "sw-l"); lbl.htmlFor = "br-sw";
+  const name = brEl("span", "set-tipl", t("br.set.switch")); name.id = "br-set-l";
+  const tip = brEl("span", "tip", t("br.set.lead")); tip.id = "br-set-tip"; tip.setAttribute("role", "tooltip");
+  lbl.append(name, tip); row.append(lbl);
   const sw = brEl("button", "sw" + (p && p.enabled ? "" : " off")); sw.type = "button"; sw.id = "br-sw";
-  sw.setAttribute("role", "switch"); sw.setAttribute("aria-checked", p && p.enabled ? "true" : "false"); sw.setAttribute("aria-label", t("br.set.switch"));
-  const lead = brEl("p", "priv-lead", t(p && p.enabled ? "br.set.lead" : "br.set.leadOff"));   // 隨開關換字(同頁「傳送使用資料」那顆的做法)
-  sw.addEventListener("click", async () => { const on = sw.getAttribute("aria-checked") !== "true"; const r = await window.blave.browserPrefsSet({ enabled: on }); const v = !!(r && r.enabled); sw.classList.toggle("off", !v); sw.setAttribute("aria-checked", v ? "true" : "false"); lead.textContent = t(v ? "br.set.lead" : "br.set.leadOff"); if (typeof tvPrefs === "function") tvPrefs(); if (typeof libIdeaSync === "function") libIdeaSync(); });
+  sw.setAttribute("role", "switch"); sw.setAttribute("aria-checked", p && p.enabled ? "true" : "false");
+  sw.setAttribute("aria-labelledby", "br-set-l"); sw.setAttribute("aria-describedby", "br-set-tip");
+  sw.addEventListener("click", async () => { const on = sw.getAttribute("aria-checked") !== "true"; const r = await window.blave.browserPrefsSet({ enabled: on }); const v = !!(r && r.enabled); sw.classList.toggle("off", !v); sw.setAttribute("aria-checked", v ? "true" : "false"); if (typeof tvPrefs === "function") tvPrefs(); if (typeof libIdeaSync === "function") libIdeaSync(); });
   row.append(sw);
   const clr = brEl("button", "btn-quiet", t("br.set.clear")); clr.type = "button";
   clr.addEventListener("click", async () => { const ok = await window.blave.browserClear(); if (ok) BR_FAVS.clear(); clr.textContent = t(ok ? "br.set.cleared" : "br.set.busy"); srSay(clr.textContent); setTimeout(() => { if (clr.isConnected) clr.textContent = t("br.set.clear"); }, 2500); });
-  const legal = box.querySelector(".set-legal");
-  const wrap = brEl("div", "br-set"); wrap.append(row, lead, clr);
-  if (legal) box.insertBefore(wrap, legal); else box.append(wrap);
+  const sub = brEl("p", "priv-lead br-set-sub", t("br.set.sub"));
+  box.append(row, sub, clr);
 }

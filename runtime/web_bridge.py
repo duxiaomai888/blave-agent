@@ -52,7 +52,11 @@ API_BASE = os.environ.get("BLAVE_CHAT_API_BASE", "https://api.blave.org/openclaw
 # lease=1: delivered messages stay recoverable server-side until we ACK at spawn —
 # without it, a message claimed right before a release swap killed this process was
 # gone forever (user watched「思考中」until the watchdog gave up; 07-28 實踩).
-POLL_URL = f"{API_BASE}/poll?lease=1"
+# att=2: this bridge files an `attachments` list; the api only sends 2+ files to a machine
+# that declared it, and tells the user to send one at a time otherwise.
+# wd=1: this bridge answers the `withdraw` control message; the api refuses /withdraw for
+# a machine that did not declare it (an old bridge would discard it silently).
+POLL_URL = f"{API_BASE}/poll?lease=1&att=2&wd=1"
 ACK_URL = f"{API_BASE}/ack"
 REPORT_URL = f"{API_BASE}/report"
 PROXY_TOKEN = os.environ.get("BLAVE_PROXY_TOKEN", "")
@@ -201,7 +205,11 @@ def _sync_strategies_locked(include_newborn=False):
     # live: goes through the SSE stream the browser already has open (2MB /report cap
     # — live_chunk drops images and, when needed, the heavy backtest arrays; the browser
     # refetches the full cache a few seconds after this chunk).
-    chunk = json.dumps(strategy_reporter.live_chunk(strategies)).encode()
+    chunk = strategy_reporter.live_chunk(strategies)
+    if chunk is None:
+        print("[web_bridge] strategies chunk over the /report cap, not sent", file=sys.stderr)
+        return
+    chunk = json.dumps(chunk).encode()
     req = urllib.request.Request(
         REPORT_URL, data=chunk,
         headers={"Content-Type": "application/json", "x-api-key": f"proxy-{PROXY_TOKEN}"},
@@ -226,7 +234,7 @@ def sync_portfolio(since=None):
             return
         _last_portfolio_started = time.time()
         try:
-            portfolio_reporter.report(portfolio_reporter.build_report(), token=PROXY_TOKEN)
+            portfolio_reporter.report(portfolio_reporter.build_report(reporter="web_bridge"), token=PROXY_TOKEN)
         except Exception as e:
             print(f"[web_bridge] portfolio report failed: {e}", file=sys.stderr)
 
@@ -258,22 +266,34 @@ def report_turn_aborted(session_id, message=None):
     _post_chunk({"type": "done", "session_id": session_id}, log=True)
 
 
+# 撞名時 `<秒>_` 前綴最多往後試幾秒;同一秒進來好幾個同名檔(多檔、連續重傳)時才會用到
+SAVE_PREFIX_TRIES = 5
+
+
 def save_attachment(attachment):
     """把 /send 帶來的 inline base64 附件落地,回傳最終檔名(相對 tmp/inbound/);
-    失敗回 None。VM 端不盲信 api——檔名再消毒一次、decode 失敗當接收失敗。"""
+    失敗回 None。VM 端不盲信 api——檔名再消毒一次、decode 失敗當接收失敗。
+    `[` `]` 換成 `_`:檔名會包進給 agent 的 [用戶傳了檔案：…] 那行,`]` 會提早收尾。"""
     try:
         name = "".join(
             c for c in os.path.basename(str(attachment.get("name") or "")) if ord(c) >= 32
-        )
-        if not name:
+        ).replace("[", "_").replace("]", "_")
+        if not name or name in (".", ".."):
             raise ValueError("empty attachment name")
         data = base64.b64decode(attachment.get("data") or "", validate=True)
         os.makedirs(INBOUND_DIR, exist_ok=True)
         path = os.path.join(INBOUND_DIR, name)
-        if os.path.exists(path):
-            name = f"{int(time.time())}_{name}"
-            path = os.path.join(INBOUND_DIR, name)
-        with atomic_file.replacing(path, "wb") as f:  # a dangling symlink there passes the exists() above
+        if os.path.lexists(path):
+            now = int(time.time())
+            for i in range(SAVE_PREFIX_TRIES):
+                prefixed = f"{now + i}_{name}"
+                path = os.path.join(INBOUND_DIR, prefixed)
+                if not os.path.lexists(path):
+                    name = prefixed
+                    break
+            else:
+                raise FileExistsError(f"{name}: every prefixed name taken")
+        with atomic_file.replacing(path, "wb") as f:
             f.write(data)
         return name
     except Exception as e:
@@ -281,13 +301,27 @@ def save_attachment(attachment):
         return None
 
 
+# Who sent the turn (spec mobile-agent-chat-mvp §2.8): the api writes context.origin itself
+# ("web" from the work page, "app" from the phone). Anything else — an old api that sends
+# nothing, a value we do not know — counts as web.
+TURN_ORIGINS = ("web", "app")
+
+
+MAIN_MARKETS = ("crypto", "twstock", "txf", "usstock")
+
+
+def turn_origin(value):
+    return value if value in TURN_ORIGINS else "web"
+
+
 def run_agent_turn(session_id, message, viewing_strategy=None, viewing_tab=None,
-                   attachment_name=None, viewing_view=None,
-                   ui_lang=None, stop_file=None):
+                   attachment_names=None, viewing_view=None,
+                   ui_lang=None, stop_file=None, suggest_mode=None, origin="web", clarify_form=False,
+                   main_market=None, answer_buttons=False):
     """Spawn one agent_turn.py and wait for it. The turn's slot is kept fresh by the
     keep_fresh thread (every slot in _running), not by this loop."""
-    # 圖片附件輪由 resolve() 覆寫成 Claude(DeepSeek 相容端點不支援 image block)
-    model = model_prefs.resolve(session_id, attachment_name)
+    # 有任一張圖的輪由 resolve() 覆寫成 Claude(DeepSeek 相容端點不支援 image block)
+    model = model_prefs.resolve(session_id, attachment_names)
     cmd = [
         PYTHON_BIN, AGENT_TURN_SCRIPT,
         f"--model={model}",
@@ -305,11 +339,28 @@ def run_agent_turn(session_id, message, viewing_strategy=None, viewing_tab=None,
     # 頁面 <lang>;白名單外當沒送(同 viewing_view:新 runtime 可能跑在還沒部署 clamp 的 api 上)
     if ui_lang in strategy_reporter.REPLY_LANGS:
         cmd.append(f"--ui-lang={ui_lang}")
+    # 工作頁這一輪畫不畫建議;normal 與怪值都不帶(= runtime 預設),argparse 的 choices 才不會整輪 exit 2
+    if suggest_mode in ("reduced", "off"):
+        cmd.append(f"--suggest-mode={suggest_mode}")
+    # 主要市場;all 與怪值不帶(api 送出前已用帳號值補過,這裡只防瀏覽器塞怪值)
+    if main_market in MAIN_MARKETS:
+        cmd.append(f"--main-market={main_market}")
+    # 頁面畫得出澄清表單;只認 True 本身(context 是瀏覽器給的)
+    if clarify_form is True:
+        cmd.append("--clarify-form")
+    # 頁面畫得出答案鈕;同上只認 True
+    if answer_buttons is True:
+        cmd.append("--answer-buttons")
     # `--` terminates options so a message starting with '-' (or literally '--help')
     # is taken as the positional arg, not parsed as a flag (which would silently
     # print help + exit 0 and the user would get nothing back).
     cmd += ["--", session_id, message]
-    proc = subprocess.Popen(cmd, env={**os.environ, turn_stop.ENV: stop_file} if stop_file else None)
+    # origin goes by env, not argv: the desktop ships its own runtime, and a new flag would make an
+    # older agent_turn's argparse exit 2. agent_turn only logs it.
+    env = {**os.environ, "BLAVE_TURN_ORIGIN": turn_origin(origin)}
+    if stop_file:
+        env[turn_stop.ENV] = stop_file
+    proc = subprocess.Popen(cmd, env=env)
     deadline = time.time() + TURN_TIMEOUT
     next_ping = time.time() + PING_INTERVAL
     while proc.poll() is None:
@@ -374,8 +425,7 @@ def on_term(signum=None, frame=None):
 
 def _load_queue():
     try:
-        with open(QUEUE_PATH, encoding="utf-8") as f:
-            data = json.load(f)
+        data = atomic_file.load_json(QUEUE_PATH, encoding="utf-8")
         queues = data.get("queues") if isinstance(data, dict) else None
         if not isinstance(queues, dict):
             return {}
@@ -407,23 +457,69 @@ def _persist_queue():
         print(f"[web_bridge] queue persist failed: {e}", file=sys.stderr)
 
 
-def _turn_state(session_id, state):
-    _post_chunk({"type": "turn_state", "session_id": session_id, "state": state},
+_last_pending_seq = 0
+
+
+def _pending_ids(session_id):
+    """Caller holds _lock. The ids still waiting in this session's queue — sent on every
+    turn_state so the api can tell a reloaded page how many are lined up — and the
+    snapshot's `pending_seq`. Chunks are POSTed outside the lock from several threads,
+    so they can land out of order; the api keeps only the newest seq. Wall-clock based
+    so a restarted bridge does not start below what the api already holds."""
+    global _last_pending_seq
+    _last_pending_seq = max(_last_pending_seq + 1, time.time_ns() // 1000)
+    ids = [e.get("message_id") for e in _queues.get(session_id, []) if e.get("message_id")]
+    return ids, _last_pending_seq
+
+
+def _turn_state(session_id, state, **extra):
+    with _lock:
+        pending, seq = _pending_ids(session_id)
+    _post_chunk({"type": "turn_state", "session_id": session_id, "state": state,
+                 "pending_ids": pending, "pending_seq": seq, **extra},
                 log=state != "running")
 
 
 def _cancel_queued(session_id):
     """Withdraw a session's not-yet-started messages (Stop pressed while queued).
-    A running turn is left alone here — _stop_running handles it. Returns whether
-    anything was withdrawn."""
+    A running turn is left alone here — _stop_running handles it. Returns the entries
+    withdrawn (empty when nothing was)."""
     with _lock:
         if session_id in _running:
-            return False
+            return []
         dropped = _queues.pop(session_id, None)
         _queued_at.pop(session_id, None)
         if dropped:
             _persist_queue()
-    return bool(dropped)
+    return dropped or []
+
+
+def _withdraw(session_id, target_id):
+    """Withdraw ONE queued message, leaving the running turn and the rest of the queue
+    alone. `running` when it has already started: nothing is stopped, the page offers
+    Stop instead."""
+    with _lock:
+        if (_running.get(session_id) or {}).get("message_id") == target_id:
+            result = "running"
+        else:
+            q = _queues.get(session_id) or []
+            idx = next((i for i, e in enumerate(q) if e.get("message_id") == target_id), None)
+            if idx is None:
+                result = "not_found"
+            else:
+                q.pop(idx)
+                if not q:
+                    _queues.pop(session_id, None)
+                    _queued_at.pop(session_id, None)
+                _persist_queue()
+                result = "withdrawn"
+        pending, seq = _pending_ids(session_id)
+        idle = session_id not in _running and not pending
+    _post_chunk({"type": "withdraw_result", "session_id": session_id, "message_id": target_id,
+                 "result": result, "pending_ids": pending, "pending_seq": seq}, log=True)
+    if result == "withdrawn" and idle:
+        # nothing left running or waiting: end the api's `queued` now, not at its TTL
+        _turn_state(session_id, "cancelled", message_ids=[target_id])
 
 
 def _stop_running(session_id):
@@ -464,18 +560,32 @@ def _ingest(m):
     mtype = m.get("type")
     session_id = m.get("session_id") or ""
     if mtype == "interrupt":
-        if session_id and _cancel_queued(session_id):
-            _turn_state(session_id, "cancelled")
+        dropped = _cancel_queued(session_id) if session_id else []
+        if dropped:
+            _turn_state(session_id, "cancelled",
+                        message_ids=[e["message_id"] for e in dropped if e.get("message_id")])
         elif session_id:
             _stop_running(session_id)
+        ack_message(mid)
+        return
+    if mtype == "withdraw":
+        target = m.get("target_id")
+        if session_id and isinstance(target, str) and target:
+            _withdraw(session_id, target)
         ack_message(mid)
         return
     if mtype != "user_message":
         ack_message(mid)  # discarding — release the lease
         return
     content = m.get("content") or ""
-    attachment = m.get("attachment") if isinstance(m.get("attachment"), dict) else None
-    if not session_id or (not content and attachment is None):
+    # 2 個以上走 `attachments`(api 只送給 poll 帶 att=2 的 bridge),1 個照舊 `attachment`。
+    # 清單形狀不對也不丟:每個壞元素算一個接收失敗,讓 agent 告訴用戶。
+    files = m.get("attachments")
+    if files is None:
+        files = [m["attachment"]] if isinstance(m.get("attachment"), dict) else []
+    elif not isinstance(files, list):
+        files = [None]
+    if not session_id or (not content and not files):
         ack_message(mid)
         return
     if mid and _already_have(mid):
@@ -485,39 +595,65 @@ def _ingest(m):
         print(f"[web_bridge] duplicate delivery of {mid} dropped", file=sys.stderr)
         ack_message(mid)
         return
-    attachment_name = None
-    if attachment is not None:
-        saved = save_attachment(attachment)
+    attachment_names, notes = [], []
+    for f in files:
+        saved = save_attachment(f) if isinstance(f, dict) else None
         if saved:
-            attachment_name = saved
+            attachment_names.append(saved)
             note = f"[用戶傳了檔案：tmp/inbound/{saved}，請先讀取檔案內容再回應]"
         else:
             # 接收失敗也照常跑 turn——讓 agent 告知用戶重傳,不准靜默吞掉
             note = "[用戶附了一個檔案但接收失敗，請告知用戶重傳]"
-        content = f"{content}\n{note}" if content else note
+        notes.append(note)
+    if notes:
+        content = "\n".join([content] * bool(content) + notes)
     ctx = m.get("context") if isinstance(m.get("context"), dict) else {}
     entry = {
         "message_id": mid,
         "session_id": session_id,
         "content": content,
-        "attachment_name": attachment_name,
+        "attachment_names": attachment_names,
         "viewing_strategy": ctx.get("viewing_strategy"),
         "viewing_tab": ctx.get("viewing_tab"),
         "viewing_view": ctx.get("viewing_view"),
         "ui_lang": ctx.get("ui_lang"),
+        "suggest_mode": ctx.get("suggest_mode"),
+        "main_market": ctx.get("main_market"),
+        "clarify_form": ctx.get("clarify_form") is True,
+        "answer_buttons": ctx.get("answer_buttons") is True,
+        "origin": turn_origin(ctx.get("origin")),
         "ts": m.get("timestamp") or int(time.time() * 1000),
     }
+    behind = None
     with _lock:
         if mid and mid in _seen:   # a redelivery that raced us through the attachment save
             dup = True
         else:
             dup = False
+            # Lining up behind a turn or another waiting message: the dispatcher will not
+            # report this session for up to QUEUED_REFRESH, so the new count goes now.
+            behind = "running" if session_id in _running else (
+                "queued" if _queues.get(session_id) else None)
             _queues.setdefault(session_id, []).append(entry)
             _remember(mid)
             _persist_queue()
+            if behind == "queued":
+                _queued_at[session_id] = time.time()
     ack_message(mid)
     if dup:
         print(f"[web_bridge] duplicate delivery of {mid} dropped", file=sys.stderr)
+    elif behind:
+        _turn_state(session_id, behind)
+
+
+def _entry_attachment_names(entry):
+    """Queue entries filed before 1.1.124 carry `attachment_name` (one string or None);
+    web_queue.json can still hold them across the update that swapped this bridge in."""
+    names = entry.get("attachment_names")
+    if isinstance(names, list):
+        return [n for n in names if isinstance(n, str)]
+    name = entry.get("attachment_name")
+    return [name] if isinstance(name, str) and name else []
 
 
 def _remember(mid):
@@ -549,13 +685,20 @@ def _worker(session_id, entry, slot):
     with _lock:
         stop_file = (_running.get(session_id) or {}).get("stop_file")
     try:
-        _turn_state(session_id, "running")
+        # the id tells the api which queued message just started; it writes that one into
+        # history now, so a reply never lands above the question it answers
+        _turn_state(session_id, "running", running_id=entry.get("message_id"))
         run_agent_turn(session_id, entry.get("content") or "",
                        viewing_strategy=entry.get("viewing_strategy"),
                        viewing_tab=entry.get("viewing_tab"),
-                       attachment_name=entry.get("attachment_name"),
+                       attachment_names=_entry_attachment_names(entry),
                        viewing_view=entry.get("viewing_view"),
-                       ui_lang=entry.get("ui_lang"), stop_file=stop_file)
+                       ui_lang=entry.get("ui_lang"), stop_file=stop_file,
+                       suggest_mode=entry.get("suggest_mode"),
+                       clarify_form=entry.get("clarify_form"),
+                       answer_buttons=entry.get("answer_buttons"),
+                       main_market=entry.get("main_market"),
+                       origin=turn_origin(entry.get("origin")))
     except Exception as e:
         print(f"[web_bridge] turn {session_id} crashed before/at spawn: {e}", file=sys.stderr)
         report_turn_aborted(session_id)
@@ -575,10 +718,18 @@ def _worker(session_id, entry, slot):
         # dispatcher cannot start its next message, so that turn's `running` can never
         # land between this `done` (which clears the api's turnactive) and `queued`.
         _turn_state(session_id, "done")
+        # Re-read: a withdraw landing while `done` was in flight may have emptied the
+        # queue, and it cannot end the turn itself while this session is in _running.
+        with _lock:
+            more = bool(_queues.get(session_id))
         if more:
             _turn_state(session_id, "queued")   # honest: the next one is not running yet
         with _lock:
             _running.pop(session_id, None)
+            emptied = more and not _queues.get(session_id)
+        if emptied:
+            # withdrawn between that `queued` and here: end it now, not at the api's TTL
+            _turn_state(session_id, "cancelled", message_ids=[])
         _wake.set()
     sync_portfolio(since=turn_end)
     sync_strategies(since=turn_end, include_newborn=True)
@@ -595,7 +746,7 @@ def _dispatch():
         pending = sorted((s for s, q in _queues.items() if q and s not in _running),
                          key=lambda s: _queues[s][0].get("ts") or 0)
         for sid in pending:
-            slot = turn_slots.acquire(sid, "web")
+            slot = turn_slots.acquire(sid, turn_origin(_queues[sid][0].get("origin")))
             if slot is None:
                 break
             entry = _queues[sid].pop(0)
@@ -665,7 +816,8 @@ def _dispatch_loop():
 # ── 變化偵測 thread(治本:不等 reporter 的 2 分鐘 timer)──────────────────────
 # reporter 的 timer 每 2 分鐘一班,回測寫入若卡在兩班之間、或撞上寫一半的半套
 # 狀態,workspace 最壞要等 ~2.5 分鐘才長出資料。這條 thread 每 3 秒用
-# strategy_reporter.signature() 比一次指紋(毫秒級;live 策略它是 existence-only,
+# strategy_reporter.signature() 比一次指紋(策略檔沒變時毫秒級,_extract_cache;行程剛起或
+# 大量檔案剛改時要重讀重 parse,174 支約 0.5 秒;live 策略它是 existence-only,
 # per-bar 重寫零觸發——這是選它、不另造偵測的理由),內容一停穩就立刻 sync,
 # 把延遲從分鐘壓到十幾秒。timer 保留當更慢資產(如 chart export)的兜底。
 _WATCH_POLL_S = 3
@@ -729,6 +881,10 @@ def main():
     if not PROXY_TOKEN:
         print("[web_bridge] BLAVE_PROXY_TOKEN not set; exiting", file=sys.stderr)
         sys.exit(1)
+    # this process takes the user's keys (command_listener's credentials): lib only through the finder, never
+    # the workspace on sys.path (audit 2026-11-19 M1; local_daemon._workspace_lib)
+    import secret_imports
+    secret_imports.install(WORKSPACE)
 
     signal.signal(signal.SIGTERM, on_term)
     if os.name == "nt":
@@ -770,6 +926,10 @@ def main():
     ).start()
 
     _clear_stop_flags()
+    try:   # before anything trades: manager/start_reconciler.sh reads it (portfolio_reporter.write_runtime_caps)
+        portfolio_reporter.write_runtime_caps(getattr(command_listener, "ACCOUNTS_CAPS", 0))
+    except Exception as e:
+        print(f"[web_bridge] runtime caps not written: {type(e).__name__}: {e}", file=sys.stderr)
     _resume_queue()
     threading.Thread(target=turn_slots.keep_fresh, args=(_running_slots,), daemon=True,
                      name="turn-slot-keeper").start()

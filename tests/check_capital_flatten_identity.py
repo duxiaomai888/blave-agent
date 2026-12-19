@@ -58,6 +58,12 @@ sys.path.insert(0, os.path.join(ROOT, "manager"))
 import command_listener as cl  # noqa: E402
 import portfolio_reporter as pr  # noqa: E402
 import flatten  # noqa: E402  (chdir's to ROOT — everything that writes is patched below)
+# the park of an unconfirmed 群益 close (reconciler._capital_park, its own test:
+# check_capital_flatten_park.py) is recorded here, not written: this file tests the press-again hold
+PARKS = []
+flatten._reconciler = lambda: types.SimpleNamespace(
+    _capital_nets=lambda root=None: {"TM2610": 2.0},
+    _capital_park=lambda root, res, requested, base, intent=None: PARKS.append((root, res, requested, base, intent)) or "p")
 
 REAL_FLATTEN_ID = flatten._capital_order_identity_ok
 REAL_REPORTER_ID = pr._capital_order_identity_ok
@@ -72,6 +78,8 @@ def check(cond, msg):
 
 # ── flatten ──────────────────────────────────────────────────────────────────
 flatten.LOCK_PATH = os.path.join(BASE, "flatten.lock")
+flatten.LAST_PATH = os.path.join(BASE, "last_flatten.json")
+flatten.CAPITAL_PENDING_PATH = os.path.join(BASE, "capital_pending_sent.json")
 errors, closes, logged, zeroed = [], [], [], set()
 LEDGER = {}
 CFG = {"self_ledger": False}  # account-read opt-out unless a case turns the book on
@@ -79,7 +87,8 @@ POS = {}      # vid -> positions (or an Exception to raise)
 CLOSE = {}    # capital resolved sym -> "raise" | "sent" | "partial"; default = filled
 flatten._record_order_error = (
     lambda sym, vid, err, extra=None: errors.append((sym, vid, err, extra)))
-flatten._append_reconciler_log = lambda row: logged.append(row["symbol"])
+ROWS = []
+flatten._append_reconciler_log = lambda row: logged.append(row["symbol"]) or ROWS.append(row)
 flatten.zero_ledger_symbols = lambda syms, venue=None: zeroed.update(syms)
 flatten.load_portfolio_config = lambda: CFG
 # the book is per venue (lib/portfolio): 群益's keys are its futures, the rest are Binance's
@@ -92,7 +101,9 @@ _lp0.book_ready = lambda config=None: True  # the book cases below have a baseli
 WAITS = []
 flatten._wait_for_inflight = lambda *a, **k: WAITS.append(k) or []
 flatten.guard = types.SimpleNamespace(halted=lambda: True, trip_halt=lambda *a: None,
-                                      restart_stopped=lambda: False)
+                                      restart_stopped=lambda: False,
+                                      grant_halt_closes=lambda *a: None,
+                                      hold_turn_money=lambda: None, TurnMoneyBusy=type("TurnMoneyBusy", (RuntimeError,), {}))
 EXTRA_ENV = {}
 flatten._read_env = lambda path=".env": dict({
     "CAPITAL_API_KEY": "x", "CAPITAL_PASSWORD": "x",
@@ -137,9 +148,11 @@ CAP_ONE = {"TM2610": {"side": "long", "size": 2}}
 BIN_ONE = [{"symbol": "BTCUSDT", "side": "long", "size": 0.01, "mark_price": 60000}]
 
 
-def run_flatten(identity_ok, ledger=None, capital=CAP_ONE, close=None):
+def run_flatten(identity_ok, ledger=None, capital=CAP_ONE, close=None, keep_last=False):
     for bucket in (errors, closes, logged, zeroed):
         bucket.clear()
+    if not keep_last and os.path.exists(flatten.LAST_PATH):
+        os.remove(flatten.LAST_PATH)   # each case stands alone: a previous run's unconfirmed close holds the next
     CFG.clear()
     CFG["self_ledger"] = False  # account-read opt-out unless a case turns the book on
     LEDGER.clear()
@@ -157,6 +170,86 @@ def run_flatten(identity_ok, ledger=None, capital=CAP_ONE, close=None):
     return res
 
 
+# B-2 (audit 11-05): a 群益 close 群益 took without a report may sit queued to the open; a second close
+# from 全部平倉 would fill beside it as the reverse (sNewClose=2) — held until CAPITAL_QUEUED_HOLD_S after
+# the REAL send (re-audit N-1: a held press must not restart it; N-2: an old park leg never holds)
+import time as _t0  # noqa: E402
+from lib import tw_clock as _twc  # noqa: E402
+HOLD = flatten.CAPITAL_QUEUED_HOLD_S
+_real_qu = _twc.queued_until
+_twc.queued_until = lambda now=None: None   # in session unless a case says otherwise
+_twc.close_hold = lambda now=None: None     # the broker takes closes (else flatten defers them)
+
+
+def park(at, intent="reduce"):
+    json.dump({"TMF": {"root": "TMF", "lots": -2.0, "legs": [{"at": at, "lots": -2.0, "status": "sent",
+                                                             "broker_ack": True, "intent": intent}]}},
+              open(flatten.CAPITAL_PENDING_PATH, "w"))
+
+
+def queued_rows():
+    return [e for e in errors if e[3] and e[3].get("kind") == "manual_close_required" and e[3].get("reason") == "queued"]
+
+
+park(_t0.time() - 120)
+run_flatten(True)
+q = queued_rows()
+check(("capital", "TM2610") not in closes and ("binance", "BTCUSDT") in closes and q
+      and abs(q[0][3].get("until", 0) - (_t0.time() - 120 + HOLD)) < 5 and "後再按" in q[0][2] and "看過委託再平" in q[0][2],
+      f"the reconciler's unreported close 2 min ago: not sent again, one 'queued' row with when to press again ({errors})")
+last = json.load(open(flatten.LAST_PATH))
+check("TMF" not in last.get("unconfirmed", []) and any(u.get("key") == "TMF" and u.get("why") == "queued"
+                                                         for u in last.get("unclosed", [])),
+      f"a held key is unclosed (why queued), never unconfirmed: nothing was sent ({last.get('unclosed')})")
+park(_t0.time() - 6 * 3600)
+run_flatten(True)
+check(("capital", "TM2610") in closes,
+      "N-2: a park leg sent 6 h ago (no reconciler claim since: restart stop, login stop) no longer holds the close")
+park(_t0.time() - 60, intent="entry")
+run_flatten(True)
+check(("capital", "TM2610") in closes, "an unreported entry does not hold the close")
+os.remove(flatten.CAPITAL_PENDING_PATH)
+PARKS.clear()
+run_flatten(True, close={"TM2610": "sent"})
+check(len(PARKS) == 1 and PARKS[0][0] == "TMF" and PARKS[0][2] == -2 and PARKS[0][3] == {"TM2610": 2.0}
+      and PARKS[0][4] == "reduce" and PARKS[0][1]["fill_qty"] == 0 and PARKS[0][1]["status"] == "sent",
+      f"a flatten's own 'sent' 群益 close is handed to the reconciler's park: -2 lots, reduce, the pre-send read ({PARKS})")
+hold = (json.load(open(flatten.LAST_PATH)).get("capital_hold_until") or {}).get("TMF")
+check(hold and abs(hold - (_t0.time() + HOLD)) < 30, f"a flatten's own 'sent' 群益 close in session holds 16 min from its send ({hold})")
+rec = json.load(open(flatten.LAST_PATH))
+rec["capital_hold_until"] = {"TMF": _t0.time() - 10 * 60 + HOLD}   # sent 10 min ago
+json.dump(rec, open(flatten.LAST_PATH, "w"))
+run_flatten(True, keep_last=True)
+again = (json.load(open(flatten.LAST_PATH)).get("capital_hold_until") or {}).get("TMF")
+check(("capital", "TM2610") not in closes and again and abs(again - (_t0.time() - 10 * 60 + HOLD)) < 2,
+      f"N-1: pressed again 10 min after the send: held, and the record keeps the same deadline ({again})")
+rec = json.load(open(flatten.LAST_PATH))
+rec["capital_hold_until"] = {"TMF": _t0.time() - 22 * 60 + HOLD}   # sent 22 min ago
+json.dump(rec, open(flatten.LAST_PATH, "w"))
+run_flatten(True, keep_last=True)
+check(("capital", "TM2610") in closes, "N-1: pressed again 22 min after the send (after a held press): sent")
+# N-4: sent out of session (14:00, or a weekend), it may sit queued to the next open — held past
+# that open plus settle, as the reconciler's queued_until, not just 16 min; the row names that time
+OPEN = _t0.time() + 3600
+# (only the send's own time reads out of session: the press right at a session's end, which 群益 took —
+# since Wei 11-15 a close-all while shut is sent anyway, and 群益 refusing it is a failure)
+_twc.queued_until = lambda now=None: OPEN if now is not None else None
+run_flatten(True, close={"TM2610": "sent"})
+hold = (json.load(open(flatten.LAST_PATH)).get("capital_hold_until") or {}).get("TMF")
+check(hold and abs(hold - (OPEN + flatten.CAPITAL_SETTLE_S)) < 2,
+      f"N-4: an out-of-session 'sent' close holds to the next open + settle ({hold} vs {OPEN})")
+_twc.queued_until = lambda now=None: None
+flatten._load_cap_queued(json.load(open(flatten.LAST_PATH)), _t0.time())
+held, until = flatten._capital_close_queued("TMF", now=_t0.time() + 20 * 60)
+check(held and abs(until - (OPEN + flatten.CAPITAL_SETTLE_S)) < 2, "N-4: 20 min later (before the open) still held, until the open")
+run_flatten(True, keep_last=True)
+q = queued_rows()
+check(("capital", "TM2610") not in closes and q and abs(q[0][3].get("until", 0) - (OPEN + flatten.CAPITAL_SETTLE_S)) < 2,
+      f"N-4: the held row's until is the open, not 16 min after the send ({q[:1]})")
+# back to "in session" for the cases below
+_twc.queued_until = lambda now=None: None
+os.remove(flatten.LAST_PATH)
+
 res = run_flatten(False)
 MANUAL = {"kind": "manual_close_required", "symbols": "TMF", "reason": "identity"}
 check(errors and errors[0][3] == MANUAL, f"wrong identity: row carries kind/symbols/reason ({errors})")
@@ -166,8 +259,37 @@ check([e[:2] for e in errors] == [("TMF", "capital")] and "手動平倉" in erro
       f"wrong identity: one 群益 error, keyed like the positions table (TMF) ({errors})")
 check(res is False, "wrong identity: flatten reports it ran with errors")
 
+ROWS.clear()
 run_flatten(True)
 check(("capital", "TM2610") in closes and not errors, "Administrator password logon: 群益 closes")
+# 11-09 win-test-6: the row read 「41,906 口」 — 群益's book and 交易歷史 count lots, never price × lots
+cap_log = [r for r in ROWS if r.get("exchange") == "capital"]
+leg = cap_log[0]["legs"][0] if len(cap_log) == 1 else {}
+check(len(cap_log) == 1 and cap_log[0]["signed_diff"] == -2.0 and leg.get("signed_diff") == -2.0
+      and leg.get("sent_qty") == 2.0 and leg.get("executed_qty") == 2 and leg.get("signed_qty") == -2.0,
+      f"the 群益 close row is in lots (signed_diff -2, sent_qty 2), not 2 × 22000 ({cap_log})")
+ROWS.clear()
+run_flatten(True, close={"TM2610": "sent"})
+cap_log = [r for r in ROWS if r.get("exchange") == "capital"]
+check(len(cap_log) == 1 and cap_log[0]["signed_diff"] is None and cap_log[0]["legs"][0].get("sent_qty") == 2.0,
+      f"an unreported 群益 close: no booked lots, 交易歷史 shows the 2 sent ({cap_log})")
+# 統一 closes through the same loop (no unit on its rows either): its row is lots as well
+_pa, _po = types.ModuleType("lib.account_president"), types.ModuleType("lib.order_president")
+_pa.get_positions = _get_positions("president")
+_po.format_qty = lambda env, sym, size: str(size)
+_po.close_position_partial = (lambda env, sym, side, size, client_order_id=None: closes.append(("president", sym))
+                              or {"status": "filled", "executed_qty": float(size), "avg_price": 22000.0})
+sys.modules["lib.account_president"], sys.modules["lib.order_president"] = _pa, _po
+POS["president"] = {"TMF": {"side": "short", "size": 1.0}}
+EXTRA_ENV["president_account"] = "x"
+ROWS.clear()
+run_flatten(True)
+pres_log = [r for r in ROWS if r.get("exchange") == "president"]
+check(("president", "TMF") in closes and len(pres_log) == 1 and pres_log[0]["signed_diff"] == 1.0
+      and pres_log[0]["legs"][0].get("sent_qty") == 1.0,
+      f"the 統一 close row is in lots too (signed_diff +1, sent_qty 1) ({pres_log}, {errors})")
+EXTRA_ENV.pop("president_account")
+POS.pop("president")
 
 # several skipped 群益 positions → ONE merged row (order_errors keeps only 5)
 res = run_flatten(False, capital={"TM2610": {"side": "long", "size": 1},
@@ -234,6 +356,27 @@ check("TMF" not in zeroed and any("未確認成交" in e[2] for e in errors),
 run_flatten(True, BOOK)  # control for the four above
 check("TMF" in zeroed and not errors, "self_ledger: 群益 close filled in full → TMF zeroed")
 
+# after the close (unmeasured clock) and in the pre-open (measured): 群益 is sent anyway (Wei 11-15 — no time
+# gate on the user's close; 群益's refusal would be a failure row), nothing is scheduled for the open
+_real_ptc = _lp0._PAPER_TW_CLOSE_PATH
+_lp0._PAPER_TW_CLOSE_PATH = os.path.join(BASE, "paper_tw_close.json")
+_lp0._SEED_LOCK_PATH = os.path.join(BASE, "ledger_seed.lock")
+_real_skew = _twc.skew
+for label, skew, until in (("after the close (unmeasured clock)", None, 3600), ("pre-open press (measured clock)", 0.0, 300)):
+    _twc.skew = (lambda now=None: None) if skew is None else (lambda now=None: 0.0)
+    _twc.queued_until = lambda now=None, u=until: _t0.time() + u
+    flatten._RUN["why"].clear()   # one process runs one flatten: earlier cases' reasons are not this run's
+    flatten._RUN["unconfirmed"].clear()
+    run_flatten(True, BOOK)
+    _twc.queued_until = lambda now=None: None
+    check(("capital", "TM2610") in closes and ("binance", "BTCUSDT") in closes and "TMF" in zeroed
+          and not os.path.exists(_lp0._PAPER_TW_CLOSE_PATH) and not [e for e in errors if e[0] == "TMF"],
+          f"{label}: 群益 sent and closed, nothing scheduled ({errors})")
+run_flatten(True, BOOK)
+check(("capital", "TM2610") in closes and "TMF" in zeroed, "in session (measured clock): closed as before")
+_twc.skew = _real_skew
+_lp0._PAPER_TW_CLOSE_PATH = _real_ptc
+
 # one venue unreadable → no stale-entry sweep at all (the book has no venue column)
 POS_ERR = RuntimeError("capital snapshot stale")
 run_flatten(True, BOOK, capital=POS_ERR)
@@ -265,11 +408,28 @@ run_flatten(True, BOOK)
 check("ETHUSDT" in zeroed and not any(e[1] == "fooex" for e in errors),
       f"key without any lib → sweep still runs ({sorted(zeroed)})")
 EXTRA_ENV.clear()
-# a venue that can trade (order lib) but can't be read (no account lib)
+# a venue that can trade (order lib) but can't be read (no account lib): 永豐 as if bound for
+# futures (verified, its bound_marker not asked) on a workspace whose lib lacks
+# lib/account_sinopac.py (one updated half-way across the rename from sinopac_futures_account)
 EXTRA_ENV.update(SINOPAC_API_KEY="x", SINOPAC_SECRET_KEY="x")
-run_flatten(True, BOOK)
+_sj_row = dict(flatten.venue_traits.TRAITS["sinopac"])
+flatten.venue_traits.TRAITS["sinopac"].update(verified_modes=("futures",))
+flatten.venue_traits.TRAITS["sinopac"].pop("bound_marker", None)
+_isfile = os.path.isfile
+os.path.isfile = lambda p: False if os.path.normpath(str(p)) == os.path.join("lib", "account_sinopac.py") else _isfile(p)
+try:
+    run_flatten(True, BOOK)
+finally:
+    os.path.isfile = _isfile
+    flatten.venue_traits.TRAITS["sinopac"].clear()
+    flatten.venue_traits.TRAITS["sinopac"].update(_sj_row)
 check("ETHUSDT" not in zeroed and ("*", "sinopac") in [e[:2] for e in errors],
       f"order lib without account lib → no sweep + visible error ({sorted(zeroed)}, {errors})")
+# the shipped row: 永豐 keys from the odd-lot era (unverified, no worker snapshot) are not a venue
+# to flatten — no error, and the sweep of the rest still runs
+run_flatten(True, BOOK)
+check("ETHUSDT" in zeroed and not any(e[1] == "sinopac" for e in errors),
+      f"odd-lot-era 永豐 keys → left out of the close-all, sweep still runs ({sorted(zeroed)}, {errors})")
 EXTRA_ENV.clear()
 # a position row with no symbol at all could be any book key
 run_flatten(True, BOOK, capital={"": {"side": "long", "size": 1}})
@@ -287,6 +447,62 @@ if os.name != "nt":
     finally:
         os.name = saved
     check(verdict == (False, False), f"identity lookup raising → False ({verdict})")
+
+
+# The token lookup itself, on a stand-in advapi32 (any OS): the account name and the logon SIDs
+# this process's token carries are the inputs; both copies must answer the same.
+class _FakeAdvapi:
+    SIDS = {"S-1-5-4": 4, "S-1-5-3": 3, "S-1-5-6": 6}
+
+    def __init__(self, name, member):
+        self.name, self.member = name, set(member)
+
+    def GetUserNameW(self, buf, n):
+        buf.value = self.name
+        return 1
+
+    def ConvertStringSidToSidW(self, sddl, ref):
+        ref._obj.value = self.SIDS[sddl]
+        return 1
+
+    def CheckTokenMembership(self, _tok, sid, ref):
+        ref._obj.value = any(self.SIDS[k] == sid.value for k in self.member)
+        return 1
+
+
+def _verdict(name, member, local):
+    import ctypes
+    saved_name, had = os.name, hasattr(ctypes, "windll")
+    saved_windll = getattr(ctypes, "windll", None)
+    ctypes.windll = types.SimpleNamespace(advapi32=_FakeAdvapi(name, member),
+                                          kernel32=types.SimpleNamespace(LocalFree=lambda p: None))
+    if local:
+        os.environ["BLAVE_AGENT_LOCAL"] = "1"
+    os.name = "nt"
+    try:
+        got = (REAL_FLATTEN_ID(), REAL_REPORTER_ID())
+    finally:
+        os.name = saved_name
+        os.environ.pop("BLAVE_AGENT_LOCAL", None)
+        if had:
+            ctypes.windll = saved_windll
+        else:
+            del ctypes.windll
+    return got[0] if got[0] == got[1] else ("differ", got)
+
+
+INTER, BATCH, SERVICE = ["S-1-5-4"], ["S-1-5-3"], ["S-1-5-6"]
+check(_verdict("Administrator", INTER, False) is True and _verdict("Administrator", BATCH, False) is True
+      and _verdict("Administrator", SERVICE, False) is True,
+      "cloud: Administrator under INTERACTIVE / BATCH / SERVICE → can log in")
+check(_verdict("wei", INTER, False) is False and _verdict("SYSTEM", SERVICE, False) is False
+      and _verdict("Administrator", [], False) is False,
+      "cloud: any other account, or Administrator without a password logon → no")
+check(_verdict("wei", INTER, True) is True and _verdict("Administrator", INTER, True) is True,
+      "desktop: the signed-in user's INTERACTIVE logon, whatever the name → can log in (全部平倉 includes 群益)")
+check(_verdict("wei", BATCH, True) is False and _verdict("wei", SERVICE, True) is False
+      and _verdict("Administrator", SERVICE, True) is False and _verdict("wei", [], True) is False,
+      "desktop: a scheduled task / service / no interactive logon → no")
 
 
 def _identity_body(path):
@@ -324,6 +540,8 @@ pr._capital_order_identity_ok = lambda: False
 check(cl._in_workspace(cl._cmd_close_all, {}) == "close_all=halted_capital_manual"
       and not popens, "listener: 群益-only → halted_capital_manual, nothing launched")
 check(os.path.isfile(os.path.join(WS, "state", "HALT")), "listener: HALT still tripped")
+check(__import__("json").load(open(os.path.join(WS, "state", "HALT"))).get("closing") is False,
+      "listener: HALT closing false — nothing is being closed, the pages must not say so")
 ERR_PATH = os.path.join(WS, "manager", "order_errors.json")
 
 
@@ -397,6 +615,121 @@ check(cl._in_workspace(cl._cmd_close_all, {}) == "close_all=started" and len(pop
 WAITS.clear(); run_flatten(True)
 check(flatten._inflight_wait_s() >= 90 and WAITS and WAITS[0].get("timeout_s") == flatten._inflight_wait_s(),
       f"close-all's in-flight wait ≥ 90 s and flatten() passes it ({flatten._inflight_wait_s()}, {WAITS[:1]})")
+
+# ── cloud 群益 closes as Administrator (unbind-consistency §5 step 2) ─────────────────────────
+# off by default: until Wei's real 1-lot close the cloud keeps today's 群益-manual answers
+pr._capital_order_identity_ok = lambda: False
+pr._cloud_windows = lambda: True
+PW = "Adm1n-Secret-xyz"
+os.makedirs(os.path.join(BASE, "credentials"), exist_ok=True)
+open(os.path.join(BASE, "credentials", "rdp_password.txt"), "w").write(PW)
+check(pr.CAPITAL_ADMIN_FLATTEN_ON is False and pr.can_flatten({"capital": CAP}) is False
+      and pr.manual_close_venues({"capital": CAP}) == ["capital"],
+      "admin switch off by default: 群益-only under the bridge identity stays not closable")
+pr.CAPITAL_ADMIN_FLATTEN_ON = True
+check(pr.can_flatten({"capital": CAP}) is True and pr.manual_close_venues({"capital": CAP}) == []
+      and cl._manual_venues({"capital"}) == set(),
+      "switch on, Administrator password on file: 群益 is closable, nothing left manual")
+os.remove(os.path.join(BASE, "credentials", "rdp_password.txt"))
+check(pr.can_flatten({"capital": CAP}) is False and cl._manual_venues({"capital"}) == {"capital"},
+      "no Administrator password on file: as before")
+open(os.path.join(BASE, "credentials", "rdp_password.txt"), "w").write(PW)
+pr._cloud_windows = lambda: False
+check(pr.can_flatten({"capital": CAP}) is False, "not cloud Windows (desktop, Linux): never switches")
+pr._cloud_windows = lambda: True
+
+TASKS, DROPS = [], []
+import capital_connect as _cc  # noqa: E402
+import time as _time  # noqa: E402
+_real_run, _real_drop = _cc.run_detached_as_administrator, _cc.drop_task
+LAST = os.path.join(WS, "state", "last_flatten.json")
+STATUS = cl.ADMIN_FLATTEN_STATUS
+TASK_DOES = {"mode": "ok"}   # what the scheduled .cmd does on this machine
+
+
+def fake_task(command, admin_pw, task):
+    TASKS.append((command, admin_pw, task))
+    m = TASK_DOES["mode"]
+    if m == "silent":
+        return
+    if m == "nopython":
+        open(STATUS, "w").write("nopython")
+        return
+    open(STATUS, "w").write("running")
+    if m == "ok":   # flatten ran: it wrote its record, then the .cmd its exit
+        json.dump({"started_at": _time.time(), "done_at": _time.time() + 1}, open(LAST, "w"))
+        open(STATUS, "w").write("exit 0")
+    elif m == "crash":   # python ran, flatten died before its lock: no record
+        open(STATUS, "w").write("exit 1")
+
+
+_cc.run_detached_as_administrator = fake_task
+_cc.drop_task = lambda task: DROPS.append(task)
+_real_platform = cl.platform.system
+cl.platform.system = lambda: "Windows"
+cl._ADMIN_FLATTEN_CMD_S, cl._ADMIN_FLATTEN_POLL_S = 0.6, 0.05
+LOGS = []
+_real_log = cl._log
+cl._log = lambda m: LOGS.append(m)
+pr.venues = lambda: {"capital": CAP}
+
+
+def run_admin(mode):
+    TASKS.clear(); DROPS.clear(); TASK_DOES["mode"] = mode
+    for f_ in (LAST, STATUS):
+        if os.path.exists(f_):
+            os.remove(f_)
+    n = len(popens)
+    ack = cl._in_workspace(cl._cmd_close_all, {})
+    for _ in range(60):
+        if DROPS:
+            break
+        _time.sleep(0.05)
+    _time.sleep(0.1)
+    return ack, popens[n:]
+
+
+ack, pops = run_admin("ok")
+cmd_path = os.path.join(WS, "state", "flatten_admin.cmd")
+script = open(cmd_path).read() if os.path.exists(cmd_path) else ""
+check(ack == "close_all=started" and len(TASKS) == 1 and not pops
+      and TASKS[0][1] == PW and TASKS[0][2] == cl.CAPITAL_FLATTEN_TASK and cmd_path in TASKS[0][0],
+      f"群益-only close_all: started through the Administrator task, not the LocalSystem launch ({ack}, {TASKS})")
+check(f'cd /d "{WS}"' in script and "manager\\flatten.py" in script and 'set "BLAVE_AGENT_LOCAL="' in script
+      and f'set "BLAVE_AGENT_WORKSPACE={WS}"' in script and PW not in script and "where python" in script
+      and "echo running>" in script and f'>"{STATUS}" echo exit %ERRORLEVEL%' in script,
+      f"the task's .cmd: workspace cwd and env, BLAVE_AGENT_LOCAL cleared, status lines, no password ({script!r})")
+check(DROPS == [cl.CAPITAL_FLATTEN_TASK] and not any(PW in m for m in LOGS),
+      f"the task is dropped once the flatten wrote done_at; the password reaches no log ({DROPS})")
+check("_flatten_already_running" not in cl._launch_flatten_as_admin.__code__.co_names
+      and "_flatten_already_running" not in cl._flatten_started_since.__code__.co_names,
+      "the watcher reads last_flatten.json, never probes flatten.lock (a probe can make a starting flatten exit)")
+for mode, what in (("nopython", "python not on the Administrator's PATH"),
+                   ("silent", "the task never ran its .cmd")):
+    ack, pops = run_admin(mode)
+    check(ack == "close_all=started" and len(pops) == 1 and "powershell" in pops[0][0] and DROPS,
+          f"{what}: no 'started' on its say-so — started as this identity instead, task dropped ({ack}, {len(pops)})")
+ack, pops = run_admin("crash")
+check(ack == "close_all=started" and len(pops) == 1 and "powershell" in pops[0][0] and DROPS
+      and any("ended before starting" in m for m in LOGS),
+      f"python ran but the flatten never started (exit 1, no record): started as this identity ({len(pops)})")
+check(cl._capital_admin_scope(("--venues", "binance", "--request-id", "r1")) is False
+      and cl._capital_admin_scope(("--venues", "binance,capital", "--request-id", "r1")) is True,
+      "only a scope with 群益 in it switches identity")
+
+
+def _refused(command, admin_pw, task):
+    raise ValueError("ADMIN_TASK_FAILED: could not schedule the Administrator task (password wrong?)")
+
+
+_cc.run_detached_as_administrator = _refused
+n_pop = len(popens)
+ack = cl._in_workspace(cl._cmd_close_all, {})
+check(ack == "close_all=started" and len(popens) == n_pop + 1 and "powershell" in popens[-1][0],
+      f"the Administrator task refused: started as today instead (群益 then recorded manual) ({ack})")
+_cc.run_detached_as_administrator, _cc.drop_task = _real_run, _real_drop
+cl.platform.system, cl._log = _real_platform, _real_log
+pr.CAPITAL_ADMIN_FLATTEN_ON = False
 
 print("PASS" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

@@ -8,7 +8,7 @@ demo-api.binance.com — with keys from demo.binance.com (unlike BingX's VST,
 which reuses live keys).
 
 Broker attribution (Blave) is PER ORDER on Binance, not a header: every order
-placement carries newClientOrderId starting with x-52DDFAFN (USDS-M futures
+placement carries newClientOrderId starting with x-YyrV4Thn (USDS-M futures
 broker ID). This lib builds the id itself — callers pass a plain
 client_order_id suffix and never handle the prefix.
 
@@ -27,9 +27,10 @@ Design rules (same contract as lib/order_bingx.py — non-negotiable):
    ids freely once the order is terminal — so on OrderNotConfirmed, re-query;
    never blindly resubmit.
 5. HALTABLE + AUDITED. Every order-mutating request passes through lib/guard:
-   state/HALT blocks entry orders BEFORE any network call (reduce-only closes,
-   SL/TP and cancels still pass — flattening must never be trapped), and every
-   attempt/outcome/denial lands in state/audit.jsonl.
+   state/HALT blocks every order BEFORE any network call — entries, closes,
+   SL/TP; cancels still pass, closes only inside the user's explicit close
+   (lib/guard close pass) — and every attempt/outcome/denial lands in
+   state/audit.jsonl.
 
 Verified against ccxt's production binance parser + official docs + live
 orders on the real account (2026-08-04). Binance quirks handled here:
@@ -73,17 +74,31 @@ SPOT_LIVE_URL = "https://api.binance.com"
 # that is the separate Spot Test Network, whose keys demo keys are not.
 SPOT_DEMO_URL = "https://demo-api.binance.com"
 
-BROKER_PREFIX = "x-52DDFAFN"  # Blave USDS-M futures broker ID — every order
+BROKER_PREFIX = "x-YyrV4Thn"  # Blave USDS-M futures broker ID — every order
 CID_MAX = 36                  # Binance newClientOrderId hard limit
 
 RETRYABLE_CODES = {-1001}  # internal error / disconnected. Rate limits
                            # (-1003 / HTTP 429) are deliberately NOT retried:
                            # hammering through them escalates to an IP ban.
+                           # Reads only: an order POST is never resent (_send no_resend).
+# An order POST answered with one of these (or a read timeout, a dropped connection, a
+# 5xx) may have executed: the futures error-code page says -1006 / -1007 "execution
+# status unknown", general-info says an HTTP 503 "Unknown error…" "could have been a
+# success". -1000 / -1001 are listed as failures there, but a resend under the same
+# newClientOrderId is only refused while that order is OPEN ("A unique id among open
+# orders") and a market order is terminal at once — so the POST is not resent; the
+# order is looked up by its client id instead (lib/unconfirmed).
+SEND_UNKNOWN_CODES = {-1000, -1001, -1006, -1007}
 RECV_WINDOW = "5000"
 
 _rules_cache = {}          # symbol -> contract rules (per-process)
 _position_mode_cache = {}  # api_key -> "hedge" | "oneway"
 _time_offset = {"ms": 0}   # server-clock correction, set on -1021
+
+
+class _SendUnknown(Exception):
+    """An order POST whose outcome is unknown (see SEND_UNKNOWN_CODES); _request turns
+    it into OrderNotConfirmed carrying the client order id."""
 
 
 class BinanceError(Exception):
@@ -93,7 +108,10 @@ class BinanceError(Exception):
         self.code = code
         self.msg = msg
         kind = kind or _reject_kind(code, msg)
-        super().__init__(reject_token.tag(kind, f"Binance error {code}: {msg or '(empty msg)'} | {path}"))
+        text = f"Binance error {code}: {msg or '(empty msg)'} | {path}"
+        if kind == _STOCK_AGREEMENT:
+            text = f"要先簽 Binance 股票永續（TradFi-Perps）協議：App 和網頁都沒有簽署處，跟 agent 說「幫我簽 Binance 股票合約協議」，它會在你同意後代簽；簽完下一輪自動再下（{text}）"
+        super().__init__(reject_token.tag(kind, text))
 
 
 # lib/reject_token kinds, from Binance's official error pages: USDⓈ-M futures
@@ -101,8 +119,13 @@ class BinanceError(Exception):
 # REDUCE_ONLY_MARGIN_CHECK_FAILED) and spot (-2010 NEW_ORDER_REJECTED is shared by
 # many rejections — only its documented "Account has insufficient balance for
 # requested action." message counts). Rejected keys: account_binance._CREDENTIAL.
+# -4411 "Please sign TradFi-Perps agreement contract" is not on the error page; measured on the
+# demo account 2026-10-19/20 placing NVDAUSDT / AMZNUSDT. Only the user signs it (in the app).
+# -1121 BAD_SYMBOL "Invalid symbol." (error page; measured live on /fapi/v1/premiumIndex with TSLA).
+_STOCK_AGREEMENT = getattr(reject_token, "STOCK_AGREEMENT", "stock_agreement")
 _REJECT_CODES = {"-2019": reject_token.INSUFFICIENT_MARGIN, "-2022": reject_token.REDUCE_ONLY_REJECTED,
-                 "-4118": reject_token.REDUCE_ONLY_REJECTED}
+                 "-4118": reject_token.REDUCE_ONLY_REJECTED, "-4411": _STOCK_AGREEMENT,
+                 "-1121": reject_token.SYMBOL_UNAVAILABLE}
 
 
 def _reject_kind(code, msg):
@@ -111,9 +134,23 @@ def _reject_kind(code, msg):
     return reject_token.from_code(code, _REJECT_CODES, reject_token.credential_codes("binance"))
 
 
-class OrderNotConfirmed(Exception):
+try:
+    from lib.unconfirmed import OrderOutcomeUnknown as _OutcomeUnknown
+except ImportError:  # half-updated workspace: not parkable, reported as an order failure
+    class _OutcomeUnknown(Exception):
+        def __init__(self, msg, venue=None, venue_symbol=None, order_id=None, client_order_id=None):
+            super().__init__(msg)
+            self.venue, self.venue_symbol, self.order_id = venue, venue_symbol, order_id
+            self.client_order_id = client_order_id
+
+        def parkable(self):
+            return False
+
+
+class OrderNotConfirmed(_OutcomeUnknown):
     """Order was accepted but did not reach a terminal state within timeout.
-    The order may still fill — query it again before assuming anything."""
+    The order may still fill — query it again before assuming anything.
+    Carries venue / venue_symbol / order_id so lib/portfolio.reconcile can park it."""
 
 
 class ProtectionFailed(Exception):
@@ -185,7 +222,7 @@ def _order_intent(method, path, params):
     p = params or {}
     if path == "/api/v3/order":
         # spot has no positions: BUY builds exposure (halt blocks it), SELL
-        # liquidates inventory (never trapped — same rule as reduce-only)
+        # liquidates inventory (same rule as reduce-only)
         return "reduce" if p.get("side") == "SELL" else "entry"
     is_reduce = (str(p.get("reduceOnly", "")).lower() == "true" or
                  str(p.get("closePosition", "")).lower() == "true")
@@ -203,11 +240,12 @@ def _request(method, path, env, params=None, signed=True, retries=3, spot=False)
     intent = _order_intent(method, path, params)
     if intent is None:
         return _send(method, path, env, params, signed, retries, spot)
+    placing = _MUTATING_PATHS.get((method, path)) == "place"
 
     fields = {k: params[k] for k in _AUDIT_PARAM_KEYS if k in (params or {})}
     fields["intent"] = intent
     guard.check_restart_stop(intent, fields)
-    guard.check_account_hold("binance", intent, fields)
+    guard.check_account("binance", env, intent, fields)
     fields["demo"] = _base(env) == DEMO_URL
 
     if intent == "entry" and guard.entry_blocked():
@@ -215,13 +253,26 @@ def _request(method, path, env, params=None, signed=True, retries=3, spot=False)
         raise guard.Halted(
             f"state/HALT is set ({guard.halt_info()}) — entry order for "
             f"{fields.get('symbol')} refused before reaching the exchange. "
-            f"Closes, SL/TP and cancels still work. Only the user may clear "
-            f"the halt (guard.clear_halt)."
+            f"Trading is paused: only cancels go out (closes on the user's explicit "
+            f"close only). Only the user resumes trading "
+            f"(啟動下單 on the 自動下單 page); never clear the halt for them. "
+            f"The one exception is the user's own program: python3 -m lib.halt_release (AGENTS.md › Kill Switch)."
         )
 
     guard.audit("order_attempt", **fields)
     try:
-        data = _send(method, path, env, params, signed, retries, spot)
+        data = _send(method, path, env, params, signed, retries, spot, no_resend=placing)
+    except _SendUnknown as e:
+        cid = (params or {}).get("newClientOrderId")
+        guard.audit("order_unknown", error=str(e), client_order_id=cid, **fields)
+        # only a futures order can be looked up again by its client id here (get_order);
+        # spot / algo orders raise without a venue = not parkable = HALT (lib/portfolio)
+        futures = path == "/fapi/v1/order"
+        raise OrderNotConfirmed(
+            f"order {cid} sent, no answer ({e}) — it may have filled; check the position, "
+            f"do not resubmit", venue="binance" if futures else None,
+            venue_symbol=(params or {}).get("symbol") if futures else None,
+            client_order_id=cid) from e
     except Exception as e:
         guard.audit("order_error", error=str(e), **fields)
         raise
@@ -230,7 +281,28 @@ def _request(method, path, env, params=None, signed=True, retries=3, spot=False)
     return data
 
 
-def _send(method, path, env, params=None, signed=True, retries=3, spot=False):
+def _never_sent(e):
+    """A requests ConnectionError raised before any byte went out: the socket could not be
+    opened (refused, unreachable, DNS — urllib3 NewConnectionError / NameResolutionError,
+    wrapped in MaxRetryError). An SSL error or a TLS handshake timeout can also happen after
+    the request left, so it stays unknown."""
+    try:
+        from urllib3.exceptions import NewConnectionError
+    except ImportError:
+        return False
+    if not isinstance(e, requests.exceptions.ConnectionError):
+        return False
+    inner = e.args[0] if e.args else None
+    return isinstance(getattr(inner, "reason", None), NewConnectionError) \
+        or isinstance(inner, NewConnectionError)
+
+
+def _send(method, path, env, params=None, signed=True, retries=3, spot=False, plain_text=False,
+          no_resend=False):
+    """no_resend (order POSTs): once the request may have reached Binance it is never sent
+    again — a read timeout, a dropped connection, a 5xx or a SEND_UNKNOWN_CODES answer raises
+    _SendUnknown. Only a connect timeout, a refused connection or a DNS failure (nothing
+    sent) and -1021 (refused before matching, re-signed) are retried."""
     api_key = env.get("BINANCE_API_KEY")
     secret_key = env.get("BINANCE_SECRET_KEY")
     if signed and (not api_key or not secret_key):
@@ -259,16 +331,41 @@ def _send(method, path, env, params=None, signed=True, retries=3, spot=False):
             else:
                 url = f"{_base(env, spot)}{path}" + (f"?{payload}" if payload else "")
                 r = requests.request(method, url, headers=headers, timeout=10)
-        except requests.exceptions.ConnectionError as e:
+        except requests.exceptions.ConnectTimeout as e:
+            last_err = e   # no connection was made: nothing reached Binance
+            if attempt == retries - 1:
+                raise
+            time.sleep(1 + attempt)
+            continue
+        except (requests.exceptions.InvalidURL, requests.exceptions.MissingSchema,
+                requests.exceptions.InvalidSchema, requests.exceptions.InvalidHeader):
+            raise   # refused before anything was sent
+        except requests.exceptions.RequestException as e:
+            # an order POST: anything after the connection was made may have reached Binance —
+            # a reset, a read timeout, a body cut mid-transfer (ChunkedEncodingError /
+            # ContentDecodingError are not ConnectionError subclasses)
+            if no_resend and not _never_sent(e):
+                raise _SendUnknown(f"{type(e).__name__}: {str(e)[:120]}") from e
+            if not isinstance(e, requests.exceptions.ConnectionError) \
+                    or isinstance(e, requests.exceptions.Timeout):
+                raise
             last_err = e
             if attempt == retries - 1:
                 raise
             time.sleep(1 + attempt)
             continue
+        if no_resend and r.status_code >= 500:
+            raise _SendUnknown(f"HTTP {r.status_code}: {r.text[:120]}")
 
         try:
             data = r.json()
         except ValueError:
+            if no_resend and 200 <= r.status_code < 300:
+                # accepted, but the body is not Binance's (a proxy page, a cut stream): unknown
+                raise _SendUnknown(f"HTTP {r.status_code} non-JSON ({r.text[:80]})")
+            # plain_text: endpoints that answer a bare word on success (sign_stock_agreement → "SUCCESS")
+            if plain_text and 200 <= r.status_code < 300:
+                return r.text.strip()
             raise BinanceError(r.status_code, f"non-JSON response ({r.text[:120]})", path)
         # Errors are {"code": <negative int>, "msg": "..."} with a 4xx status.
         if isinstance(data, dict) and isinstance(data.get("code"), int) \
@@ -278,6 +375,8 @@ def _send(method, path, env, params=None, signed=True, retries=3, spot=False):
                 _sync_time(env)
                 last_err = BinanceError(code, data.get("msg"), path)
                 continue  # resigned with corrected clock next attempt
+            if no_resend and code in SEND_UNKNOWN_CODES:
+                raise _SendUnknown(f"{code}: {data.get('msg')}")
             if code in RETRYABLE_CODES and attempt < retries - 1:
                 last_err = BinanceError(code, data.get("msg"), path)
                 time.sleep(1 + attempt)
@@ -290,7 +389,7 @@ def _send(method, path, env, params=None, signed=True, retries=3, spot=False):
 # ── broker client-order-id ───────────────────────────────────────────────────
 
 def _cid(client_order_id=None):
-    """Build the attributed newClientOrderId: x-52DDFAFN + caller suffix (or a
+    """Build the attributed newClientOrderId: x-YyrV4Thn + caller suffix (or a
     time-based one). Raises instead of truncating an over-long caller id —
     silent truncation could collide two intents and break idempotency."""
     suffix = client_order_id or f"{int(time.time() * 1000):x}"
@@ -407,7 +506,7 @@ def place_market_order(env, symbol, direction, qty, client_order_id=None,
     convention — no phantom-trade notification).
 
     client_order_id: unique-per-intent suffix ("mystrat20260709120500"),
-    ≤26 chars — the broker prefix x-52DDFAFN is prepended here. Duplicate ids
+    ≤26 chars — the broker prefix x-YyrV4Thn is prepended here. Duplicate ids
     are rejected by Binance only while the original order is OPEN; a terminal
     order's id is reusable, so treat this as a retry-window guard, not a
     permanent ledger (see OrderNotConfirmed)."""
@@ -451,7 +550,11 @@ def place_market_order(env, symbol, direction, qty, client_order_id=None,
         raise
     if not placed.get("orderId"):
         raise BinanceError("N/A", f"order response missing orderId: {placed}", "order")
-    return confirm_order(env, symbol, placed["orderId"], timeout=confirm_timeout)
+    try:
+        return confirm_order(env, symbol, placed["orderId"], timeout=confirm_timeout)
+    except OrderNotConfirmed as e:
+        e.client_order_id = e.client_order_id or params["newClientOrderId"]
+        raise
 
 
 def place_limit_order(env, symbol, direction, qty, price, client_order_id=None,
@@ -511,12 +614,15 @@ def place_limit_order(env, symbol, direction, qty, price, client_order_id=None,
     return placed
 
 
-def get_order(env, symbol, order_id):
-    """Order details by orderId. Normalized: status, avg_price, executed_qty,
-    orig_qty, client_order_id, plus the raw dict under 'raw'. Commission is
-    NOT in Binance's order query — confirm_order adds it from userTrades."""
-    o = _norm_ids(_request("GET", "/fapi/v1/order", env,
-                           {"symbol": _canonical(symbol), "orderId": str(order_id)}))
+def get_order(env, symbol, order_id=None, client_order_id=None):
+    """Order details by orderId, or by our newClientOrderId (origClientOrderId — Query
+    Order takes either). Normalized: status, avg_price, executed_qty, orig_qty,
+    client_order_id, plus the raw dict under 'raw'. Commission is NOT in Binance's
+    order query — confirm_order adds it from userTrades."""
+    ident = {"orderId": str(order_id)} if order_id else {"origClientOrderId": str(client_order_id)}
+    if not order_id and not client_order_id:
+        raise ValueError("get_order needs order_id or client_order_id")
+    o = _norm_ids(_request("GET", "/fapi/v1/order", env, {"symbol": _canonical(symbol), **ident}))
     if "status" not in o:
         raise BinanceError("N/A", f"order query missing status: {o}", "order")
     return {
@@ -531,30 +637,108 @@ def get_order(env, symbol, order_id):
 
 
 TERMINAL_STATUSES = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"}
+ORDER_NOT_VISIBLE = -2013  # "Order does not exist."
 
 
 def confirm_order(env, symbol, order_id, timeout=15):
     """Poll until the order reaches a terminal state. Returns get_order()'s
     dict plus 'commission' (summed from userTrades, best-effort — a stats
-    lookup failing must not turn a FILLED order into an exception). Raises
-    BinanceError if the exchange reports CANCELED/REJECTED/EXPIRED,
-    OrderNotConfirmed if still pending after timeout — the order MAY STILL
-    FILL; re-query, do not blindly resubmit."""
+    lookup failing must not turn a FILLED order into an exception) once it is
+    FILLED, or terminal with a partial fill (CANCELED / EXPIRED /
+    EXPIRED_IN_MATCH after some executed_qty: the caller books what filled).
+    Raises BinanceError if it ended with nothing filled, OrderNotConfirmed if
+    no terminal state was read before timeout — the order MAY STILL FILL;
+    re-query, do not blindly resubmit."""
     symbol = _canonical(symbol)
     deadline = time.time() + timeout
     order = None
+    last_err = None
     while time.time() < deadline:
-        order = get_order(env, symbol, order_id)
+        try:
+            order = get_order(env, symbol, order_id)
+        except Exception as e:
+            # The id came from the placement response, so every failure here — -2013
+            # (the query side lagging the matching engine: measured live 0.18 s after a
+            # market order that did fill), a read timeout, a dropped connection, a 5xx,
+            # -1001 — leaves the order's fate unknown, never rejected.
+            last_err = e
+            time.sleep(1)
+            continue
         if order["status"] == "FILLED":
             order["commission"], order["commission_asset"] = \
                 _order_commission(env, symbol, order_id)
             return order
         if order["status"] in TERMINAL_STATUSES:
+            if order["executed_qty"] > 0:
+                order["commission"], order["commission_asset"] = \
+                    _order_commission(env, symbol, order_id)
+                return order
             raise BinanceError("N/A", f"order {order_id} ended {order['status']}", "confirm")
         time.sleep(1)
+    if order is None:
+        why = ("not queryable (-2013)" if isinstance(last_err, BinanceError)
+               and last_err.code == ORDER_NOT_VISIBLE else
+               f"not queryable ({type(last_err).__name__}: {str(last_err)[:80]})")
+        raise OrderNotConfirmed(
+            f"order {order_id} accepted but {why} for {timeout}s — "
+            f"it may have filled; check the position, do not resubmit",
+            venue="binance", venue_symbol=symbol, order_id=order_id)
     raise OrderNotConfirmed(
-        f"order {order_id} still {order['status'] if order else 'UNKNOWN'} after {timeout}s"
-    )
+        f"order {order_id} still {order['status'] if order else 'UNKNOWN'} after {timeout}s",
+        venue="binance", venue_symbol=symbol, order_id=order_id)
+
+
+PARK_NOT_SENT_GRACE_S = 120
+# how far before the park the trade window starts: the park time is this machine's clock, the
+# trade times are Binance's — shifted by the measured offset and widened, so a fast local clock
+# can only make the window bigger (an unseen fill would release a filled order)
+PARK_TRADE_LOOKBACK_S = 300
+
+
+def resolve_unknown_order(env, symbol, order_id=None, client_order_id=None, parked_at=None,
+                          now=None):
+    """A parked order's outcome (lib/unconfirmed): (executed_qty, avg_price) once known —
+    qty 0 = it ended, or never reached Binance, without a fill — None while unknown.
+    Read-only: Query Order (by orderId, or origClientOrderId when only ours is known),
+    cross-checked with userTrades.
+    - terminal → its executed_qty / avgPrice;
+    - not readable but userTrades for the orderId has fills → those (a market order fills
+      at once);
+    - only a client id, -2013 past PARK_NOT_SENT_GRACE_S and no trade on the symbol since
+      PARK_TRADE_LOOKBACK_S before the send (server time) → never reached the matching engine (Query Order finds every
+      order younger than 3 days, filled or not — USD-M "Query Order" notes).
+    Anything else (a key that cannot see the order, the venue down) stays unknown."""
+    symbol = _canonical(symbol)
+    now = time.time() if now is None else now
+    order = None
+    not_found = False
+    try:
+        order = get_order(env, symbol, order_id=order_id, client_order_id=client_order_id)
+    except BinanceError as e:
+        not_found = e.code == ORDER_NOT_VISIBLE
+    except Exception:
+        return None
+    if order is not None:
+        if order["status"] not in TERMINAL_STATUSES:
+            return None
+        qty, price = order["executed_qty"], order["avg_price"]
+        return (qty, price) if qty <= 0 or price > 0 else None
+    try:
+        if order_id:
+            fills = _request("GET", "/fapi/v1/userTrades", env,
+                             {"symbol": symbol, "orderId": str(order_id)}) or []
+            qty = sum(float(f.get("qty") or 0) for f in fills)
+            if qty > 0:
+                return qty, sum(float(f["qty"]) * float(f["price"]) for f in fills) / qty
+            return None
+        if not_found and parked_at and now - float(parked_at) >= PARK_NOT_SENT_GRACE_S:
+            start = int((float(parked_at) - PARK_TRADE_LOOKBACK_S) * 1000) + int(_time_offset["ms"])
+            fills = _request("GET", "/fapi/v1/userTrades", env,
+                             {"symbol": symbol, "startTime": start}) or []
+            return (0.0, 0.0) if not fills else None
+    except Exception:
+        return None
+    return None
 
 
 def _sum_by_asset(fills):
@@ -689,7 +873,7 @@ def cancel_all_orders(env, symbol):
 # ── protective orders ────────────────────────────────────────────────────────
 
 def place_protective_orders(env, symbol, direction, qty=None, sl_price=None,
-                            tp_price=None, verify=True):
+                            tp_price=None, verify=True, _after_entry=False):
     """Reduce-only STOP_MARKET / TAKE_PROFIT_MARKET for an EXISTING position,
     via the Algo Order API (/fapi/v1/order rejects conditional types with
     -4120 since the migration — measured live 2026-08-04).
@@ -734,6 +918,11 @@ def place_protective_orders(env, symbol, direction, qty=None, sl_price=None,
             if not order.get("algoId"):
                 raise BinanceError("N/A", f"{otype} response missing algoId", "algoOrder")
             placed[kind] = order
+    except guard.Halted as e:
+        wanted = [k for k, p in (("sl", sl_price), ("tp", tp_price)) if p is not None]
+        raise ProtectionFailed(
+            guard.protection_halted_text(symbol, direction, wanted, placed, _after_entry) + f" {e}"
+        ) from e
     except Exception as e:
         raise ProtectionFailed(
             f"{symbol} {direction} position may be NAKED — placing protective orders "
@@ -774,6 +963,7 @@ def open_position(env, symbol, direction, qty, sl_price=None, tp_price=None,
     if sl_price is not None or tp_price is not None:
         protection = place_protective_orders(
             env, symbol, direction, qty=None, sl_price=sl_price, tp_price=tp_price,
+            _after_entry=True,
         )
     return {"entry": entry, "protection": protection}
 
@@ -832,13 +1022,13 @@ def get_leverage(env, symbol):
 
 # ── spot execution (MARKET="spot" strategies) ────────────────────────────────
 # Same guard/audit/attribution discipline as the futures layer, different
-# vocabulary: spot broker prefix is x-GBN6HWR2, quantities obey the SPOT
+# vocabulary: spot broker prefix is x-R2BB6M69, quantities obey the SPOT
 # exchangeInfo filters (separate from futures rules), market BUYs can be
 # placed in QUOTE currency (quoteOrderQty — no price conversion, no step
 # math), and the FULL response returns fills inline: no confirm polling.
 # There are no positions and no leverage — inventory is the position.
 
-SPOT_BROKER_PREFIX = "x-GBN6HWR2"  # Blave spot broker ID — every spot order
+SPOT_BROKER_PREFIX = "x-R2BB6M69"  # Blave spot broker ID — every spot order
 
 _spot_rules_cache = {}  # symbol -> spot trading rules (per-process)
 
@@ -910,8 +1100,7 @@ def place_spot_market_order(env, symbol, side, base_qty=None, quote_qty=None,
     in quote currency, no price conversion or step math on our side); SELLs
     pass base_qty (coin amount, floored to the spot step — you can only sell
     inventory you hold). Below min qty/notional → returns False (intentional
-    skip, reconciler convention). Guard: buy=entry (halt blocks), sell=reduce
-    (never trapped).
+    skip, reconciler convention). Guard: buy=entry, sell=reduce.
 
     newOrderRespType=FULL makes the placement response itself carry the fills
     (spot fills synchronously) — status/avgPrice/executedQty/commission come
@@ -1018,7 +1207,7 @@ def place_spot_limit_order(env, symbol, side, base_qty, price,
     order that would cross is refused with -2010 "Order would immediately
     match and take." and RETURNS {'status': 'post_only_rejected'} instead of
     raising; other -2010 messages (insufficient balance, …) stay fatal.
-    Guard: buy=entry (halt blocks), sell=reduce (never trapped)."""
+    Guard: buy=entry, sell=reduce."""
     symbol = _canonical(symbol)
     side = side.lower()
     if side not in ("buy", "sell"):
@@ -1124,3 +1313,24 @@ def get_spot_open_orders(env, symbol=None):
     params = {"symbol": _canonical(symbol)} if symbol else {}
     return [_norm_open_row(o) for o in
             (_request("GET", "/api/v3/openOrders", env, params, spot=True) or [])]
+
+
+def sign_stock_agreement(env, *, user_consented):
+    """Sign Binance's TradFi-Perps (stock perpetual) agreement for this account:
+    signed POST /fapi/v1/stock/contract, no parameters; a success answers the bare
+    text "SUCCESS" (measured 2026-10-20 on a live key). Neither the app nor the
+    website shows a place to sign it, which is why a refused order (-4411,
+    `stock_agreement`) points the user to the agent.
+
+    This is the user's consent to an exchange agreement. Call it ONLY after the
+    user said yes in the conversation — never on your own, and never as an
+    automatic retry of a refused order. `user_consented=True` is that yes, said by the user;
+    anything else raises before any request (tests/check_stock_perps: nothing under lib/,
+    manager/ or runtime/ calls this)."""
+    if user_consented is not True:
+        raise PermissionError("sign_stock_agreement needs user_consented=True — ask the user first")
+    got = _send("POST", "/fapi/v1/stock/contract", env, plain_text=True)
+    if got != "SUCCESS":
+        raise BinanceError("N/A", f"unexpected reply {str(got)[:120]!r}", "/fapi/v1/stock/contract")
+    guard.audit("stock_agreement_signed", venue="binance", host=_base(env))
+    return True

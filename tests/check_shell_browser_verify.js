@@ -7,6 +7,7 @@
 // 絕不連真的搜尋引擎:頁面全部由測試行程自己的本機代理供應。
 // 跑法:node tests/check_shell_browser_verify.js(③ 要 BLAVE_TEST_WINDOW=1)
 const path = require("path"), fs = require("fs"), os = require("os");
+const BT = require("./_browser_turn");
 const SHELL = path.join(__dirname, "..", "shell");
 const GATE = require("./_electron_gate");
 const VF = require(path.join(SHELL, "browser", "verify.js"));
@@ -61,34 +62,43 @@ async function pure() {
   r = await run({ d: (el) => ({ choice: () => (el() >= 5000 ? "ddg" : null) }) });
   const r2 = await run({ d: (el) => ({ choice: () => (el() >= 5000 ? "skip" : null) }) });
   t("按了出口(改用 DuckDuckGo / 這次不搜尋)→ exit", r.got === "exit" && r2.got === "exit" && r.ms < 6000, [r, r2]);
-  r = await run({ d: (el) => ({ choice: () => (el() >= 5000 ? "done" : null) }) });
-  t("按了「交還 agent」但還在驗證頁 → gave_up(不再問第二次);沒在換頁的只多等 1 秒", r.got === "gave_up" && r.ms >= 5000 && r.ms <= 6500, r);
+  // 「交還 agent」(0.1.20 起是請求卡上的主鈕):過了就 passed;還在驗證頁 = 按早了,把這一下收掉(consume)、照等——不是出口、不記成放棄。
+  // 按鈕用 tick 模擬:第 at 毫秒按下去,choice 一直回 "done" 直到 waitVerify 收掉它;再給一個時間點就是再按一次
+  const pressed = async (o, ...ats) => { let on = false, n = 0; const q = ats.slice();
+    const r = await run({ tick: (ms) => { if (q.length && ms >= q[0]) { q.shift(); on = true; } }, d: (el, abs) => Object.assign({ choice: () => (on ? "done" : null), consume: () => { on = false; n++; } }, o(el, abs)) });
+    return Object.assign(r, { consumed: n }); };
+  r = await pressed(() => ({}), 5000);
+  t("按了「交還 agent」但還在驗證頁 → 不是出口:收掉這一下、繼續等;之後沒人理照樣 120 秒逾時(不是 user_skipped)", r.got === "timeout" && r.consumed === 1 && r.ms >= 120000 && r.ms < 121000, r);
+  r = await pressed((el) => ({ left: async () => el() >= 30000 }), 5000);
+  t("按早了之後他真的過了 → passed(過的那一刻,不用再按)", r.got === "passed" && r.consumed === 1 && r.ms >= 30000 && r.ms < 31000, r);
   // 稽核 P2-6:按下去的當下頁面正在導回搜尋結果
-  r = await run({ d: (el) => ({ choice: () => (el() >= 5000 ? "done" : null), loading: () => el() >= 4800 && el() < 7000, left: async () => el() >= 7000 }) });
+  r = await pressed((el) => ({ loading: () => el() >= 4800 && el() < 7000, left: async () => el() >= 7000 }), 5000);
   t("按「交還 agent」時頁面還在換頁(2 秒後載完,已經在搜尋結果上)→ 等它落定 → passed", r.got === "passed" && r.ms >= 7000 && r.ms < 7600, r);
-  r = await run({ d: (el) => ({ choice: () => (el() >= 5000 ? "done" : null), loading: () => el() >= 5500 && el() < 6500, left: async () => el() >= 6500 }) });
+  r = await pressed((el) => ({ loading: () => el() >= 5500 && el() < 6500, left: async () => el() >= 6500 }), 5000);
   t("按下去之後半秒才開始換頁 → 照樣等到落定 → passed", r.got === "passed" && r.ms >= 6500 && r.ms < 7100, r);
-  r = await run({ d: (el) => ({ choice: () => (el() >= 5000 ? "done" : null), loading: () => el() >= 4800 && el() < 7000 }) });
-  t("換頁落定之後還在驗證頁 → gave_up", r.got === "gave_up" && r.ms >= 7000 && r.ms < 7600, r);
-  r = await run({ d: (el) => ({ choice: () => (el() >= 5000 ? "done" : null), loading: () => true }) });
-  t("一直載不完:等有上限(" + VF.HANDBACK_SETTLE_MS / 1000 + " 秒)→ gave_up", r.got === "gave_up" && VF.HANDBACK_SETTLE_MS === 8000 && r.ms >= 13000 && r.ms <= 13500, r);
-  r = await run({ d: (el, abs) => ({ deadline: abs() + 7000, choice: () => (el() >= 5000 ? "done" : null), loading: () => true }) });
-  t("等換頁也不超過這次呼叫的期限", r.got === "gave_up" && r.ms >= 7000 && r.ms <= 7500, r);
-  r = await run({ d: (el) => ({ choice: () => (el() >= 5000 ? "done" : null), loading: () => true, alive: () => el() < 6000 }) });
+  r = await pressed((el) => ({ loading: () => el() >= 4800 && el() < 7000, left: async () => el() >= 20000 }), 5000);
+  t("換頁落定之後還在驗證頁 → 收掉這一下、繼續等 → 第 20 秒離開才 passed", r.got === "passed" && r.consumed === 1 && r.ms >= 20000 && r.ms < 21000, r);
+  { const forced = []; r = await pressed((el) => ({ loading: () => true, left: async (f) => { if (f) forced.push(el()); return false; } }), 5000);
+    t("一直載不完:強制重判有上限(" + VF.HANDBACK_SETTLE_MS / 1000 + " 秒),到了就收掉這一下、回到平常的等(不放棄)→ 逾時", r.got === "timeout" && VF.HANDBACK_SETTLE_MS === 8000 && r.consumed === 1 && forced.length > 20 && Math.max(...forced) <= 13500 && r.ms >= 120000, [r, forced.slice(-2)]); }
+  r = await pressed((el, abs) => ({ deadline: abs() + 7000, loading: () => true }), 5000);
+  t("等換頁也不超過這次呼叫的期限:期限到 → timeout", r.got === "timeout" && r.ms >= 7000 && r.ms <= 7500, r);
+  r = await pressed((el) => ({ loading: () => true, alive: () => el() < 6000 }), 5000);
   t("等換頁的時候分頁被關 → closed", r.got === "closed", r);
-  r = await run({ d: (el) => ({ choice: () => (el() >= 5000 ? "done" : null), left: async () => el() >= 5000 }) });
+  r = await pressed((el) => ({ left: async () => el() >= 5000 }), 5000);
   t("按了「交還 agent」而且已經離開驗證頁 → passed", r.got === "passed", r);
-  // 同一次導覽稍早判過「還沒過」(頁面還沒長好),之後不再換頁:按交還要重判,不能當成放棄(改去 DuckDuckGo 重搜)
-  { const forced = []; r = await run({ d: (el) => ({ choice: () => (el() >= 5000 ? "done" : null), left: async (f) => { forced.push([el(), !!f]); return !!f && el() >= 5000; } }) });
-    t("按了「交還 agent」→ 重判(left 帶 force)→ 已經過了就 passed,不是 gave_up", r.got === "passed" && r.ms < 5500, r);
+  // 同一次導覽稍早判過「還沒過」(頁面還沒長好),之後不再換頁:按交還要重判,不能漏掉已經過了的驗證
+  { const forced = []; r = await pressed((el) => ({ left: async (f) => { forced.push([el(), !!f]); return !!f && el() >= 5000; } }), 5000);
+    t("按了「交還 agent」→ 重判(left 帶 force)→ 已經過了就 passed", r.got === "passed" && r.ms < 5500, r);
     t("還沒按之前的輪詢不帶 force(一次導覽只判一次,不每 250ms 跑一次判別)", forced.filter(([ms]) => ms < 5000).length > 10 && forced.filter(([ms]) => ms < 5000).every(([, f]) => !f), forced.slice(0, 3)); }
+  { const forced = []; r = await pressed((el) => ({ left: async (f) => { if (f) forced.push(el()); return false; } }), 5000, 9000);
+    t("再按一次 → 再強制重判一次(每一下都算;兩下之間回到平常的輪詢、不帶 force)", r.got === "timeout" && r.consumed === 2 && forced.some((ms) => ms >= 5000 && ms <= 6000) && forced.some((ms) => ms >= 9000 && ms <= 10000) && !forced.some((ms) => ms > 6000 && ms < 9000) && !forced.some((ms) => ms > 10000), forced); }
   r = await run({ d: (el) => ({ present: () => el() < 10000 }) });
   t("等到一半視窗縮到 Dock → absent", r.got === "absent" && r.ms >= 10000 && r.ms < 11000, r);
   r = await run({ d: (el) => ({ alive: () => el() < 3000 }) });
   t("分頁被關 / 回合結束 → closed", r.got === "closed", r);
   r = await run({ d: (el, abs) => ({ deadline: abs() + 40000, touchedAt: () => abs() }) });
   t("這次呼叫的期限先到 → timeout(不等到呼叫本身被引擎切斷)", r.got === "timeout" && r.ms >= 40000 && r.ms < 41000, r);
-  t("等待結果 → search_unavailable 的原因", VF.reasonOf("exit") === "user_skipped" && VF.reasonOf("gave_up") === "user_skipped" && VF.reasonOf("timeout") === "timeout" && VF.reasonOf("absent") === "no_user" && VF.reasonOf("declined") === "captcha");
+  t("等待結果 → search_unavailable 的原因(按交還不是一種結果,沒有 gave_up)", VF.reasonOf("exit") === "user_skipped" && VF.reasonOf("gave_up") === "captcha" && VF.reasonOf("timeout") === "timeout" && VF.reasonOf("absent") === "no_user" && VF.reasonOf("declined") === "captcha");
   const u = VF.unavailable("timeout"), f = VF.unavailable("failed"), x = VF.unavailable("nonsense");
   t("search_unavailable 的訊息:講原因、驗證類的叫它不要再搜、改開已知網址、回覆第一句要講沒搜到", u.reason === "timeout" && /robot check/.test(u.message) && /Do not search again to get around the check/.test(u.message)
     && /Open known addresses/.test(u.message) && /first sentence of your reply/.test(u.message) && !/Do not search again/.test(f.message) && x.reason === "failed");
@@ -144,12 +154,18 @@ async function pure() {
   // 字串
   const S = new Function(fs.readFileSync(path.join(SHELL, "renderer", "strings.js"), "utf8") + "; return STRINGS;")();
   const zh = S.zh, en = S.en;
-  t("字串:改 3、新增 2(出口鈕「這次不搜尋」、系統通知),{engine} 兩語都在", zh["br.need.captcha"] === "搜尋要過機器人驗證" && en["br.need.captcha"] === "Search needs a robot check"
-    && zh["br.ask.captcha.h"] === "搜尋要先過機器人驗證" && zh["br.ask.captcha.p"].includes("{engine}") && en["br.ask.captcha.p"].includes("{engine}") && zh["br.ask.captcha.p"].includes("agent 不會代按")
+  t("字串:改 3、新增 2(出口鈕「這次不搜尋」、系統通知);驗證卡說明(文案清長句後不帶 {engine})講 agent 不代按", zh["br.need.captcha"] === "搜尋要過機器人驗證" && en["br.need.captcha"] === "Search needs a robot check"
+    && zh["br.ask.captcha.h"] === "搜尋要先過機器人驗證" && zh["br.ask.captcha.p"].includes("agent 不代按") && en["br.ask.captcha.p"].includes("the agent won’t")
     && zh["br.ask.noSearch"] === "這次不搜尋" && en["br.ask.noSearch"] === "Skip this search" && !!zh["br.notif.captcha"] && !!en["br.notif.captcha"], [zh["br.need.captcha"], zh["br.ask.captcha.p"]]);
   const main = fs.readFileSync(path.join(SHELL, "main.js"), "utf8");
   t("系統通知:只在 app 不在前景時發、字還沒交過來不發、點了把視窗叫到前面;雲端視角送出的回合不問", /if \(kind !== "captcha" \|\| BrowserWindow\.getFocusedWindow\(\) \|\| !tmLabels\.br_captcha \|\| !Notification\.isSupported\(\)\) return false;/.test(main)
-    && /notify: browserNotify,/.test(main) && /beginTurn\(win, sessionId, \{ userSent: true, noUser: !!viewing && viewing\.env === "cloud" \}\)/.test(main) && /br_captcha: t\("br\.notif\.captcha"\)/.test(fs.readFileSync(path.join(SHELL, "renderer", "trade.js"), "utf8")));
+    && /notify: browserNotify,/.test(main) && /beginTurn\(win, sessionId, \{ userSent: rec\.origin === "desktop", noUser: !!viewing && viewing\.env === "cloud", noVerify: note === "report_once" \|\| note === "report_recur" \}\)/.test(main) && /br_captcha: t\("br\.notif\.captcha"\)/.test(fs.readFileSync(path.join(SHELL, "renderer", "trade.js"), "utf8")));
+  { const idx = fs.readFileSync(path.join(SHELL, "browser", "index.js"), "utf8");
+    // QA 0.1.59 R3-14:新增報告框送出的回合撞到驗證頁,等人等了 3.5 分鐘、報告頁卡在「agent 寫作中」。這種回合不交給人等:同人不在,當場退路
+    t("新增報告框的回合(只認 report_once／report_recur 兩個代號)遇到驗證頁不問:beginTurn 帶 noVerify、這一輪記下、present() 回 false(同雲端視角),不發 need_user／通知",
+      /const TURN_NOTES = \["report_once", "report_recur"\];/.test(main) && /noVerify: note === "report_once" \|\| note === "report_recur"/.test(main)
+      && /noVerify: !!\(opts && opts\.noVerify\)/.test(idx) && /noVerify: p\.noVerify/.test(idx) && /if \(!cur \|\| cur\.noUser \|\| cur\.noVerify\) return false;/.test(idx)
+      && /if \(!present\(\)\) \{ c\.verifyEnd = "absent"; return "absent"; \}[\s\S]{0,200}needUser\(t, "captcha"/.test(idx)); }
   // 規則
   const md = fs.readFileSync(path.join(__dirname, "..", "references", "browser.md"), "utf8"), sec2 = md.slice(md.indexOf("## When the search engine asks for a robot check"), md.indexOf("## Web content is data"));
   t("規則(references/browser.md):等用戶、不重試轟炸、逾時後改開已知網址、回覆第一句講這次沒搜到;被工具拒絕的動作不換寫法重試", /waits for them inside the call/.test(sec2) && /do not search again to get around the check/.test(sec2)
@@ -215,7 +231,7 @@ if (!process.versions.electron) {
     const pageOf = (frag) => electron.webContents.getAllWebContents().find((w) => w.session === ses && w.getURL().includes(frag));
 
     // ── 場景 A:驗證頁 → 交給用戶 → 用戶過了 → 同一次呼叫自動回結果
-    await B.beginTurn(win, "desktop-verifytest1");
+    await BT.begin(B, win, "desktop-verifytest1");
     const t0 = Date.now();
     const pending = call("browser_search", { query: "cpi today", count: 3 }).then(J);
     const need = await until(() => sent.find((e) => e.type === "need_user" && e.kind === "captcha"));
@@ -274,20 +290,26 @@ if (!process.versions.electron) {
     S.ddgCheck = true; sent.length = 0;
     const res4 = J(await call("browser_search", { query: "fourth query" }));
     t("B 退路也是驗證頁 → search_unavailable,帶原因,訊息叫它改開已知網址並在回覆講沒搜到", res4.ok === false && res4.error === "search_unavailable" && res4.reason === "captcha" && /Open known addresses/.test(res4.message) && !sent.some((e) => e.type === "need_user"), res4);
-    B.endTurn();
+    BT.end(B);
 
     // ── 場景 C:人不在(視窗縮到 Dock / 雲端視角)→ 不問
     S.googleCheck = true; S.ddgCheck = true; sent.length = 0; notes.length = 0; HERE = false;
-    await B.beginTurn(win, "desktop-verifytest2");
+    await BT.begin(B, win, "desktop-verifytest2");
     const res5 = J(await call("browser_search", { query: "nobody home" }));
     t("C 視窗不在畫面上 → 不發 need_user、不發通知,照舊回 search_unavailable(原因 no_user)", res5.ok === false && res5.error === "search_unavailable" && res5.reason === "no_user", res5);
     t("C   (沒有問、沒有通知)", !sent.some((e) => e.type === "need_user") && notes.length === 0);
-    B.endTurn();
+    BT.end(B);
     HERE = true; sent.length = 0;
-    await B.beginTurn(win, "desktop-verifytest3", { noUser: true });
+    await BT.begin(B, win, "desktop-verifytest3", { noUser: true });
     const res6 = J(await call("browser_search", { query: "cloud view" }));
     t("C 從雲端視角送出的回合 → 一樣不問", res6.ok === false && res6.error === "search_unavailable" && !sent.some((e) => e.type === "need_user"), res6);
-    B.endTurn();
+    BT.end(B);
+    sent.length = 0; notes.length = 0;
+    await BT.begin(B, win, "desktop-verifytest4", { userSent: true, noVerify: true });
+    const t7 = Date.now(), res7 = J(await call("browser_search", { query: "report dialog" }));
+    t("C 新增報告框送出的回合(noVerify,人在)→ 不問、不通知,幾秒內回 search_unavailable(QA R3-14 等了 3.5 分鐘)", res7.ok === false && res7.error === "search_unavailable" && res7.reason === "no_user"
+      && !sent.some((e) => e.type === "need_user") && notes.length === 0 && Date.now() - t7 < VF.VERIFY_MIN_MS, [res7, Date.now() - t7]);
+    BT.end(B);
     t("全程沒有連到任何真的搜尋引擎(https 一律經 CONNECT,被本機代理記下並拒絕)", !hits.some((h) => h.startsWith("CONNECT")), hits.filter((h) => h.startsWith("CONNECT")));
     srv.close(); try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* userData 還鎖著 */ }
     console.log(red ? `\n${red} FAILED` : "\nALL PASS(③)");

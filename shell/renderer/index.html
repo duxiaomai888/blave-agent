@@ -1,17 +1,23 @@
 <!doctype html>
-<html lang="en" data-theme="dark"><head><meta charset="utf-8">
+<html lang="en"><head><meta charset="utf-8">
 <!-- CSP:這個畫面會渲染 LLM 產生的文字,而且能觸發「啟動雲端方案」(花錢)。程式只從本機檔案載,
      不准 inline script / eval / 任何外連;圖是主行程給的 data: URI;inline style 屬性有一處(拖曳區) -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <title>Blave</title>
+<!-- 主題:比所有樣式表早、同步跑,第一幀就是對的明暗 -->
+<script src="theme-boot.js"></script>
+<script src="hidden-boot.js"></script>
 <link rel="stylesheet" href="tokens.css">
 <link rel="stylesheet" href="app.css">
 <link rel="stylesheet" href="suggest.css">
+<link rel="stylesheet" href="form.css">
+<link rel="stylesheet" href="answers.css">
 <link rel="stylesheet" href="results.css">
 <link rel="stylesheet" href="report-backtest.css">
 <link rel="stylesheet" href="report-trades.css">
 <link rel="stylesheet" href="report-robust.css">
 <link rel="stylesheet" href="report-wf.css">
+<link rel="stylesheet" href="report-xt.css">
 <link rel="stylesheet" href="trade.css">
 <link rel="stylesheet" href="capital.css">
 <link rel="stylesheet" href="president.css">
@@ -19,6 +25,8 @@
 <link rel="stylesheet" href="apikey.css">
 <link rel="stylesheet" href="rules.css">
 <link rel="stylesheet" href="library.css">
+<link rel="stylesheet" href="planv3.css">
+<link rel="stylesheet" href="planbanner.css">
 <link rel="stylesheet" href="report-blocks.css">
 <link rel="stylesheet" href="reports.css">
 <link rel="stylesheet" href="report-share.css">
@@ -28,6 +36,11 @@
 <link rel="stylesheet" href="versions.css">
 <link rel="stylesheet" href="engine.css">
 <link rel="stylesheet" href="welcome.css">
+<link rel="stylesheet" href="firstrun.css">
+<link rel="stylesheet" href="intro.css">
+<link rel="stylesheet" href="errreport.css">
+<link rel="stylesheet" href="userdata.css">
+<link rel="stylesheet" href="team.css">
 </head><body>
 
 <!-- ============ 連結畫面(獨立畫面,不是 modal) ============ -->
@@ -35,15 +48,20 @@
   <div class="cn">
     <div class="cn-bar" style="-webkit-app-region:drag"></div>
     <div class="cn-mid">
-      <h4 data-i18n="cn.h"></h4>
+      <!-- 大標與副標的預設是「本機沒有能用的 CLI」那一組(下載後最多人看到的狀態);偵測完由 app.js cnFreePaint 決定 -->
+      <h4 data-i18n="cn.h.free"></h4>
+      <!-- 第二步「主要做哪個市場？」(renderer/market.js;spec market-pref-2026-11-09 §3):#view-connect.is-mkt 時同一張卡換內容,第一步的節點留著只藏起來 -->
+      <p class="cn-step" data-i18n="cn.mkt.step"></p>
+      <h4 id="cn-mkt-q" data-i18n="cn.mkt.q"></h4>
       <div class="cn-card">
         <div class="cn-sec cn-blave">
           <!-- 說明是標題的副標、不是段落:兩個選項各少一次眼睛停留。 -->
           <p class="cn-head">
-            <span class="cn-ttl" data-i18n="cn.blave.title"></span>
-            <span class="cn-meta" data-i18n="cn.blave.desc"></span>
+            <span class="cn-ttl" data-i18n="cn.blave.name"></span>
+            <span class="cn-meta" data-i18n="cn.blave.descFreeNoNum"></span>
           </p>
           <span class="cn-cur" id="cn-blave-cur" hidden></span>
+          <button class="btn-quiet hit44" id="btn-blave-again" type="button" data-i18n="oauth.again" hidden></button>
           <button class="btn-fill" id="btn-blave" type="button"></button>
           <!-- 有 token 才出現。登出=把這台電腦上的 token 刪掉(共用電腦、換帳號) -->
         </div>
@@ -57,6 +75,15 @@
           <div class="cn-rows" id="agent-rows"></div>
           <p class="cn-hint" id="cn-hint" hidden></p>
         </div>
+        <div class="cn-sec cn-mkt" id="cn-mkt">
+          <p class="cn-wait" id="cn-mkt-wait" role="status"></p>
+          <div class="mk-grid" role="group" aria-labelledby="cn-mkt-q">
+            <button type="button" class="mk-opt" data-mk="crypto" aria-pressed="false" data-i18n="lib.mkt.crypto"></button>
+            <button type="button" class="mk-opt" data-mk="twstock" aria-pressed="false" data-i18n="lib.mkt.tw"></button>
+            <button type="button" class="mk-opt" data-mk="txf" aria-pressed="false" data-i18n="lib.mkt.txf"></button>
+            <button type="button" class="mk-opt" data-mk="usstock" aria-pressed="false" data-i18n="lib.mkt.us"></button>
+          </div>
+        </div>
       </div>
       <!-- 尾註列:左邊「連結後可以隨時更換」、右邊介面語言 segment(設計師:視線只走這 560 一欄,
            角落是死區;尾註跟語言是同一種次要的話,同一列)。segment 由 JS 建(各語言自己的名字,
@@ -64,6 +91,8 @@
       <div class="cn-foot" id="cn-foot">
         <p data-i18n="cn.foot"></p>
         <div class="cn-lang" id="cn-lang" role="radiogroup" data-i18n-aria="set.lang"></div>
+        <p class="cn-mkt-foot" data-i18n="cn.mkt.foot" id="cn-mkt-foot"></p>
+        <button type="button" class="btn-quiet cn-mkt-skip" id="cn-mkt-skip" data-i18n="cn.mkt.skip"></button>
       </div>
     </div>
   </div>
@@ -80,26 +109,35 @@
       <!-- 自動下單入口:位置照雲端 #pf_nav(策略清單上方)。不放圖示——這個側欄的列本來就沒有圖示 -->
       <!-- 雲端視角、沒有主機可看(沒主機 / 未登入 / 啟動中):入口與清單不畫,原位置放這一句(中欄的開通頁負責說明) -->
       <p class="pf-state side-gate" id="side-gate" hidden></p>
-      <nav class="side-nav" id="side-nav"><button class="strat-row" id="tr-nav" type="button"><svg class="side-nav-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12c.552 0 1.005-.449.95-.998a10 10 0 0 0-8.953-8.951c-.55-.055-.998.398-.998.95v8a1 1 0 0 0 1 1z"/><path d="M21.21 15.89A10 10 0 1 1 8 2.83"/></svg><span class="strat-name" data-i18n="tr.nav"></span></button>
+      <!-- 策略組合(配置／優化)在自動下單上面、圖示 chart-pie;自動下單換 zap(同網頁 #mg_nav / #pf_nav 的順序與圖示) -->
+      <nav class="side-nav" id="side-nav">
+        <button class="strat-row" id="po-nav" type="button"><svg class="side-nav-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12c.552 0 1.005-.449.95-.998a10 10 0 0 0-8.953-8.951c-.55-.055-.998.398-.998.95v8a1 1 0 0 0 1 1z"/><path d="M21.21 15.89A10 10 0 1 1 8 2.83"/></svg><span class="strat-name" data-i18n="po.nav"></span></button>
+        <button class="strat-row" id="tr-nav" type="button"><svg class="side-nav-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg><span class="strat-name" data-i18n="tr.nav"></span></button>
         <!-- 策略庫入口(spec-desktop-library §2):同一顆 .strat-row 解剖,icon 是 lucide library-big;內容由 library.js 畫 -->
-        <button class="strat-row" id="lib-nav" type="button"><svg class="side-nav-ic" viewBox="0 0 24 24" aria-hidden="true"><rect width="8" height="18" x="3" y="3" rx="1"/><path d="M7 3v18"/><path d="M20.4 18.9c.2.5-.1 1.1-.6 1.3l-1.9.7c-.5.2-1.1-.1-1.3-.6L11.1 5.1c-.2-.5.1-1.1.6-1.3l1.9-.7c.5-.2 1.1.1 1.3.6Z"/></svg><span class="strat-name" data-i18n="lib.nav"></span></button>
-        <!-- 報告入口(spec-desktop-0.1.6 §1.2):同一顆 .strat-row 解剖,icon 是 lucide file-text;內容由 reports.js 畫 -->
-        <button class="strat-row" id="rpt-nav" type="button"><svg class="side-nav-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg><span class="strat-name" data-i18n="rpt.nav"></span><span class="nav-new" id="rpt-nav-new" role="img" data-i18n-aria="rpt.newMark" hidden></span></button></nav>
+        <button class="strat-row" id="lib-nav" type="button"><svg class="side-nav-ic" viewBox="0 0 24 24" aria-hidden="true"><rect width="8" height="18" x="3" y="3" rx="1"/><path d="M7 3v18"/><path d="M20.4 18.9c.2.5-.1 1.1-.6 1.3l-1.9.7c-.5.2-1.1-.1-1.3-.6L11.1 5.1c-.2-.5.1-1.1.6-1.3l1.9-.7c.5-.2 1.1.1 1.3.6Z"/></svg><span class="strat-name" data-i18n="lib.nav"></span></button></nav>
       <!-- 「策略」標題旁的 ＋:新增策略 modal(spec-desktop-0.1.6 §4;照雲端 #strat_add)。兩個視角都出;雲端沒主機時跟 #strat-head 一起被 envPaint 藏掉 -->
       <div class="strat-head" id="strat-head"><span class="label" data-i18n="ws.strategies"></span><button class="strat-add" id="strat-add" type="button" aria-haspopup="dialog" data-i18n-aria="ns.title"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg></button></div>
       <div class="strat-list" id="strat-list"><p class="pf-state" id="strat-empty" data-i18n="ws.noStrategies"></p></div>
       <!-- 雲端那幾份:點一支 → 中欄畫雲端那一份的報告(app.js rpCloudSelect);名字是雲端來的字串,一律 textContent -->
       <div class="strat-list" id="strat-list-cloud" hidden></div>
-      <div class="side-rail"><button class="rail-btn" id="rail-open" type="button" data-i18n-aria="ws.sideExpand"><svg class="ws-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2"/><line x1="6" y1="2.75" x2="6" y2="13.25"/><polyline points="9.6,6.2 11.4,8 9.6,9.8"/></svg></button></div>
-      <!-- 左下角:設定(照雲端 .ws-foot / .ws-more 的樣式;雲端是「更多」選單,
-           桌面版只有設定一項,所以直接開 modal 不展開) -->
+      <!-- 細軌(spec sidebar-conversion §3.5):上面展開鈕;底部更新圓鈕(跟列裡那顆同一份 plan,app.js upPillPaint)、它下面齒輪 -->
+      <div class="side-rail"><button class="rail-btn" id="rail-open" type="button" data-i18n-aria="ws.sideExpand"><svg class="ws-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2"/><line x1="6" y1="2.75" x2="6" y2="13.25"/><polyline points="9.6,6.2 11.4,8 9.6,9.8"/></svg></button><div class="rail-bot"><button class="up-pill up-rail" id="up-rail" type="button" hidden><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg></button><button class="rail-btn" id="rail-set" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="side-menu"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button></div></div>
+      <!-- 左下角一列(spec sidebar-conversion-2026-11-10 §2):靠左依序 齒輪、手機、帳號那一格、更新;缺的往左補,右邊留白。
+           #foot-why 是更新回合中原因句的錨點:句子插在它後面、列的上方,列本身不動(§6.4)。手機與帳號那一格由 promptslot.js／app.js sidePaint 畫 -->
       <div class="ws-foot">
-        <button class="ws-more" id="ws-conn" type="button" aria-haspopup="dialog">
-          <svg class="ws-more-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
-          <span data-i18n="ws.settings"></span>
-          <!-- 只在三種時候出字:試用最後 3 天 / 啟動中 / 已停機;其餘時間空的(不做徽章、不加紅點) -->
-          <span class="ws-more-note" id="ws-conn-note" hidden></span>
-        </button>
+        <div id="foot-why" hidden></div>
+        <div class="foot-row" id="foot-row">
+          <button class="ic-btn" id="ws-conn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="side-menu"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
+          <!-- 第一格的選單(spec first-strategy-sidebar §A4):內容由 app.js amPaint 畫;position: fixed,開的時候量位置,不佔列寬 -->
+          <div class="side-menu" id="side-menu" role="menu" hidden></div>
+          <!-- pop 緊接手機圖示:Tab 從圖示直接進 pop。pop 是 position: fixed,不佔列寬 -->
+          <button class="ic-btn" id="ph-pill" type="button" aria-expanded="false" aria-controls="ph-pop" hidden><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect width="14" height="20" x="5" y="2" rx="2"/><path d="M12 18h.01"/></svg></button>
+          <div class="ph-pop" id="ph-pop" hidden></div>
+          <button class="cv-pill" id="side-cv" type="button" hidden></button>
+          <span class="row-note" id="side-note" hidden></span>
+          <!-- 更新鈕(§3.3;spec update-button-label-2026-11-19 A):整個視窗唯一的橘;列裡是寫「更新」的膠囊,放不下才退回圓鈕(.is-icon,promptslot.js slotUpFit)。版號只在提示、aria-label 與更新框標題 -->
+          <button class="up-pill" id="up-pill" type="button" hidden><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg><span class="t" data-i18n="up.btn"></span></button>
+        </div>
       </div>
     </aside>
     <div class="pane-div" id="div-side" role="separator" aria-orientation="vertical" tabindex="0" data-i18n-aria="ws.resizeSide"><button class="handle" type="button" tabindex="-1" data-i18n-aria="ws.sideCollapse"><svg class="ws-icon" viewBox="0 0 16 16" aria-hidden="true"><polyline points="9.8,3.6 5.4,8 9.8,12.4"/></svg></button></div>
@@ -107,6 +145,8 @@
       <!-- 中欄上方本來就在的 44px 拖曳區:最左是「這台電腦｜雲端」切換器(整個 workspace 跟著換),右邊一句這一邊的狀態。
            兩格永遠可按;格內的錢記號與狀態由 trade.js 畫。整條仍可拖視窗,只有切換器 no-drag -->
       <div class="tb" id="tr-tb">
+        <!-- 首頁鈕(spec home-button-0160):回到這個視角的歡迎頁,不換視角;已在歡迎頁只標 aria-current、外觀不變。不加 tooltip -->
+        <button type="button" class="tb-home" id="tr-home" data-i18n-aria="nav.home"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></button>
         <div class="envsw" id="envsw" role="group" data-i18n-aria="env.aria"><button type="button" id="env-local" data-env="local" aria-pressed="true"></button><button type="button" id="env-cloud" data-env="cloud" aria-pressed="false"></button></div>
         <span class="mode" id="tr-tb-mode" hidden></span><span class="tb-txt" id="tr-tb-txt"></span>
       </div>
@@ -116,20 +156,32 @@
           <div class="txt">
             <h5 class="main-head-name" id="tr-h" tabindex="-1" data-i18n="tr.nav"></h5>
             <div class="main-head-desc" id="tr-desc"></div>
+            <!-- 全頁唯一的紅字槽:只剩「讀不到雲端」這類自己一行的提示;指令的失敗畫在 #tr-desc 的原因那一段(trDescSegs) -->
+            <p class="pf-alert" id="tr-alert" hidden></p>
+            <!-- Bitget 換帳戶類型後對不上的倉位(halt.mismatch;trade.js trPaintMismatch) -->
+            <div class="tr-mm" id="tr-mm" hidden></div>
+            <!-- 台指期實盤行情來源(統一綁定的這台電腦,狀態句正下方自己一行;設計 spec desktop-live-source-line):
+                 「實盤行情:統一期貨」/「實盤行情:Blave 快取,訊號慢 1–2 分鐘(原因)」,讀回報的 twfutures_live_source;Z 佔位行 #tr-noamt 插在它後面 -->
+            <p class="tr-ro-note" id="tr-quote" hidden></p>
+            <!-- 下單中的策略用到、過期的手動資料(renderer/userdata.js udPaintTrade;設計補件 §3):行情句之後、Z 佔位行之前,字色升到 --ink,不紅 -->
+            <p class="tr-ro-note ud-stale" id="tr-ud" hidden></p>
             <!-- 雲端第一刀唯讀:全頁唯一的說明(不能按的鈕用 aria-describedby 指到這裡) -->
             <p class="tr-ro-note" id="tr-ro-note" hidden></p>
             <!-- 主機停機:講的是整頁的事,放在標題描述下、分頁列上(停機時上面那行說明本來就不出) -->
             <div id="tr-verdict" hidden></div>
-            <p class="pf-alert" id="tr-alert" hidden></p>
           </div>
           <div class="act" id="tr-act"></div>
         </div>
+        <!-- 同 #rp-tabs 的兩層:外層畫 hairline,內層 .main-tabs-scroll 橫捲、四邊留 4 給 focus 框(spec-0.1.19 §2.3;純文字分頁的 ring 永遠外擴) -->
         <div class="main-tabs" role="tablist" id="tr-tabs" data-i18n-aria="tr.nav" hidden>
-          <button class="main-tab" type="button" role="tab" id="tr-tab-over" data-tab="over" aria-controls="tr-over" data-i18n="tr.tab.over"></button>
-          <button class="main-tab" type="button" role="tab" id="tr-tab-pos" data-tab="pos" aria-controls="tr-pos" data-i18n="tr.tab.pos"></button>
-          <button class="main-tab" type="button" role="tab" id="tr-tab-assets" data-tab="assets" aria-controls="tr-assets" data-i18n="tr.tab.assets"></button>
-          <button class="main-tab" type="button" role="tab" id="tr-tab-hist" data-tab="hist" aria-controls="tr-hist" data-i18n="tr.tab.hist"></button>
-          <button class="main-tab" type="button" role="tab" id="tr-tab-set" data-tab="set" aria-controls="tr-set" data-i18n="tr.tab.set"></button>
+          <div class="main-tabs-scroll" id="tr-tabs-scroll">
+            <button class="main-tab" type="button" role="tab" id="tr-tab-over" data-tab="over" aria-controls="tr-over" data-i18n="tr.tab.over"></button>
+            <button class="main-tab" type="button" role="tab" id="tr-tab-pos" data-tab="pos" aria-controls="tr-pos" data-i18n="tr.tab.pos"></button>
+            <button class="main-tab" type="button" role="tab" id="tr-tab-assets" data-tab="assets" aria-controls="tr-assets" data-i18n="tr.tab.assets"></button>
+            <button class="main-tab" type="button" role="tab" id="tr-tab-hist" data-tab="hist" aria-controls="tr-hist" data-i18n="tr.tab.hist"></button>
+            <button class="main-tab" type="button" role="tab" id="tr-tab-set" data-tab="set" aria-controls="tr-set" data-i18n="tr.tab.set"></button>
+          </div>
+          <button class="tabs-more" type="button" id="tr-tabs-more" aria-hidden="true" tabindex="-1" hidden><span class="tabs-more-cv"></span></button>
         </div>
         <div class="pf" id="tr-onboard" hidden></div>
         <div class="pf" id="tr-over" role="tabpanel" aria-labelledby="tr-tab-over" tabindex="0" hidden></div>
@@ -138,14 +190,28 @@
         <div class="pf" id="tr-hist" role="tabpanel" aria-labelledby="tr-tab-hist" tabindex="0" hidden></div>
         <div class="pf" id="tr-set" role="tabpanel" aria-labelledby="tr-tab-set" tabindex="0" hidden></div>
       </div>
+      <!-- 策略組合頁(配置／優化;同網頁 #mg_panel 的兩個分頁)。跟自動下單頁同一份狀態(TR 那一袋的 view 決定哪一頁看得見);
+           配置由 trade.js 畫(金額表 + 各商品的總訊號部位),優化由 portfolio.js 畫 -->
+      <div class="trv" id="po" hidden>
+        <div class="main-head"><div class="txt"><div class="po-title"><h5 class="main-head-name" id="po-h" tabindex="-1" data-i18n="po.nav"></h5><span class="mode" id="po-live" hidden></span></div></div></div>
+        <div class="main-tabs" role="tablist" id="po-tabs" data-i18n-aria="po.nav" hidden>
+          <div class="main-tabs-scroll">
+            <button class="main-tab" type="button" role="tab" id="po-tab-cfg" data-tab="cfg" aria-controls="po-cfg" data-i18n="po.tab.cfg"></button>
+            <button class="main-tab" type="button" role="tab" id="po-tab-opt" data-tab="opt" aria-controls="po-opt" data-i18n="po.tab.opt"></button>
+          </div>
+        </div>
+        <div class="pf" id="po-cfg" role="tabpanel" aria-labelledby="po-tab-cfg" tabindex="0" hidden></div>
+        <div class="pf" id="po-opt" role="tabpanel" aria-labelledby="po-tab-opt" tabindex="0" hidden></div>
+      </div>
       <!-- 雲端視角、沒有主機可看(沒主機 / 未登入 / 啟動中 / 讀不到):內容由 trade.js 畫 -->
       <div class="trv" id="cv-empty" hidden>
-        <div class="main-head"><div class="txt"><h5 class="main-head-name" id="cv-h" tabindex="-1" data-i18n="env.empty.title"></h5><div class="main-head-desc" id="cv-desc"></div></div></div>
-        <div class="pf" id="cv-body"></div>
+        <!-- 整頁的標題在卡裡,這一顆給讀屏與切視角的焦點落點 -->
+        <h2 class="sr-only" id="cv-h" tabindex="-1" data-i18n="env.empty.title"></h2>
+        <div class="cv-body" id="cv-body"></div>
       </div>
-      <!-- 策略報告(選了策略才出現;沒選時是下面的 welcome)。五個分頁:回測 / 進出場 / 參數掃描 /
-           樣本外驗證 / 程式碼。前四個各自一支檔(report-backtest.js / report-trades.js / report-robust.js / report-wf.js),
-           介面是 window.BlaveReport.renderBacktest(el, stats) / renderTrades(el, stats) / renderRobust(el, data, opts) / renderWf(el, data, opts)。 -->
+      <!-- 策略報告(選了策略才出現;沒選時是下面的 welcome)。六個分頁:回測 / 進出場 / 參數掃描 /
+           樣本外驗證 / 成交測試 / 程式碼。前五個各自一支檔(report-backtest.js / report-trades.js / report-robust.js / report-wf.js / report-xt.js),
+           介面是 window.BlaveReport.renderBacktest(el, stats) / renderTrades(el, stats) / renderRobust(el, data, opts) / renderWf(el, data, opts) / renderXt(el, data, opts)。 -->
       <div class="rp" id="rp" hidden>
         <!-- 精簡標題(同雲端):給人看的名字 + 一句說明 -->
         <div class="rp-head">
@@ -161,12 +227,23 @@
             </span>
             <span class="rp-sub-sep" id="ver-sep" aria-hidden="true" hidden>·</span>
             <p class="rp-desc" id="rp-desc"></p>
+            <!-- 策略邏輯(app.js rpPaintLogic;mockup 方案 A):說明行尾一顆字,點開在這一列下面展開;展開時說明改完整換行。
+                 沒有邏輯(舊策略、舊快取)或看舊版時整顆不出,頁首跟沒有這功能時一樣 -->
+            <button class="lg-tog" id="rp-logic-tog" type="button" aria-expanded="false" aria-controls="rp-logic" hidden><span data-i18n="rp.logic"></span><span class="mp-chev" aria-hidden="true"></span></button>
           </div>
-          <!-- 雲端停機 / 讀不到時按「送上雲端」:不切視角,在原地講一句 + 一顆「去雲端看」(handoff.js 的 hoNote)。
-               role="status":按了鈕畫面只多這一行,讀屏不唸的話等於沒有回應 -->
-          <p class="rp-ho-note" id="rp-ho-note" role="status" hidden></p>
+          <div class="lg-body" id="rp-logic" hidden></div>
+          <!-- 這支策略用到、過期的手動資料(renderer/userdata.js udPaintRp;設計補件 §4):標題列下面、分頁列上面,自己一行 -->
+          <p class="tr-ro-note ud-stale" id="rp-ud" hidden></p>
           </div>
           <div class="act" id="rp-act" hidden></div>
+          <!-- 說明下一行的那一格,橫跨整個頁首(排在動作槽那一列下面;中欄 404 時才不會被擠在左欄)。一格、互斥,優先序:
+               搬家那一行(handoff.js hoJobPaint,從送出到按〔收起〕)＞主鈕原因句(portfolio.js spPaintNote)＞停機句(hoNote)。
+               role="status" 只放句子、內容沒變不重寫;搬家的文字鈕與並排表在後面兩個非 live 的容器(設計稽核 strategy-transfer-desktop) -->
+          <p class="rp-ho-note" id="rp-ho-note" role="status" hidden></p>
+          <!-- 金額框存完、頁首沒變時的「已儲存」(4 秒):說明句後面自成一段,不蓋掉說明句(portfolio.js spPaintSaved) -->
+          <p class="rp-ho-note rp-saved" id="rp-saved" role="status" hidden></p>
+          <div class="rp-ho-acts" id="rp-ho-acts" hidden></div>
+          <div class="rp-ho-cmp" id="rp-ho-cmp" hidden></div>
         </div>
         <!-- 時光機橫幅(versions.js):看舊版時才出,「唯讀」在任何寬度都看得到 -->
         <div class="vbanner" id="ver-banner" hidden>
@@ -184,6 +261,7 @@
             <button class="rp-tab" type="button" role="tab" data-tab="tr" data-i18n="rp.tab.trades"></button>
             <button class="rp-tab" type="button" role="tab" data-tab="rob" data-i18n="rp.tab.rob"></button>
             <button class="rp-tab" type="button" role="tab" data-tab="wf" data-i18n="rp.tab.wf"></button>
+            <button class="rp-tab" type="button" role="tab" data-tab="xt" data-i18n="rp.tab.xt"></button>
             <button class="rp-tab" type="button" role="tab" data-tab="code" data-i18n="rp.tab.code"></button>
           </div>
           <!-- 分頁段有溢出才出現的捲動捷徑:只給滑鼠與觸控(鍵盤與讀屏本來就能逐顆走到),所以 aria-hidden、不進 tab 順序 -->
@@ -195,6 +273,7 @@
         <div class="rp-panel" id="rp-tr" role="tabpanel" hidden></div>
         <div class="rp-panel" id="rp-rob" role="tabpanel" hidden></div>
         <div class="rp-panel" id="rp-wf" role="tabpanel" hidden></div>
+        <div class="rp-panel" id="rp-xt" role="tabpanel" hidden></div>
         <div class="rp-panel" id="rp-code" role="tabpanel" hidden><pre class="rp-code mono" id="rp-code-pre"></pre></div>
         <!-- 雲端那一份還在路上 / 讀不到:點下去就換頁,這裡先放「載入中…」或讀不到 +〔重新查看〕(app.js rpBodyPaint) -->
         <div class="rp-panel" id="rp-wait" role="status" hidden></div>
@@ -208,18 +287,38 @@
             <!-- 說明句由 library.js libPaintDesc 畫(找點子開著時句尾接文字鈕;不用 data-i18n,換語言時 applyStatic 才不會把鈕洗掉) -->
             <p class="lib-desc" id="lib-desc"></p>
             <div class="lib-tools">
-              <div class="lib-seg" id="lib-seg" role="group" data-i18n-aria="lib.mkt.aria">
-                <button type="button" data-mkt="all" aria-pressed="true" data-i18n="lib.mkt.all"></button>
-                <button type="button" data-mkt="crypto" aria-pressed="false" data-i18n="lib.mkt.crypto"></button>
-                <button type="button" data-mkt="tw" aria-pressed="false" data-i18n="lib.mkt.tw"></button>
+              <!-- 市場選單(同網頁 #lib_mkt):觸發器 Outlined control、面板借 .ct-menu / .ct-mi＋列尾計數(library.js libPaintMkt) -->
+              <div class="lib-mkt" id="lib-mkt">
+                <button type="button" class="lib-mkt-trig" id="lib-mkt-trig" aria-haspopup="menu" aria-expanded="false" aria-controls="lib-mkt-menu">
+                  <span class="k" data-i18n="lib.mkt.aria"></span><span class="v" id="lib-mkt-v"></span><span class="ct-cv" aria-hidden="true"></span>
+                </button>
+                <div class="ct-menu lib-mkt-menu" id="lib-mkt-menu" role="menu" data-i18n-aria="lib.mkt.aria" hidden>
+                  <button type="button" class="ct-mi" role="menuitemradio" aria-checked="true" tabindex="-1" data-mkt="all"><span class="l" data-i18n="lib.mkt.all"></span><span class="ct-mv"></span></button>
+                  <button type="button" class="ct-mi" role="menuitemradio" aria-checked="false" tabindex="-1" data-mkt="crypto"><span class="l" data-i18n="lib.mkt.crypto"></span><span class="ct-mv"></span></button>
+                  <button type="button" class="ct-mi" role="menuitemradio" aria-checked="false" tabindex="-1" data-mkt="txf"><span class="l" data-i18n="lib.mkt.txf"></span><span class="ct-mv"></span></button>
+                  <button type="button" class="ct-mi" role="menuitemradio" aria-checked="false" tabindex="-1" data-mkt="twstock"><span class="l" data-i18n="lib.mkt.tw"></span><span class="ct-mv"></span></button>
+                  <button type="button" class="ct-mi" role="menuitemradio" aria-checked="false" tabindex="-1" data-mkt="usstock"><span class="l" data-i18n="lib.mkt.us"></span><span class="ct-mv"></span></button>
+                </div>
+              </div>
+              <!-- 排序選單(spec library-sort-rows §3.4;key 同網頁公開頁 #mp_sort):外觀與鍵盤同市場選單,值由 library.js libPaintSort 畫 -->
+              <div class="lib-mkt lib-sort" id="lib-sort">
+                <button type="button" class="lib-mkt-trig" id="lib-sort-trig" aria-haspopup="menu" aria-expanded="false" aria-controls="lib-sort-menu">
+                  <span class="k" data-i18n="lib.sort.aria"></span><span class="v" id="lib-sort-v"></span><span class="ct-cv" aria-hidden="true"></span>
+                </button>
+                <div class="ct-menu lib-mkt-menu" id="lib-sort-menu" role="menu" data-i18n-aria="lib.sort.aria" hidden>
+                  <button type="button" class="ct-mi" role="menuitemradio" aria-checked="true" tabindex="-1" data-sort="reco"><span class="l" data-i18n="lib.sort.reco"></span></button>
+                  <button type="button" class="ct-mi" role="menuitemradio" aria-checked="false" tabindex="-1" data-sort="installs"><span class="l" data-i18n="lib.sort.installs"></span></button>
+                  <button type="button" class="ct-mi" role="menuitemradio" aria-checked="false" tabindex="-1" data-sort="annual"><span class="l" data-i18n="lib.sort.annual"></span></button>
+                </div>
               </div>
             </div>
           </div>
           <!-- 詳情模式:頁首只剩返回鈕 -->
-          <button class="lib-back" id="lib-back" type="button" hidden><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg><span id="lib-back-l" data-i18n="lib.nav"></span><span class="t" id="lib-back-s" hidden></span></button>
+          <button class="lib-back" id="lib-back" type="button" hidden><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg><span id="lib-back-l" data-i18n="lib.nav"></span></button>
         </div>
         <div class="lib-body" id="lib-body" tabindex="0">
           <!-- 沒權限時的兩組(spec-0.1.13 §2.2):section.lib-grp × 2,閘門卡掛在第二組頭上;不分組時空著、列畫在 #lib-rows。內容由 library.js 的 libPaintList 畫 -->
+          <p class="lib-gone" id="lib-gone" role="status" hidden></p>
           <div id="lib-grps"></div>
           <div class="lib-rows" id="lib-rows"></div>
           <p class="lib-state" id="lib-state" role="status" hidden></p>
@@ -229,6 +328,8 @@
       <!-- 報告(spec-desktop-0.1.6 §1):中欄第六個視圖,清單 → 閱讀兩層都在 #rpt-body 裡、由 reports.js 建
            (標題 / 本體是 agent 寫的字,一律 textContent;閱讀頁由 report-blocks.js 渲染,同樣全部 createElement)。
            誰該出現由 trade.js 的 envShowMain 決定;與策略庫互斥。.rpt-* 前綴:#rp / .rp-* 已經是策略的回測報告 -->
+      <!-- 資料頁(接資料批 1;renderer/userdata.js 整頁用 DOM 節點 + textContent 畫):清單 / 詳情,只在這台電腦 -->
+      <div class="ud" id="ud" role="region" data-i18n-aria="ud.nav" hidden></div>
       <div class="rpt" id="rpt" role="region" aria-labelledby="rpt-h" hidden>
         <div class="rpt-head" id="rpt-head">
           <div class="rpt-head-list" id="rpt-head-list">
@@ -259,40 +360,37 @@
           <div class="rpt-read" id="rpt-read" hidden></div>
         </div>
       </div>
-      <!-- 起手範例放在中欄(Wei):聊天欄只留一句話;中欄本來就空著,範例鈕在這裡
-           同時交代了「這一欄之後會出現什麼」。點了直接送出。 -->
+      <!-- 首頁(renderer/welcome.js;spec first-run-one-answer-2026-12-16 §3):兩個視角共用一份:淡化記號＋一列籤＋可以回測的資料。
+           等第一次策略清單讀完(app.js stratRefresh 設 RP.loaded)才出;〔加到策略組合〕由 welcome.js onbPaint 切 hidden,其餘的鈕是靜態的 -->
       <div class="main-empty" id="main-empty">
-        <!-- 全部靠左、同一條軸:品牌記號與標題「開始一支策略」並排一行(.wc-head)→ 起手短籤 → 資料清單(一張卡)。
-             記號與籤的基礎值在 app.css(照雲端工作頁的 welcome),靠左、尺寸與顏色由 welcome.css 蓋 -->
-        <div class="wc-inner">
-          <div class="wc-head">
-            <svg class="wc-mark" viewBox="0 0 180 180" aria-hidden="true">
-              <path d="M0 108.973 A90 90 0 0 1 76.668 108.182 A20 20 0 0 0 105 90 A45 45 0 0 1 180 56.459 L180 180 L0 180 Z" fill="currentColor" />
-            </svg>
-            <h4 class="wc-h" data-i18n="wd.start"></h4>
-          </div>
-          <div class="wc-chips">
-            <!-- 「看現成策略」開策略庫(不送訊息;同雲端歡迎頁那顆 workspace_chip_free) -->
-            <button class="wc-chip" id="chat-lib" type="button" data-i18n="lib.chip"></button>
-            <!-- 「上網找點子」開找點子框(spec-0.1.13 §5.1;只在這台電腦視角、內建瀏覽器開著、引擎跑得動時出,library.js libIdeaPaint 切 hidden) -->
-            <button class="wc-chip" id="chat-idea" type="button" data-i18n="idea.chip" hidden></button>
-            <!-- 「新增策略」開框、不送訊息(同雲端歡迎頁第二顆) -->
-            <button class="wc-chip" id="chat-ns" type="button" data-i18n="ns.chip"></button>
-          </div>
-          <!-- 可以回測的資料(renderer/welcome.js;設計 mockup data-scope §1):取代了原本第四顆「回測一支 BTC 20/50 均線策略」的起手籤。
-               依市場分段;帳號狀態決定兩欄對比(免費 vs Blave 資料)或單一清單;整列可點 → 那一句落進輸入框不送出;
-               「看全部資料」用瀏覽器開網站的資料文件頁(welcome.js wdDocs)。列由 wdPaint 畫 -->
-          <div class="wl" id="wl">
-            <div class="wl-top">
-              <span class="wl-cap" data-i18n="wd.title"></span>
-              <span class="lib-seg" id="wl-seg" role="group" data-i18n-aria="wd.title">
-                <button type="button" data-mk="crypto" aria-pressed="true" data-i18n="wd.mk.crypto"></button>
-                <button type="button" data-mk="tw" aria-pressed="false" data-i18n="wd.mk.tw"></button>
-                <button type="button" data-mk="txf" aria-pressed="false" data-i18n="wd.mk.txf"></button>
-              </span>
+        <!-- 首頁:實色 --color-watermark 的記號(canon 具名例外,不用 opacity)＋一列籤;不帶市場。有回測過的策略、還沒加到策略組合時籤前多一顆實心〔加到策略組合〕 -->
+        <div class="wc-fin" id="wf" hidden>
+          <svg class="wc-fin-mark" viewBox="0 0 180 180" aria-hidden="true">
+            <path d="M0 108.973 A90 90 0 0 1 76.668 108.182 A20 20 0 0 0 105 90 A45 45 0 0 1 180 56.459 L180 180 L0 180 Z" fill="currentColor" />
+          </svg>
+          <div class="fin-grp">
+            <p class="wc-alert" id="wf-alert" role="status" hidden></p>
+            <div class="wc-fin-acts">
+              <button class="btn-fill" id="wf-po" type="button" data-i18n="po.add" hidden></button>
+              <button class="wc-chip" id="wf-idea" type="button" data-i18n="idea.chip" hidden></button>
+              <button class="wc-chip" id="wf-lib" type="button" data-i18n="lib.nav"></button>
+              <button class="wc-chip" id="wf-ns" type="button" data-i18n="ns.chip"></button>
             </div>
-            <div class="wl-body" id="wl-body"></div>
-            <div class="wl-foot"><button class="btn-quiet" id="wl-all" type="button" data-i18n="wd.all"></button><p class="wl-state" id="wl-state" aria-live="polite"></p></div>
+            <button class="wl-fold" id="wl-fold" type="button" aria-expanded="false" aria-controls="wl"><span data-i18n="wd.title"></span><span class="mp-chev" aria-hidden="true"></span></button>
+            <!-- 可以回測的資料(welcome.js wdPaint;mockup data-scope §1):依市場分段;
+                 帳號狀態決定兩欄對比(免費 vs Blave 資料)或單一清單;整列可點 → 那一句落進輸入框不送出。每次開 app 都是收起來的 -->
+            <div class="wl" id="wl" hidden>
+              <div class="wl-top">
+                <span class="lib-seg" id="wl-seg" role="group" data-i18n-aria="wd.title">
+                  <button type="button" data-mk="crypto" aria-pressed="true" data-i18n="wd.mk.crypto"></button>
+                  <button type="button" data-mk="us" aria-pressed="false" data-i18n="wd.mk.us"></button>
+                  <button type="button" data-mk="tw" aria-pressed="false" data-i18n="wd.mk.tw"></button>
+                  <button type="button" data-mk="txf" aria-pressed="false" data-i18n="wd.mk.txf"></button>
+                </span>
+              </div>
+              <div class="wl-body" id="wl-body"></div>
+              <div class="wl-foot"><button class="btn-quiet" id="wl-all" type="button" data-i18n="wd.all"></button><p class="wl-state" id="wl-state" aria-live="polite"></p></div>
+            </div>
           </div>
         </div>
       </div>
@@ -301,65 +399,66 @@
     <button class="chat-strip" id="chat-strip" type="button" data-i18n-aria="ws.chatExpand"><svg class="ws-icon" viewBox="0 0 16 16" aria-hidden="true"><polyline points="9.8,3.6 5.4,8 9.8,12.4"/></svg></button>
     <section class="pane-chat">
       <!-- 對話列(照雲端 .chat-head):清單鈕 → 目前對話標題 → 新對話。標題是用戶打的字,
-           一律 textContent。回合進行中兩顆鈕都鎖住——第一版一次只跑一條對話。 -->
+           一律 textContent。回合進行中清單照開;新對話是鎖(busy.js,一次只跑一條),點了在標題列下方講原因。 -->
       <div class="chat-head" id="cs-head">
         <button class="cs-btn" id="cs-toggle" type="button" aria-controls="cs-list" aria-expanded="false" data-i18n-aria="cs.all">
           <svg class="ic cs-ico-list" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h.01M3 18h.01M3 6h.01M8 12h13M8 18h13M8 6h13"/></svg>
           <svg class="ic cs-ico-back" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
         </button>
-        <span class="cs-title" id="cs-title"></span>
+        <!-- 對話分頁列(chattabs.js;spec chat-tabs §2):☰ ｜ 關掉的對話提示 ｜ 分頁… ｜ +N ▾ ｜ ＋。#cs-title 只給讀屏與舊測試:畫面上看分頁 -->
+        <button class="cs-hint" id="cs-hint" type="button" hidden></button>
+        <div class="cs-tabs" id="cs-tabs" role="tablist" data-i18n-aria="tabs.list"></div>
+        <button class="cs-more" id="cs-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="cs-menu" hidden></button>
+        <span class="cs-title sr-only" id="cs-title"></span>
         <button class="cs-btn cs-new" id="cs-new" type="button" data-i18n-aria="cs.new">
           <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>
         </button>
+        <div class="cs-menu" id="cs-menu" role="menu" hidden></div>
+        <div class="tip tabs-tip" id="tabs-tip" aria-hidden="true" hidden></div>
       </div>
+      <div id="tabs-live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
       <!-- 清單層蓋在聊天本體上、不替換它:捲動位置與打到一半的字原封不動 -->
       <div class="chat-body">
       <div class="chat-list" id="cs-list" role="region" data-i18n-aria="cs.all" hidden>
-        <button class="cs-newrow" id="cs-newrow" type="button">
-          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>
-          <span data-i18n="cs.new"></span>
-        </button>
+        <input class="cs-search" id="cs-search" type="search" autocomplete="off" spellcheck="false" data-i18n-ph="tabs.search" data-i18n-aria="tabs.search">
         <div class="cs-rows" id="cs-rows"></div>
       </div>
+      <!-- 方案狀態橫幅(renderer/planbanner.js):對話欄頂、兩個視角共用;0 或 1 則,字由 pbnPaint 寫。清單層開著時被它蓋住 -->
+      <div class="nb-stack" id="pbn-stack" hidden></div>
       <div class="chat-scroll" id="chat-scroll">
       </div>
       <div class="chat-input-wrap">
-        <!-- 更新那一格:照網頁工作頁 #ws_update(輸入列右上方一行安靜小字)。只有兩種:app 新版已暫存好 → 「重新啟動以完成更新」(可點);
-             雲端主機正在換檔 → 不可點的「更新中…」。其餘時候不出。字由 upPaint 決定:**不掛 data-i18n**,換語言時的通用迴圈會把它洗成另一個狀態的字 -->
-        <button type="button" class="ws-update" id="ws-update" hidden><span></span></button>
+        <!-- 開關開著、帳號下剛配對了手機(設計 account-security-mails §7.3;relay 狀態的 notice):回合失敗卡的樣子加一顆 ✕,不自動消失。
+             字由 phNoticePaint 寫(帶機型、支數),不掛 data-i18n;✕ 的可及名稱沿用 set.close -->
+        <div class="ph-notice" id="ph-notice" role="status" hidden>
+          <span class="fault-mark" aria-hidden="true"></span>
+          <div class="fault-body" id="ph-notice-t"></div>
+          <button type="button" class="ph-notice-x" id="ph-notice-x" data-i18n-aria="set.close"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
         <!-- 輸入框:上 textarea、下工具列(左=model/effort 觸發鈕,右=送出)。
              選 model 放這裡而不是左下角:引擎是設一次的事(誰付錢、要不要重新授權),
              model / effort 是每個任務都可能換的,兩件事不擠同一個入口。 -->
-        <!-- 建議下一步(照雲端 #chat_sug_wrap;renderer/suggest.js):輸入框上緣全寬列表行、最多 3 行、整行可點 = 送出那句。
-             .is-closed 與 inert 同進退,預設收合;小標與 group 的 aria-label 同字,小標 aria-hidden,讀屏只念一份 -->
-        <div class="sug-wrap is-closed" id="sug-wrap" inert>
-          <div class="sug" role="group" data-i18n-aria="ws.sugGroup">
-            <!-- 關閉 × 不能放進小標(小標 aria-hidden,讀屏會看不到)。兩個包在 .sug-head:收合時 .sug 往下縮、內容從頂端被裁,
-                 × 釘在 .sug 頂端的話會留在畫面上滑過建議列;釘在 head 才會跟小標一起被裁掉 -->
-            <div class="sug-head">
-              <div class="sug-cap" aria-hidden="true" data-i18n="ws.sugGroup"></div>
-              <button type="button" class="sug-close" id="sug-close" data-i18n-aria="ws.sugClose">✕</button>
-            </div>
-            <div class="sug-rows" id="sug-rows"></div>
-          </div>
-        </div>
         <!-- 回合進行中、草稿非空時按 Enter:不送,這一行講為什麼(e2e 0.1.8 #71);字由 taWaitShow 寫,回合結束即收 -->
         <p class="ta-wait" id="ta-wait" role="status"></p>
-        <!-- 待送附件 chip(照雲端 #attach_chip):檔名 + ✕,隨下一句送出;單檔,再選就取代。
-             貼著輸入框(建議列之下):建議列每輪都會長,chip 放它上面會離輸入框 200 多 px(設計稽核 0.1.17)。
-             chip 是輸入框的狀態,送出後泡泡末行的「迴紋針 + 檔名」另外畫(addMsg),重開 app 從逐字稿尾端那行還原 -->
-        <div class="attach-chip" id="attach-chip" hidden>
-          <span class="attach-name" id="attach-name"></span>
-          <!-- 選的模型不讀圖(DeepSeek):次要字,字由 attachHintPaint 組(帶模型名,不掛 data-i18n) -->
+        <!-- 待送附件 chip(照雲端 #attach_chip):一個檔一顆(檔名 + ✕,由 setAttachments 畫),排成一列、放不下換行;最多 4 個,再加是往後加。
+             貼著輸入框(設計稽核 0.1.17:當時輸入框上方有每輪都長的建議列,chip 放它上面會離輸入框 200 多 px;0.1.31 建議改成輸入框裡的灰字)。
+             chip 是輸入框的狀態,送出後泡泡末行的「迴紋針 + 檔名」另外畫(addMsg),重開 app 從逐字稿尾端那幾行還原 -->
+        <div class="attach-chips" id="attach-chips" hidden>
+          <!-- 選的模型不讀圖(DeepSeek):清單有圖就出現一次,在最後一顆 chip 後面;字由 attachHintPaint 組(帶模型名,不掛 data-i18n) -->
           <span class="attach-hint" id="attach-hint" role="note" hidden></span>
-          <button type="button" class="attach-clear" id="attach-clear" data-i18n-aria="ws.attachRemove">✕</button>
         </div>
         <div class="chat-input">
+          <!-- 建議下一步托盤(renderer/suggest.js;spec suggest-tray-2026-10-26 §1.1):框內第一列、在 textarea 之前,Shift+Tab 從輸入框回到句子鈕。
+               × 不進 Tab 順序(鍵盤用 Esc 作廢):不然 Shift+Tab 先落在 ×、按 Enter 是作廢而不是填入 -->
+          <div class="sug-tray" id="sug-tray" hidden>
+            <button type="button" class="sug-tray-btn" id="sug-tray-btn"><span class="sug-glyph" aria-hidden="true">↳</span><span class="sug-tray-t" id="sug-tray-t"></span></button>
+            <button type="button" class="sug-tray-x" id="sug-tray-x" tabindex="-1" data-i18n-aria="ws.sugDismiss">✕</button>
+          </div>
           <textarea id="ta" rows="1" data-i18n-ph="ws.placeholder"></textarea>
           <div class="ci-bar">
             <!-- 迴紋針(照雲端 #attach_btn,同一顆中性 ghost):雲端放輸入列最左,電腦版的輸入框是上下兩層,放工具列最左。
                  電腦版另外收拖放到輸入框與貼上剪貼簿的圖(原生能力,雲端沒有) -->
-            <input type="file" id="attach-input" hidden />
+            <input type="file" id="attach-input" multiple hidden />
             <button class="btn-attach" id="attach-btn" type="button" data-i18n-aria="ws.attach">
               <svg class="icon-attach" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <path d="M14.29 7.37l-6.13 6.13a4 4 0 01-5.66-5.66l6.13-6.13a2.67 2.67 0 013.77 3.77l-6.13 6.13a1.33 1.33 0 01-1.89-1.89l5.66-5.65" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
@@ -375,6 +474,7 @@
               <div class="mp-panel" id="mp-panel" role="dialog" hidden>
                 <p class="mp-cap" data-i18n="mp.model"></p>
                 <div class="mp-models" id="mp-models" role="radiogroup"></div>
+                <p class="sr-only" id="mp-lock-note"></p>
                 <div class="mp-div" id="mp-div"></div>
                 <!-- 「思考深度」本身是 tooltip 的觸發點(點線底線 = 滑過有解釋的慣例)。
                      說明句是在解釋術語 → tooltip(canon › Tooltip)。 -->
@@ -398,8 +498,27 @@
   </div>
 </div>
 
+<!-- 第一次對話 modal(renderer/intro.js;設計 desktop-first-chat-modal-2026-10-25):新安裝連上 AI 後彈一次。殼 = .scrim + .set-modal 560。
+     排在設定框前面:它開著時設定還能從選單疊上來,Esc 先關上面那層。舞台放 landing hero 影片(intro/,src 由 intro.js 開框時才設);點遮罩不關 -->
+<div class="scrim" id="intro-scrim" role="dialog" aria-modal="true" aria-labelledby="intro-title" hidden>
+  <div class="set-modal intro-modal" id="intro-modal">
+    <div class="modal-head">
+      <h6 id="intro-title" data-i18n="intro.title"></h6>
+      <button type="button" class="modal-close" id="intro-close" data-i18n-aria="set.close">✕</button>
+    </div>
+    <div class="intro-stage" id="intro-stage">
+      <video id="intro-video" muted playsinline preload="auto" aria-hidden="true" disablepictureinpicture disableremoteplayback></video>
+      <button type="button" class="in-play" id="intro-play"></button>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn-out" id="intro-type" data-i18n="intro.type"></button>
+      <button type="button" class="btn-fill" id="intro-ask" data-i18n="intro.ask"></button>
+    </div>
+  </div>
+</div>
+
 <!-- ============ 設定 modal(樣式照雲端 .scrim / .ns-modal.set-modal) ============
-     分類:一般(語言、關於)、模型接入、資料來源、帳號與方案、公開連結、隱私。每一類的內容各自由 app.js 畫;
+     分類:一般、模型接入、Agent、資料來源、連結、帳號與方案、隱私(web 工作頁的設定是其中「一般／Agent／連結」三類,名稱與相對順序相同)。每一類的內容各自由 app.js 畫;
      「模型接入」不借用連結畫面那張卡(那裡是第一次做決定的地方,這裡是回來換的地方)。 -->
 <div class="scrim" id="set-scrim" role="dialog" aria-modal="true" aria-labelledby="set-title" hidden>
   <div class="set-modal" id="set-modal">
@@ -411,20 +530,32 @@
       <nav class="set-cats" id="set-cats" data-i18n-aria="set.cats">
         <button type="button" class="set-cat" data-set-cat="display" aria-current="true" data-i18n="set.cat.display"></button>
         <button type="button" class="set-cat" data-set-cat="model" data-i18n="set.cat.model"></button>
-        <!-- Agent 規則:常駐規則 + 回覆語言(排在「模型接入」後面)。內容由 rules.js 畫;只管這台電腦那一份 -->
+        <!-- Agent:回覆語言 + 常駐規則 + 內建瀏覽器(排在「模型接入」後面)。內容由 rules.js 畫;規則只管這台電腦那一份 -->
         <button type="button" class="set-cat" data-set-cat="rules" data-i18n="set.cat.rules"></button>
-        <!-- 資料來源:自帶資料商的金鑰(排在「AI 接入」後面)。內容由 datasrc.js 的 srcPaint 畫 -->
-        <button type="button" class="set-cat" data-set-cat="src" data-i18n="src.title"></button>
+        <!-- 資料來源:自帶資料商的金鑰。金鑰在資料頁底下一區,這一類只在總開關(USER_DATA_ON)關著、資料頁不存在時出現
+             (userdata.js udWire 照 feature-flags 打開);內容是同一區金鑰,由 datasrc.js 的 srcPaint 畫 -->
+        <button type="button" class="set-cat" data-set-cat="src" data-i18n="src.title" hidden></button>
+        <!-- 連結:手機 App 查看。平台還沒開放手機查看(發佈層級的旗標)時整顆不出,由 app.js 的 connectCatSync 決定;內容由 connectPaint 畫 -->
+        <button type="button" class="set-cat" data-set-cat="connect" data-i18n="set.cat.connect" hidden></button>
         <!-- 帳號與方案(原本「資料與雲端方案」與「帳號」兩類併成一類;id 留 plan,舊的 acct 由 setCat 轉過來)。
-             聊天裡的情境卡、策略庫、分享的「去登入」都直接開到這裡 -->
+             聊天裡的情境卡、策略庫、分享的「去登入」都直接開到這裡;「公開連結」是這一類裡的一個區段(舊的 shares 由 setCat 轉過來) -->
         <button type="button" class="set-cat" data-set-cat="plan" data-i18n="set.cat.plan"></button>
-        <!-- 公開連結:這個帳號所有公開中的報告(兩袋都列;spec-share-list-0.1.8 A1)。內容由 report-sharelist.js 的 shlPaint 畫 -->
-        <button type="button" class="set-cat" data-set-cat="shares" data-i18n="set.cat.shares"></button>
+        <!-- 團隊(電腦版 0.2.0 團隊主機;排在帳號與方案與隱私之間)。總開關 main.js TEAM_ON 開著、登入了、而且 api 說這個帳號 eligible 才出(team.js teamCatSync);內容由 team.js 的 teamPaint 畫 -->
+        <button type="button" class="set-cat" data-set-cat="team" data-i18n="team.cat" hidden></button>
         <!-- 隱私:使用資料的開關與「會收 / 不收」(排最後;與視角無關)。內容由 app.js 的 privPaint 畫 -->
         <button type="button" class="set-cat" data-set-cat="priv" data-i18n="set.cat.priv"></button>
       </nav>
       <div class="set-content">
         <div class="set-pane" data-set-cat="display">
+          <!-- 外觀:跟隨系統／淺色／深色,按下即換(ui-prefs theme,缺 = 跟隨系統;只管這台電腦)。選中格由 app.js 的 themePaint 畫 -->
+          <div class="set-row">
+            <span class="set-gl" id="set-theme-l" data-i18n="set.theme"></span>
+            <div class="set-seg" id="set-theme" role="radiogroup" aria-labelledby="set-theme-l">
+              <button type="button" role="radio" data-theme-v="system" data-i18n="set.theme.system"></button>
+              <button type="button" role="radio" data-theme-v="light" data-i18n="set.theme.light"></button>
+              <button type="button" role="radio" data-theme-v="dark" data-i18n="set.theme.dark"></button>
+            </div>
+          </div>
           <div class="set-row">
             <label class="set-gl" for="set-lang" data-i18n="set.lang"></label>
             <span class="set-selw">
@@ -432,13 +563,52 @@
               <select class="set-sel" id="set-lang"></select>
             </span>
           </div>
+          <!-- 主要市場(renderer/market.js;spec market-pref §5.5):本機值,登入著同步到帳號;沒登入也出(市場題可能在登入前答) -->
+          <div class="set-row">
+            <label class="set-gl" for="set-mkt" data-i18n="set.mkt"></label>
+            <span class="set-selw">
+              <select class="set-sel" id="set-mkt">
+                <option value="all" data-i18n="set.mkt.all"></option>
+                <option value="crypto" data-i18n="lib.mkt.crypto"></option>
+                <option value="twstock" data-i18n="lib.mkt.tw"></option>
+                <option value="txf" data-i18n="lib.mkt.txf"></option>
+                <option value="usstock" data-i18n="lib.mkt.us"></option>
+              </select>
+            </span>
+          </div>
+          <!-- 回覆好了通知我(ui-prefs replyNotify,缺 = 開;主行程 replyCue 照它決定發不發)。不寫說明句;作業系統關了通知(收到 failed)時才出下面那行,由 app.js 的 rnPaint 畫 -->
+          <div class="set-rn">
+            <div class="sw-row"><label class="sw-l" id="set-rn-l" for="set-rn-sw" data-i18n="set.rn"></label><button type="button" class="sw" id="set-rn-sw" role="switch" aria-checked="true" aria-labelledby="set-rn-l"></button></div>
+            <p class="priv-lead set-rn-os" id="set-rn-os" hidden><span data-i18n="set.rn.osOff"></span><button type="button" class="btn-quiet" id="set-rn-os-go" data-i18n="set.rn.osGo"></button></p>
+          </div>
+          <!-- 提示音(ui-prefs replySound,缺 = 開;不綁上面那個開關:通知關著照響)。說明走 .tip 泡泡,同建議下一步那列 -->
+          <div class="set-rs">
+            <div class="sw-row"><label class="sw-l" for="set-rs-sw"><span class="set-rs-l" id="set-rs-l" data-i18n="set.rs"></span><span class="tip" id="set-rs-tip" role="tooltip" data-i18n="set.rs.tip"></span></label><button type="button" class="sw" id="set-rs-sw" role="switch" aria-checked="true" aria-labelledby="set-rs-l" aria-describedby="set-rs-tip"></button></div>
+          </div>
+          <!-- 建議下一步(renderer/suggest.js;localStorage ws_sug_on,"0" = 關、其他或沒有 = 開;只管這台電腦)。說明走 .tip 泡泡,滑鼠停在字上或鍵盤 focus 開關時出 -->
+          <div class="set-sug">
+            <div class="sw-row"><label class="sw-l" for="set-sug-sw"><span class="set-sug-l" id="set-sug-l" data-i18n="set.sug"></span><span class="tip" id="set-sug-tip" role="tooltip" data-i18n="set.sug.tip"></span></label><button type="button" class="sw" id="set-sug-sw" role="switch" aria-checked="true" aria-labelledby="set-sug-l" aria-describedby="set-sug-tip"></button></div>
+          </div>
+          <!-- 自動下單時不讓電腦睡(ui-prefs keepAwake,缺 = 開;主行程 awakeSync 照它持有防睡)。開著時的但書在泡泡裡、關著時的後果在下面那句,都由 app.js 的 awakePaint 畫 -->
+          <div class="set-awake">
+            <div class="sw-row"><label class="sw-l" for="set-awake-sw"><span class="set-tipl" id="set-awake-l" data-i18n="set.awake"></span><span class="tip" id="set-awake-tip" role="tooltip"></span></label><button type="button" class="sw" id="set-awake-sw" role="switch" aria-checked="true" aria-labelledby="set-awake-l" aria-describedby="set-awake-tip"></button></div>
+            <p class="priv-lead" id="set-awake-lead" hidden></p>
+          </div>
+          <!-- 開機自動開啟 Blave(spec desktop-autostart-2026-12-03;主行程 autostart.js,開關畫的是系統實際狀態)。開發版、Mac 不在應用程式資料夾時整行不出(app.js asPaint) -->
+          <div class="set-as" id="set-as" hidden>
+            <div class="sw-row"><label class="sw-l" for="set-as-sw"><span class="set-tipl" id="set-as-l" data-i18n="set.autostart"></span><span class="tip" id="set-as-tip" role="tooltip" data-i18n="set.autostart.tip"></span></label><button type="button" class="sw" id="set-as-sw" role="switch" aria-checked="false" aria-labelledby="set-as-l" aria-describedby="set-as-tip"></button></div>
+          </div>
           <!-- 關於(這一頁最下面;版本唯一出現處):第一行「Blave {app} · 已是最新版」+ 文字連結(檢查更新 / 重新啟動以完成更新),只管電腦版;
                第二行「雲端主機 {ws} · 有新版 {lv}」+「更新雲端主機」,只在主機在跑或停機時出現。字與連結由 app.js 的 upPaint 依 upPlan 畫 -->
           <div class="set-about" id="set-up">
             <h6 class="set-gl" data-i18n="up.about"></h6>
             <div class="set-up-row">
               <p class="set-up-line" id="set-up-line" role="status"></p>
-              <button type="button" class="btn-quiet" id="set-up-btn"></button>
+              <button type="button" class="btn-quiet hit44" id="set-up-btn"></button>
+            </div>
+            <!-- 每天 06:00 自動更新(ui-prefs autoUpdate,缺 = 開;主行程 scheduledInstall 照它)。沒有更新來源時整段不出(app.js upSchedPaint) -->
+            <div class="set-upsch" id="set-upsch" hidden>
+              <div class="sw-row"><label class="sw-l" for="set-upsch-sw"><span class="set-tipl" id="set-upsch-l" data-i18n="up.sch.sw"></span><span class="tip" id="set-upsch-tip" role="tooltip" data-i18n="up.sch.lead"></span></label><button type="button" class="sw" id="set-upsch-sw" role="switch" aria-checked="true" aria-labelledby="set-upsch-l" aria-describedby="set-upsch-tip"></button></div>
             </div>
             <div class="set-up-row" id="set-upc" hidden>
               <p class="set-up-line" id="set-upc-line" role="status"></p>
@@ -447,22 +617,26 @@
             <!-- 安裝識別碼(只在這裡一處):回報問題、要求刪除使用資料時附上。追蹤關掉也照出——要刪的是關掉之前送出的那些。
                  值由 app.js 的 aboutIdLoad 填;讀不到或不是 UUID 的形狀就整段不出 -->
             <div class="set-up-row" id="set-id" hidden>
-              <p class="set-up-line set-id-line"><span data-i18n="about.id"></span><code class="set-idv" id="set-idv"></code></p>
-              <button type="button" class="btn-quiet" id="set-id-copy" data-i18n="about.idCopy"></button>
+              <p class="set-up-line set-id-line"><span class="set-tipl" data-i18n="about.id"></span><span class="tip" id="set-id-tip" role="tooltip" data-i18n="about.idNote"></span><code class="set-idv" id="set-idv"></code></p>
+              <button type="button" class="btn-quiet hit44" id="set-id-copy" data-i18n="about.idCopy" aria-describedby="set-id-tip"></button>
             </div>
-            <p class="set-up-line" id="set-id-note" data-i18n="about.idNote" hidden></p>
-            <!-- 法遵兩份並排、不成句(不是「使用即表示同意」那種同意文字)。服務條款只有這一個入口;隱私權政策在 設定 › 隱私 另有一個就地的。
-                 外開瀏覽器,網址帶目前語言 -->
-            <p class="set-legal"><button type="button" class="btn-quiet" id="set-terms" data-i18n="legal.terms"></button> <span aria-hidden="true">·</span> <button type="button" class="btn-quiet" id="set-privacy" data-i18n="legal.privacy"></button></p>
           </div>
+          <!-- 法遵兩份並排、不成句(不是「使用即表示同意」那種同意文字)。服務條款只有這一個入口;隱私權政策在 設定 › 隱私 另有一個就地的。
+               外開瀏覽器,網址帶目前語言。整頁的直接子層:釘在框底(上緣細線當框腳) -->
+          <p class="set-legal"><button type="button" class="btn-quiet" id="set-terms" data-i18n="legal.terms"></button> <span aria-hidden="true">·</span> <button type="button" class="btn-quiet" id="set-privacy" data-i18n="legal.privacy"></button></p>
         </div>
         <div class="set-pane" data-set-cat="model" id="set-model" hidden></div>
         <div class="set-pane" data-set-cat="rules" id="set-rules" hidden></div>
         <div class="set-pane" data-set-cat="src" id="set-src" hidden></div>
-        <!-- 帳號與方案:整頁由 app.js 的 planPaint 畫——最上面一組帳號列(登入狀態＋登出)、訊息格 #acct-hint、Blave 餘額列,
-             細線以下是方案(依 account_status.plan)。上半自己捲,底列(「存在就扣」那句 + 鈕)不捲——那句話永遠貼在鈕的正上方 -->
-        <div class="set-pane plan-pane" data-set-cat="plan" id="set-plan" hidden></div>
-        <div class="set-pane" data-set-cat="shares" id="set-shares" hidden></div>
+        <div class="set-pane" data-set-cat="connect" id="set-connect" hidden></div>
+        <!-- 帳號與方案:兩個區段。#set-plan-main 由 app.js 的 planPaint 畫——最上面一組帳號列(登入狀態＋登出)、訊息格 #acct-hint、Blave 餘額列,
+             細線以下是方案(依 account_status.plan),底列(「存在就扣」那句 + 鈕)緊接在方案內容後面、仍在鈕的正上方;
+             #set-shares 是區段「公開連結」(這個帳號所有公開中的報告,兩袋都列;spec-share-list-0.1.8 A1),由 report-sharelist.js 的 shlPaint 畫。整頁一起捲 -->
+        <div class="set-pane plan-pane" data-set-cat="plan" id="set-plan" hidden>
+          <div id="set-plan-main"></div>
+          <div id="set-shares"></div>
+        </div>
+        <div class="set-pane tm-pane" data-set-cat="team" id="set-team" hidden></div>
         <div class="set-pane" data-set-cat="priv" id="set-priv" hidden></div>
       </div>
     </div>
@@ -475,7 +649,10 @@
 <!-- 圖片放大 -->
 <div class="scrim lb-scrim" id="lb-scrim" role="dialog" aria-modal="true" data-i18n-aria="chat.imageZoom" hidden>
   <button type="button" class="modal-close lb-close" id="lb-close" data-i18n-aria="set.close">✕</button>
-  <img class="lb-img" id="lb-img" alt="">
+  <span class="lb-n" id="lb-n" hidden></span>
+  <button type="button" class="lb-nav lb-prev" id="lb-prev" data-i18n-aria="chat.imagePrev" hidden><span class="lb-cv" aria-hidden="true"></span></button>
+  <figure class="lb-fig"><img class="lb-img" id="lb-img" alt=""><figcaption class="lb-cap" id="lb-cap" hidden></figcaption></figure>
+  <button type="button" class="lb-nav lb-next" id="lb-next" data-i18n-aria="chat.imageNext" hidden><span class="lb-cv" aria-hidden="true"></span></button>
 </div>
 
 <!-- 連接交易所(自動下單頁的「連接交易所」直接開這個框;結構照雲端版)。內容由 trade.js 的 cxModalPaint 畫。
@@ -485,13 +662,17 @@
     <div class="modal-head">
       <!-- 雲端視角才出:目的地記號(標題列同時灰底,同雲端確認框) -->
       <span class="envm" id="cx-env" hidden></span>
-      <h6 id="cx-title" data-i18n="cx.connect"></h6>
+      <h6 id="cx-title" data-i18n="cx.title"></h6>
       <button type="button" class="modal-close" id="cx-close" data-i18n-aria="set.close">✕</button>
     </div>
     <div class="cx-body" id="cx-body"></div>
     <div class="modal-foot">
+      <!-- 綁著模擬、自動下單正在跑、選了一家:連上會停掉什麼(cxStopsRun) -->
+      <span class="del-where" id="cx-stops" hidden></span>
       <!-- 雲端:鈕正上方講目的地(雲端 · 真錢 · Binance) -->
       <span class="del-where" id="cx-where" hidden></span>
+      <!-- 腳左邊:按了直接綁模擬交易並關框(還沒綁任何帳戶才出;群益、統一那幾條不出) -->
+      <button type="button" class="btn-quiet" id="cx-paper" data-i18n="cx.paperFoot" hidden></button>
       <button type="button" class="btn-out" id="cx-cancel" data-i18n="del.cancel"></button>
       <button type="button" class="btn-fill" id="cx-go"></button>
     </div>
@@ -508,13 +689,50 @@
       <button type="button" class="modal-close" id="ps-close" data-i18n-aria="set.close">✕</button>
     </div>
     <div class="ps-body" id="ps-body">
-      <p class="ps-hint" data-i18n="tr.pick.hint"></p>
       <div class="ps-list" id="ps-list"></div>
     </div>
     <div class="modal-foot">
-      <span class="del-where" id="ps-where" hidden></span>
       <button type="button" class="btn-out" id="ps-cancel" data-i18n="del.cancel"></button>
       <button type="button" class="btn-fill" id="ps-ok" data-i18n="tr.pick.ok"></button>
+    </div>
+  </div>
+</div>
+
+<!-- 策略組合 › 優化 › 方法(同網頁 #mg_method_scrim):下拉(內建／自訂)+ 一句描述 + 該方法宣告的參數;「確定」只改這一頁,跑優化／回測時才送 -->
+<div class="scrim" id="mgm-scrim" role="dialog" aria-modal="true" aria-labelledby="mgm-title" hidden>
+  <div class="set-modal ps-modal" id="mgm-modal">
+    <div class="modal-head">
+      <h6 id="mgm-title" data-i18n="mg.methodTitle"></h6>
+      <button type="button" class="modal-close" id="mgm-close" data-i18n-aria="set.close">✕</button>
+    </div>
+    <div class="ps-body mg-mbody">
+      <label class="mg-fld"><span class="mg-fld-l" data-i18n="mg.tbMethod"></span><select class="mg-sel" id="mgm-sel"></select></label>
+      <p class="ps-hint" id="mgm-desc"></p>
+      <div class="mg-params" id="mgm-params"><div class="mg-ph" data-i18n="mg.params"></div><div id="mgm-fields"></div></div>
+      <p class="mg-err" id="mgm-err" hidden></p>
+      <p class="mg-more"><span data-i18n="mg.moreMethods"></span> <button type="button" class="btn-quiet" id="mgm-ask" data-i18n="mg.askAgent"></button></p>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn-out" id="mgm-cancel" data-i18n="del.cancel"></button>
+      <button type="button" class="btn-fill" id="mgm-ok" data-i18n="tr.pick.ok"></button>
+    </div>
+  </div>
+</div>
+
+<!-- 改用自己的 AI(0.1.36;spec free-credit-usedup-local-ai §3):額度用完卡片的第二顆開。殼同 #del-scrim 的 440 框(DOM 排在 #del-scrim 前面:確認框要疊得到它上面,回合中按〔使用〕會跳「先停下」);列由 app.js laiPaint 畫,
+     只列 Claude Code、Codex(名稱純文字、不放 logo)。腳只放〔重新偵測〕,兩列都能用時整條不出;不放〔取消〕,關掉用 ✕ 或 Esc -->
+<div class="scrim" id="lai-scrim" role="dialog" aria-modal="true" aria-labelledby="lai-title" aria-describedby="lai-lede" hidden>
+  <div class="set-modal del-modal" id="lai-modal">
+    <div class="modal-head">
+      <h6 id="lai-title" data-i18n="cn.local.label"></h6>
+      <button type="button" class="modal-close" id="lai-close" data-i18n-aria="set.close">✕</button>
+    </div>
+    <div class="del-body">
+      <p class="lai-lede" id="lai-lede" data-i18n="lai.lede"></p>
+      <div id="lai-rows"></div>
+    </div>
+    <div class="modal-foot lai-foot" id="lai-foot" hidden>
+      <button type="button" class="btn-quiet" id="lai-redetect" data-i18n="cn.redetect"></button>
     </div>
   </div>
 </div>
@@ -534,6 +752,8 @@
     <div class="modal-foot">
       <!-- 鈕正上方那一行:整行,所以排在 flex 的最前面 -->
       <span class="del-where" id="del-where" hidden></span>
+      <!-- 框腳最左邊的文字鈕(confirmBox 的 link;策略頁金額框的「到策略組合」) -->
+      <button type="button" class="btn-quiet del-link" id="del-link" hidden></button>
       <button type="button" class="btn-out" id="del-cancel" data-i18n="del.cancel"></button>
       <button type="button" class="btn-out" id="del-alt" hidden></button>
       <button type="button" class="btn-fill" id="del-ok" data-i18n="del.ok"></button>
@@ -570,6 +790,8 @@
     </div>
     <div class="modal-body">
       <p class="ns-hint" id="ns-hint" data-i18n="ns.hint"></p>
+      <!-- 範例列(spec first-strategy-sidebar §B5):三顆籤照主要市場換整組,由 newstrategy.js nsExPaint 畫;按了填四格、不送出 -->
+      <div class="ns-ex" id="ns-ex"><span class="l" data-i18n="ns.ex"></span><span class="ns-ex-chips" id="ns-ex-chips"></span></div>
       <label class="fld"><span class="fld-l" data-i18n="ns.name"></span><input class="f-input txt" id="ns-name" name="name" autocomplete="off" data-i18n-ph="ns.namePh"></label>
       <div class="f-row">
         <label class="fld"><span class="fld-l" data-i18n="ns.symbol"></span><input class="f-input txt" name="symbol" autocomplete="off" data-i18n-ph="ns.symbolPh"></label>
@@ -582,7 +804,7 @@
     <div class="modal-foot">
       <span class="foot-msg" id="ns-msg" role="status"></span>
       <span class="del-where" id="ns-where" hidden></span>
-      <span class="ns-lib-hint"><span data-i18n="ns.libHint"></span><button type="button" class="btn-quiet" id="ns-lib" data-i18n="ns.libLink"></button></span>
+      <span class="ns-lib-hint"><button type="button" class="btn-quiet" id="ns-lib" data-i18n="ns.libLink"></button></span>
       <span class="modal-btns"><button type="button" class="btn-out" id="ns-cancel" data-i18n="del.cancel"></button><button type="submit" class="btn-fill" id="ns-submit" data-i18n="ns.submit" disabled></button></span>
     </div>
   </form>
@@ -601,6 +823,8 @@
         <div class="lib-seg idea-seg" id="idea-mkt" role="group" aria-labelledby="idea-mkt-l">
           <button type="button" data-mkt="crypto" aria-pressed="false" data-i18n="lib.mkt.crypto"></button>
           <button type="button" data-mkt="tw" aria-pressed="false" data-i18n="lib.mkt.tw"></button>
+          <button type="button" data-mkt="txf" aria-pressed="false" data-i18n="lib.mkt.txf"></button>
+          <button type="button" data-mkt="us" aria-pressed="false" data-i18n="lib.mkt.us"></button>
           <button type="button" data-mkt="any" aria-pressed="true" data-i18n="idea.any"></button>
         </div>
       </div>
@@ -658,6 +882,8 @@
 
 <!-- 新增報告 modal(spec-desktop-0.1.6 §1.5;照雲端 #rp_modal 搬,拿掉「定期」段):描述欄 + 5 顆範例句 chip(.pf-act)+ 誠實句;
      由 reports.js 接線。chip 的 data-tpl 是字串表的 key(範本句由 t() 取,換語言不用重畫) -->
+<!-- 資料頁的兩個框(新增資料、補歷史;renderer/userdata.js 畫內容):480 寬,共用一個殼 -->
+<div class="scrim" id="udm-scrim" role="dialog" aria-modal="true" aria-labelledby="udm-title" hidden><div class="set-modal ud-modal" id="udm"></div></div>
 <div class="scrim" id="rpn-scrim" role="dialog" aria-modal="true" aria-labelledby="rpn-title" hidden>
   <form class="set-modal del-modal" id="rpn-modal">
     <div class="modal-head">
@@ -687,11 +913,13 @@
 <script src="../node_modules/lightweight-charts/dist/lightweight-charts.standalone.production.js"></script>
 <script src="strings.js"></script>
 <script src="i18n.js"></script>
+<script src="market.js"></script>
 <script src="results.js"></script>
 <script src="report-backtest.js"></script>
 <script src="report-trades.js"></script>
 <script src="report-robust.js"></script>
 <script src="report-wf.js"></script>
+<script src="report-xt.js"></script>
 <script src="md.js"></script>
 <script src="report-blocks.js"></script>
 <script src="reports.js"></script>
@@ -702,18 +930,38 @@
 <script src="trade.js"></script>
 <script src="capital.js"></script>
 <script src="president.js"></script>
+<script src="capital_local.js"></script>
+<script src="sinopac.js"></script>
 <script src="datasrc.js"></script>
 <script src="apikey.js"></script>
+<script src="busy.js"></script>
 <script src="handoff.js"></script>
 <script src="export.js"></script>
 <script src="library.js"></script>
 <script src="app.js"></script>
 <script src="suggest.js"></script>
+<script src="planv3.js"></script>
+<script src="planbanner.js"></script>
+<script src="team.js"></script>
+<script src="form.js"></script>
+<script src="answers.js"></script>
+<script src="firstrun.js"></script>
 <script src="rules.js"></script>
 <script src="strategy_versions.js"></script>
 <script src="versions.js"></script>
+<script src="perf.js"></script>
+<script src="portfolio.js"></script>
 <script src="browser.js"></script>
 <script src="pine-install.js"></script>
 <script src="engine.js"></script>
+<script src="stratflags.js"></script>
+<script src="stratgroups.js"></script>
+<script src="stratrename.js"></script>
+<script src="touchance.js"></script>
+<script src="errreport.js"></script>
+<script src="userdata.js"></script>
 <script src="welcome.js"></script>
+<script src="intro.js"></script>
+<script src="chattabs.js"></script>
+<script src="promptslot.js"></script>
 </body></html>

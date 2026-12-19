@@ -271,7 +271,7 @@ out = cc.divert_credentials({"capital_api_key": "Z123456789", "capital_password"
 check("5 old libs: values stay in .env as before", out == {"capital_api_key": "Z123456789", "capital_password": "trade-pw"})
 check("5 A-4 a bind on a machine that never ran a capital_* step creates no capital_connect status",
       not os.path.exists(status_path))
-for name in ("capital_worker.py", "order_capital.py", "capital_vault.py"):
+for name in ("capital_worker.py", "order_capital.py", "capital_vault.py", "winreplace.py"):
     shutil.copy(os.path.join(ROOT, "lib", name), lib)
 check("5 the shipped libs read the vault", cc.lib_supports_vault())
 out = cc.divert_credentials({"capital_api_key": "Z123456789", "capital_password": "trade-pw", "OTHER": "1"})
@@ -427,7 +427,12 @@ except Exception as e:
     err = e
 check("5c order_capital refuses to log in with blocked credentials, before any COM object",
       isinstance(err, noc.CapitalError) and "code=307" in str(err) and not FakeCOM.created, repr(err))
-nwk = load("new_capital_worker", os.path.join(ROOT, "lib", "capital_worker.py"))
+# Loaded by path (not as lib.capital_worker), so it takes its bare-script branch — `import capital_vault` needs lib/ on sys.path, as NSSM gives it.
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+try:
+    nwk = load("new_capital_worker", os.path.join(ROOT, "lib", "capital_worker.py"))
+finally:
+    sys.path.remove(os.path.join(ROOT, "lib"))
 nwk.capital_vault = cv
 try:
     nwk._refuse_if_blocked("Z123456789", "new-pw")
@@ -436,8 +441,8 @@ except nwk.ProbeError as e:
     blocked_err = e
 check("5c worker refuses too, and says which code (so the snapshot maps to pw_locked)",
       blocked_err is not None and blocked_err.code == 307 and "code=307" in str(blocked_err))
-check("5c worker backoff: 30s, 60s, … capped at 30 min (not a re-login every 30s)",
-      [nwk._backoff_s(n) for n in (0, 1, 2, 5, 6, 20)] == [30, 60, 120, 960, 1800, 1800])
+check("5c worker backoff: 30s, 60s, … capped at 5 min (not a re-login every 30s, not a 30-min wait)",
+      [nwk._backoff_s(n) for n in (0, 1, 2, 3, 4, 20)] == [30, 60, 120, 240, 300, 300])
 os.remove(cc._paths()["block"])
 
 # ── 6. dispatch ──
@@ -525,6 +530,20 @@ json.dump({"ok": False, "error": "login failed code=300 wrong", "read_at": int(t
 fin = refused(lambda: cc.run_finish(), "SNAPSHOT_ERROR")
 cc._run_quiet, cc.admin_password, cc._python_for_worker, cc.time.sleep = saved
 check("6 B-1 finish with a 300 snapshot: SNAPSHOT_ERROR, the service is stopped, the block is written",
+      fin is True and ["nssm", "stop", cc.WORKER_SERVICE] in quiet and cc.pw_blocked() == 300, f"{fin} {quiet}")
+os.remove(cc._paths()["block"])
+
+# B-1b: the snapshot's own `code` field wins over the text (the text names no code here)
+quiet = []
+cc._run_quiet = lambda argv, timeout, what: quiet.append(argv[:3]) or _R(0)
+cc.admin_password = lambda: "x"
+cc._python_for_worker = lambda: "py"
+cc.time.sleep = lambda s: None
+json.dump({"ok": False, "error": "login refused", "code": 300, "read_at": int(time.time()) + 999},
+          open(cc._paths()["snapshot"], "w"))
+fin = refused(lambda: cc.run_finish(), "SNAPSHOT_ERROR")
+cc._run_quiet, cc.admin_password, cc._python_for_worker, cc.time.sleep = saved
+check("6 B-1b finish reads the snapshot's code field: 300 stops the service and writes the block",
       fin is True and ["nssm", "stop", cc.WORKER_SERVICE] in quiet and cc.pw_blocked() == 300, f"{fin} {quiet}")
 os.remove(cc._paths()["block"])
 
@@ -702,7 +721,8 @@ wk7.capital_vault = cv
 # the order lib refuses up front while a block matches (it never takes the retry), so its own
 # after-login recording is exercised with that pre-check stubbed open
 oc7.capital_vault = type("cvp", (), {"resolve": staticmethod(cv.resolve), "record_login": staticmethod(cv.record_login),
-                                     "login_blocked": staticmethod(lambda i, p, c=False: None)})
+                                     "login_blocked": staticmethod(lambda i, p, c=False: None),
+                                     "skcom_dll": staticmethod(cv.skcom_dll), "set_log_path": staticmethod(cv.set_log_path)})
 oc7._init_com = lambda: None
 for label, code, fail in (("321", 321, None), ("602", 602, None), ("600", 600, None),
                           ("login 0, then reading the cert fails", 0, "cert"),
